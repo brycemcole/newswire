@@ -145,6 +145,7 @@ nonisolated enum StoryRanking {
         let range = NSRange(title.startIndex..., in: title)
         // Older headlines predate significance tags. A payout change must not be treated as a routine declaration.
         if payoutChangePattern.firstMatch(in: title, range: range) != nil { return false }
+        if title.range(of: #"\b(top \d+|\d+ (things|stories|links)|(daily|weekly|morning|evening|market|news|ai) (digest|round-?up|recap|wrap|briefing|newsletter)|round-?ups?|digest|week in review|what you missed)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
         return routineHeadlinePattern.firstMatch(in: title, range: range) != nil
     }
 
