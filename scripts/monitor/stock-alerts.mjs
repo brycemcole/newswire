@@ -152,7 +152,7 @@ export async function runStockAlerts() {
       for (const event of sessionAlertEvents(JSON.parse(device.session_alerts), schedule, quotes, values)) {
         const client = connect(device.environment === 'sandbox' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com');
         client.on('error', () => {});
-        const result = await send(client, jwt, device, { aps: { alert: { title: event.title, body: event.body }, sound: 'default', 'thread-id': 'market-session' }, ...(event.symbol ? { symbol: event.symbol } : { market_session: true }) });
+        const result = await send(client, jwt, device, { aps: { alert: { title: event.title, body: event.body }, sound: 'default', 'thread-id': 'market-session' }, ...(event.symbol ? { symbol: event.symbol } : { market_session: true }) }, 'alert', 'price');
         client.close();
         if (result.status === 200) { values[event.key] = { at: new Date().toISOString(), armed: false }; delivered++; }
         else failures.push(`session push ${result.status} ${result.reason ?? ''}`);
@@ -193,7 +193,7 @@ export async function runStockAlerts() {
         for (const event of events) {
           const client = connect(device.environment === 'sandbox' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com');
           client.on('error', () => {});
-          const result = await send(client, jwt, device, { aps: { alert: { body: event.title }, sound: 'default', 'thread-id': `stock:${symbol}` }, symbol });
+          const result = await send(client, jwt, device, { aps: { alert: { body: event.title }, sound: 'default', 'thread-id': `stock:${symbol}` }, symbol }, 'alert', 'price');
           client.close();
           if (result.status !== 200) { failures.push(`stock push ${result.status} ${result.reason ?? ''}`); continue; }
           for (const key of event.marks) deviceState[key] = { at: new Date().toISOString(), ...(event.quoteAt ? { quoteAt: event.quoteAt, armed: false } : {}) };
