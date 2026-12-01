@@ -316,9 +316,12 @@ def compute_chronos2_rolling_vol(daily_log_rets: np.ndarray, horizon_days: int, 
         preds: List[float] = []
         bs = 32
         for start in range(0, len(ctx_list), bs):
-            chunk = torch.stack(ctx_list[start : start + bs])
+            # Chronos-2 expects 3D input (batch, n_variates=1, context_length)
+            chunk = torch.stack(ctx_list[start : start + bs]).unsqueeze(1)
             quantiles, _ = pipe.predict_quantiles(chunk, prediction_length=horizon_days, quantile_levels=[0.5])
-            med = quantiles[:, :, 0].mean(dim=1).cpu().numpy() * math.sqrt(horizon_days) * math.sqrt(math.pi / 2.0)
+            # quantiles shape: (batch, n_variates, prediction_length, n_quantiles) or (batch, prediction_length, n_quantiles)
+            q_arr = quantiles.squeeze(1) if quantiles.ndim == 4 else quantiles
+            med = q_arr[:, :, 0].mean(dim=1).cpu().numpy() * math.sqrt(horizon_days) * math.sqrt(math.pi / 2.0)
             preds.extend(med.tolist())
         last_val = np.nan
         idx_map = dict(zip(batch_indices, preds))
