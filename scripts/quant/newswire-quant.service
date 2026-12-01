@@ -1,0 +1,12 @@
+[Unit]
+Description=Newswire Quant multi-horizon forecasting, options ingestion, and self-correction loop
+After=network-online.target newswire-server.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/newswire
+ExecStart=/usr/bin/node %h/newswire/scripts/quant/daemon.mjs --no-alert
+TimeoutStartSec=240
+UMask=0077
+Nice=10
+MemoryMax=512M

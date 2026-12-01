@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly Newswire Quant bitemporal snapshot export & R2 sync (02:30 ET)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

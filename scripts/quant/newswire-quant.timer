@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Newswire Quant ingestion, forecasting, and self-correction every 5 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,493 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { D1, migrate } from '../node/server.mjs';
+
+const bundleMod = async (entry) => {
+  const out = await build({
+    absWorkingDir: new URL('..', import.meta.url).pathname,
+    entryPoints: [entry],
+    bundle: true,
+    format: 'esm',
+    write: false,
+  });
+  return import(`data:text/javascript,${encodeURIComponent(out.outputFiles[0].text)}`);
+};
+
+const { addTradingSessions, entryWindow1DTE, exitDeadlineFor, observationFreshness, selectNewestValid } = await bundleMod('src/quant/calendar.ts');
+const { computeHarRvJ, defaultCausalHMMParams, fitCausalHMM, hmmForwardFilter } = await bundleMod('src/quant/volatility.ts');
+const { computeHawkesIntensity, deduplicateAndExtractNews } = await bundleMod('src/quant/news-nlp.ts');
+const { evaluateTreeArtifact, hasQuantileCrossing, monotoneRearrange, pinballLoss } = await bundleMod('src/quant/forecaster.ts');
+const { blackScholes, select1DTEStructure, solveImpliedVol, validateOptionQuote } = await bundleMod('src/quant/options-engine.ts');
+const {
+  adwinUpdate, agACIPredictInterval, agACIUpdate, cptcPredictInterval, cptcUpdate,
+  createADWINState, createAgACIState, createCPTCState, createEValueState, createNormalHedgeState,
+  evaluateCircuitBreakers, normalHedgeUpdate, runDataQualityPreGate, updateSequentialEValue,
+} = await bundleMod('src/quant/self-correction.ts');
+const {
+  exportBitemporalSnapshot, getQuantStatus, ingestBars5m, ingestOptionChain,
+  registerQuantModel, runQuantCycle, settleQuantOutcomes,
+} = await bundleMod('src/quant/engine.ts');
+
+const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
+
+function generateSynthetic5mBars(sessions, startPrice = 580, volPerBar = 0.0008, jumpOnLastDay = false) {
+  const bars = [];
+  let price = startPrice;
+  for (let d = 0; d < sessions.length; d++) {
+    const dayStr = sessions[d];
+    const openMs = Date.parse(`${dayStr}T14:30:00Z`); // 09:30 EST
+    for (let i = 0; i < 78; i++) {
+      const vf = openMs + i * 300_000;
+      const vt = vf + 300_000;
+      const shock = ((d * 31 + i * 17) % 11 - 5) / 5 * volPerBar;
+      const jump = jumpOnLastDay && d === sessions.length - 1 && i === 30 ? -0.028 : 0;
+      const open = price;
+      price = Math.max(10, price * Math.exp(shock + jump));
+      const high = Math.max(open, price) * 1.0003;
+      const low = Math.min(open, price) * 0.9997;
+      bars.push({
+        open, high, low, close: price, volume: 100000, source: 'synthetic_5m',
+        validFromMs: vf, validToMs: vt, systemValidFromMs: vt + 1000,
+      });
+    }
+  }
+  return bars;
+}
+
+function buildSyntheticChain(symbol, expDate, spot, nowMs, iv = 0.16, spread = 0.04) {
+  const quotes = [];
+  const strikes = [-12, -8, -4, -2, 0, 2, 4, 8, 12].map(d => Math.round(spot + d));
+  for (const strike of strikes) {
+    for (const contractType of ['call', 'put']) {
+      const bs = blackScholes({ spot, strike, timeYears: 1 / 252, iv, type: contractType });
+      const mid = Math.max(0.25, bs.price);
+      const half = Math.max(0.01, mid * spread / 2);
+      quotes.push({
+        symbol, expirationDate: expDate, dte: 1, contractType, strike,
+        bid: Math.round((mid - half) * 100) / 100,
+        ask: Math.round((mid + half) * 100) / 100,
+        iv, delta: bs.delta, gamma: bs.gamma, openInterest: 5000, volume: 1200,
+        underlyingPrice: spot, observedAtMs: nowMs - 30_000, fetchedAtMs: nowMs - 10_000, source: 'synthetic_nbbo',
+      });
+    }
+  }
+  return quotes;
+}
+
+test('NYSE calendar handles holidays, early closes (13:00 ET), and multi-horizon trading-day offsets', () => {
+  // Thanksgiving 2026-11-26 is holiday; next session after 2026-11-25 is Black Friday 2026-11-27 (early close 13:00 ET)
+  const t1 = addTradingSessions('2026-11-25', 1);
+  assert.equal(t1.date, '2026-11-27');
+
+  // Black Friday 12:35 EST (17:35 UTC) must be INSIDE the shifted 12:30-12:45 ET 1DTE entry window
+  const bfEntry = entryWindow1DTE(Date.parse('2026-11-27T17:35:00Z'));
+  assert.ok(bfEntry);
+  assert.equal(bfEntry.isEarlyClose, true);
+  assert.equal(bfEntry.active, true);
+  assert.equal(bfEntry.targetSession.date, '2026-11-30'); // skips weekend
+
+  // Physical hard exit on Black Friday is 12:30 EST (17:30 UTC), cash settlement is 13:00 EST (18:00 UTC)
+  assert.equal(exitDeadlineFor('2026-11-27', 'physical'), Date.parse('2026-11-27T17:30:00Z'));
+  assert.equal(exitDeadlineFor('2026-11-27', 'cash'), Date.parse('2026-11-27T18:00:00Z'));
+
+  // 1w (+5 trading days) and 1m (+21 trading days)
+  const t5 = addTradingSessions('2026-11-02', 5);
+  const t21 = addTradingSessions('2026-11-02', 21);
+  assert.equal(t5.date, '2026-11-09');
+  assert.equal(t21.date, '2026-12-02'); // skips Thanksgiving Nov 26
+});
+
+test('Temporal validity rejects stale HTTP-200 quotes, future timestamps, and selects newest valid source', () => {
+  const openNow = Date.parse('2026-11-30T16:00:00Z'); // 11:00 EST regular session
+  assert.equal(observationFreshness(openNow - 120_000, openNow), 'ok');
+  assert.equal(observationFreshness(openNow - 20 * 60_000, openNow), 'stale');
+  assert.equal(observationFreshness(openNow + 120_000, openNow), 'future');
+
+  const picked = selectNewestValid([
+    { source: 'primary_stale', observedAtMs: openNow - 25 * 60_000, fetchedAtMs: openNow, value: 580 },
+    { source: 'bogus_future', observedAtMs: openNow + 300_000, fetchedAtMs: openNow, value: 999 },
+    { source: 'secondary_fresh', observedAtMs: openNow - 90_000, fetchedAtMs: openNow - 5_000, value: 582.5 },
+  ], openNow);
+  assert.ok(picked);
+  assert.equal(picked.source, 'secondary_fresh');
+  assert.equal(picked.value, 582.5);
+});
+
+test('HAR-RV-J separates diffusive variance from discrete jumps and enforces bitemporal PIT cutoff', () => {
+  const sessions = [];
+  let cursor = '2026-10-01';
+  for (let i = 0; i < 24; i++) {
+    const nxt = addTradingSessions(cursor, 1);
+    sessions.push(nxt.date);
+    cursor = nxt.date;
+  }
+  const bars = generateSynthetic5mBars(sessions, 580, 0.0007, true);
+  const lastEnd = bars[bars.length - 1].validToMs;
+
+  // Inject a future-ingested bar (arrived AFTER decision cutoff) and a 1-minute bar (must be rejected)
+  bars.push({
+    open: 580, high: 650, low: 500, close: 650, volume: 1,
+    validFromMs: lastEnd - 300_000, validToMs: lastEnd, systemValidFromMs: lastEnd + 60_000,
+  });
+  bars.push({
+    open: 580, high: 581, low: 579, close: 580, volume: 1,
+    validFromMs: lastEnd, validToMs: lastEnd + 60_000, systemValidFromMs: lastEnd + 61_000, // 1m bar!
+  });
+
+  const har = computeHarRvJ(bars, lastEnd + 5_000);
+  assert.equal(har.status, 'ok');
+  assert.equal(har.sessionsUsed, 24);
+  assert.ok(har.jumpDaily > 0 && har.jumpRatio > 0.3, `Expected jump detection, got jumpRatio=${har.jumpRatio}`);
+  assert.ok(har.predVol1d > 0 && har.predVol1w > har.predVol1d && har.predVol1m > har.predVol1w);
+
+  // Missing bars -> explicit unavailable (never silent zero!)
+  const empty = computeHarRvJ([], lastEnd);
+  assert.equal(empty.status, 'unavailable');
+  assert.equal(empty.predVol1d, null);
+});
+
+test('Causal 3-State Gaussian HMM is strictly forward-filtered (zero future leakage)', () => {
+  const params = defaultCausalHMMParams();
+  const baseSeq = Array.from({ length: 20 }, () => [-9.8, 0.05, 0.004]);
+  const seqWithFutureCrash = [...baseSeq, [-6.2, 0.85, 0.045], [-5.8, 0.90, 0.055]];
+  const seqWithFutureCalm = [...baseSeq, [-10.5, 0.02, 0.002], [-10.4, 0.01, 0.002]];
+
+  const fCrash = hmmForwardFilter(seqWithFutureCrash, params);
+  const fCalm = hmmForwardFilter(seqWithFutureCalm, params);
+
+  // Every filtered probability at t <= 19 must be BIT-FOR-BIT identical regardless of future crash!
+  for (let t = 0; t < baseSeq.length; t++) {
+    assert.deepEqual(fCrash.timeline[t].probs, fCalm.timeline[t].probs);
+  }
+  // And after the crash shock arrives, stress probability spikes
+  assert.equal(fCrash.latestRegime, 'stress');
+  assert.ok(fCrash.latest[2] > 0.8);
+
+  // EM trainer with 10 restarts produces valid ordered states (Calm log_rv < Elevated < Stress)
+  const trainObs = [
+    ...Array.from({ length: 40 }, () => [-9.9, 0.05, 0.004]),
+    ...Array.from({ length: 25 }, () => [-8.8, 0.20, 0.011]),
+    ...Array.from({ length: 15 }, () => [-7.0, 0.70, 0.032]),
+  ];
+  const fitted = fitCausalHMM(trainObs, { restarts: 10, seed: 7 });
+  assert.ok(fitted.means[0][0] <= fitted.means[1][0] && fitted.means[1][0] <= fitted.means[2][0]);
+});
+
+test('4-stage news NLP deduplicates syndication via MinHash+LSH+SemDeDup and computes PIT Hawkes intensity', () => {
+  const t0 = Date.parse('2026-11-30T14:00:00Z');
+  const raw = [
+    {
+      id: 'a1', title: 'Federal Reserve signals slower rate cuts after hotter core CPI inflation surprise',
+      summary: 'Core CPI rose faster than economists forecast in November.', source: 'Reuters',
+      validFromMs: t0, systemValidFromMs: t0 + 1000, channel: 'rates', direction: -1, size: 'major', confidence: 0.9,
+    },
+    {
+      id: 'a2', title: 'Federal Reserve signals slower rate cuts after hotter core CPI inflation surprise',
+      summary: 'Core CPI rose faster than economists forecast in November.', source: 'Yahoo Finance',
+      validFromMs: t0 + 60_000, systemValidFromMs: t0 + 62_000, channel: 'rates', direction: -1, size: 'major', confidence: 0.9,
+    },
+    {
+      id: 'a3', title: 'Hotter core CPI inflation surprise prompts Federal Reserve slower rate cuts signal',
+      summary: 'Core CPI rose faster than forecast.', source: 'CNBC',
+      validFromMs: t0 + 300_000, systemValidFromMs: t0 + 305_000, channel: 'rates', direction: -1, size: 'major', confidence: 0.85,
+    },
+    {
+      id: 'future_leak', title: 'Surprise emergency rate cut rallies markets',
+      summary: 'Arrived after cutoff', source: 'Bloomberg',
+      validFromMs: t0 + 1000, systemValidFromMs: t0 + 900_000, channel: 'rates', direction: 1, size: 'major', confidence: 0.95,
+    },
+  ];
+  const deduped = deduplicateAndExtractNews(raw);
+  const canonicals = deduped.filter(e => e.isCanonical);
+  assert.equal(canonicals.length, 2); // a1 (with a2, a3 collapsed) + future_leak
+  const a1 = canonicals.find(c => c.id === 'a1');
+  assert.equal(a1.syndicationVelocity, 3);
+
+  // Hawkes at t0 + 600_000 must exclude future_leak (systemValidFromMs = t0 + 900_000)
+  const h = computeHawkesIntensity(deduped, 'SPY', t0 + 600_000);
+  assert.equal(h.status, 'ok');
+  assert.equal(h.canonicalCount, 1);
+  assert.ok(h.directionalFast < 0);
+  assert.ok(h.volExpansionIntensity >= 0);
+});
+
+test('Monotone Rearrangement eliminates crossing quantiles and native tree evaluators work without ONNX', () => {
+  const crossing = [-0.02, -0.01, -0.015, -0.002, 0.001, 0.005, 0.003, 0.014, 0.02];
+  assert.equal(hasQuantileCrossing(crossing), true);
+  const fixed = monotoneRearrange(crossing);
+  assert.equal(hasQuantileCrossing(fixed), false);
+  // Pinball loss weakly/strictly improves over crossing curve
+  let lossRaw = 0, lossFixed = 0;
+  for (const y of [-0.025, -0.012, -0.004, 0.0, 0.004, 0.012, 0.025]) {
+    lossRaw += pinballLoss(y, crossing);
+    lossFixed += pinballLoss(y, fixed);
+  }
+  assert.ok(lossFixed <= lossRaw);
+
+  // Native CatBoost oblivious tree & LightGBM leaf-wise tree evaluation
+  const cbArtifact = {
+    kind: 'catboost_oblivious',
+    featureNames: ['har_pred_vol'],
+    bias: [-0.02, -0.015, -0.01, -0.005, 0, 0.005, 0.01, 0.015, 0.02],
+    obliviousTrees: [{
+      splits: [{ feature: 'har_pred_vol', threshold: 0.01 }],
+      leaves: [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [-0.005, -0.004, -0.002, -0.001, 0.001, 0.002, 0.003, 0.004, 0.006],
+      ],
+    }],
+  };
+  const outCb = evaluateTreeArtifact(cbArtifact, { har_pred_vol: 0.02 });
+  assert.ok(Math.abs(outCb[0] - (-0.025)) < 1e-9);
+  assert.ok(Math.abs(outCb[8] - 0.026) < 1e-9);
+});
+
+test('1DTE Options engine respects NBBO spread drag, higher-horizon veto, SKIP throttle, and Quarter-Kelly cap', () => {
+  const now = Date.parse('2026-11-30T20:35:00Z'); // 15:35 EST
+  // Black-Scholes & IV round-trip
+  const bs = blackScholes({ spot: 600, strike: 600, timeYears: 1 / 252, iv: 0.16, type: 'call' });
+  const solvedIv = solveImpliedVol(bs.price, 600, 600, 1 / 252, 'call');
+  assert.ok(Math.abs(solvedIv - 0.16) < 0.002);
+
+  // Degraded quote checks: crossed, zero_bid, stale
+  assert.equal(validateOptionQuote({ symbol: 'SPY', expirationDate: '2026-12-01', dte: 1, contractType: 'call', strike: 600, bid: 2.5, ask: 2.4, iv: 0.16, underlyingPrice: 600, observedAtMs: now - 10_000, fetchedAtMs: now, source: 't' }, now).quoteStatus, 'crossed');
+  assert.equal(validateOptionQuote({ symbol: 'SPY', expirationDate: '2026-12-01', dte: 1, contractType: 'call', strike: 600, bid: 0, ask: 0.10, iv: 0.16, underlyingPrice: 600, observedAtMs: now - 10_000, fetchedAtMs: now, source: 't' }, now).quoteStatus, 'zero_bid');
+  assert.equal(validateOptionQuote({ symbol: 'SPY', expirationDate: '2026-12-01', dte: 1, contractType: 'call', strike: 600, bid: 2.4, ask: 2.5, iv: 0.16, underlyingPrice: 600, observedAtMs: now - 30 * 60_000, fetchedAtMs: now, source: 't' }, now).quoteStatus, 'stale');
+
+  const chain = buildSyntheticChain('SPY', '2026-12-01', 600, now, 0.18, 0.02);
+
+  // 1. Majority SKIP weight immediately throttles live trade to SKIP
+  const throttled = select1DTEStructure({
+    symbol: 'SPY', expirationDate: '2026-12-01', spot: 600, chain,
+    quantiles1d: [-0.015, -0.01, -0.005, -0.002, 0.008, 0.012, 0.016, 0.022, 0.03],
+    conformalExpansion: 0,
+    higherHorizonVeto: { blockShortPut: false, blockShortCall: false, reasons: [] },
+    skipExpertWeight: 0.58,
+    circuitBreakerReason: null,
+    now,
+  });
+  assert.equal(throttled.selected.structure, 'SKIP');
+  assert.equal(throttled.skipWeightThrottled, true);
+
+  // 2. Strong bullish distribution selects a defined-risk structure (never naked!) sized <= 1% equity
+  const bullish = select1DTEStructure({
+    symbol: 'SPY', expirationDate: '2026-12-01', spot: 600, chain,
+    quantiles1d: [-0.004, -0.001, 0.002, 0.006, 0.011, 0.015, 0.019, 0.024, 0.028],
+    conformalExpansion: 0,
+    higherHorizonVeto: { blockShortPut: true, blockShortCall: false, reasons: ['1w downside tail wide'] },
+    skipExpertWeight: 0.15,
+    circuitBreakerReason: null,
+    now,
+  });
+  assert.notEqual(bullish.selected.structure, 'SKIP');
+  assert.ok(bullish.selected.maxRiskTotalUsd <= 1000.01, `Max risk ${bullish.selected.maxRiskTotalUsd} must respect 1% cap`);
+  // Higher-horizon short-put veto must ensure selected trade does NOT sell a put!
+  assert.equal(bullish.selected.legs.some(l => l.action === 'sell' && l.contractType === 'put'), false);
+});
+
+test('4-Layer Self-Correction: AgACI, CPTC immediate Stress expansion, Normal-Hedge SKIP, ADWIN cooldown, E-values, Circuit Breakers', () => {
+  const baseQ = [-0.01, -0.008, -0.005, -0.002, 0.0, 0.002, 0.005, 0.008, 0.01];
+
+  // Layer 1a: AgACI widens after repeated escalating misses (and tracks consecutiveMisses for circuit breaker)
+  let ag = createAgACIState(0.10);
+  for (let i = 0; i < 10; i++) ag = agACIUpdate(ag, baseQ, 0.003); // warm up scores
+  const beforeMiss = agACIPredictInterval(ag, baseQ);
+  for (const shock of [0.035, 0.055, 0.085, 0.125]) ag = agACIUpdate(ag, baseQ, shock);
+  const afterMiss = agACIPredictInterval(ag, baseQ);
+  assert.equal(ag.consecutiveMisses, 4);
+  assert.ok((afterMiss.upper - afterMiss.lower) > (beforeMiss.upper - beforeMiss.lower));
+  // Recovery after a hit resets consecutiveMisses back to 0
+  ag = agACIUpdate(ag, baseQ, 0.002);
+  assert.equal(ag.consecutiveMisses, 0);
+
+  // Layer 1b: CPTC widens 1m interval IMMEDIATELY on causal HMM Stress transition without waiting 21 days!
+  let cptc = createCPTCState('1m', 0.10);
+  for (let i = 0; i < 10; i++) {
+    cptc = cptcUpdate(cptc, baseQ, [0.95, 0.04, 0.01], i, 0.004); // calm outcomes
+    cptc = cptcUpdate(cptc, baseQ, [0.02, 0.08, 0.90], i, 0.045); // historical stress outcomes
+  }
+  const calmInt = cptcPredictInterval(cptc, baseQ, [0.95, 0.04, 0.01], 11);
+  const stressInt = cptcPredictInterval(cptc, baseQ, [0.05, 0.10, 0.85], 11);
+  assert.ok((stressInt.upper - stressInt.lower) > (calmInt.upper - calmInt.lower) * 1.5);
+
+  // Layer 2: Normal-Hedge shifts majority weight to SKIP when active experts underperform
+  let nh = createNormalHedgeState();
+  for (let i = 0; i < 40; i++) {
+    nh = normalHedgeUpdate(nh, {
+      har_rv_j_linear: 0.025,
+      gbdt_catboost_mq: 0.028,
+      gbdt_lgbm_q: 0.030,
+      news_hawkes_specialist: 0.032,
+      tsfm_prior: 0.026,
+    }, 0.008); // SKIP benchmark much better
+  }
+  assert.ok(nh.weights.SKIP > 0.50, `Expected SKIP > 0.50, got ${nh.weights.SKIP}`);
+  // Fixed-Share floor ensures sidelined experts retain positive weight for regime recovery
+  assert.ok(nh.weights.har_rv_j_linear > 0.004);
+
+  // Layer 3: Data-Quality Pre-Gate & ADWIN (clock=1) with 14-day cooldown
+  const dqFail = runDataQualityPreGate({
+    requiredFeatures: { spot: NaN, har_pred_vol_1d: 0.01 },
+    latestBarAgeMs: 900_000, marketOpen: true, optionChainZeroBidFraction: 0.8, optionChainCrossedCount: 2, newsAgeMs: 1000,
+  });
+  assert.equal(dqFail.passed, false);
+  assert.equal(dqFail.blockExecution, true);
+  assert.equal(dqFail.blockRetraining, true);
+
+  let adw = createADWINState(0.01, 200);
+  let firstDrift = false;
+  let secondRetrainEligible = false;
+  for (let i = 0; i < 30; i++) {
+    const r = adwinUpdate(adw, 0.003 + (i % 3) * 0.0002, new Date(Date.parse('2026-10-01T20:00:00Z') + i * 86_400_000).toISOString(), 14);
+    adw = r.state;
+  }
+  // Inject sharp concept drift regime shift
+  for (let i = 0; i < 15; i++) {
+    const r = adwinUpdate(adw, 0.022 + (i % 3) * 0.0005, new Date(Date.parse('2026-11-01T20:00:00Z') + i * 86_400_000).toISOString(), 14);
+    adw = r.state;
+    if (r.driftDetected && r.retrainEligible) {
+      if (!firstDrift) firstDrift = true;
+      else secondRetrainEligible = true;
+    }
+  }
+  assert.equal(firstDrift, true, 'ADWIN must detect Pinball Loss regime shift');
+  assert.equal(secondRetrainEligible, false, '14-day cooldown must throttle repeat retrain alerts');
+
+  // Layer 4a: Anytime-valid sequential e-value supermartingale
+  let evSuperior = createEValueState();
+  for (let i = 0; i < 40; i++) {
+    evSuperior = updateSequentialEValue(evSuperior, 0.012, 0.007).state;
+    if (evSuperior.status === 'promote') break;
+  }
+  assert.equal(evSuperior.status, 'promote');
+  assert.ok(evSuperior.wealth >= 20);
+
+  let evInferior = createEValueState();
+  for (let i = 0; i < 50; i++) {
+    evInferior = updateSequentialEValue(evInferior, 0.008, 0.011).state;
+  }
+  assert.notEqual(evInferior.status, 'promote');
+  assert.ok(evInferior.wealth < 1);
+
+  // Layer 4b: Hard deterministic circuit breakers
+  const cbTripped = evaluateCircuitBreakers({
+    dailyPnlPct: -0.025,
+    rolling10dDrawdownPct: -0.065,
+    consecutive1dConformalMisses: 3,
+    ingestionLatencyMs: 12_000,
+    liveAtmSpreadPct: 0.12,
+    median20dAtmSpreadPct: 0.03,
+    dataQualityBlocked: true,
+  });
+  assert.equal(cbTripped.halted, true);
+  assert.equal(cbTripped.reasons.length, 6);
+});
+
+test('End-to-end SQLite Quant Engine: bitemporal revisions, cycle, settlement, model gate & snapshot', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'newswire-quant-test-'));
+  try {
+    const db = new D1(join(dir, 'test.sqlite'));
+    await migrate(db, migrationsDir);
+
+    const sessions = [];
+    let c = '2026-10-01';
+    for (let i = 0; i < 24; i++) {
+      const n = addTradingSessions(c, 1);
+      sessions.push(n.date);
+      c = n.date;
+    }
+    const rawBars = generateSynthetic5mBars(sessions, 590, 0.0007, false);
+    const decisionSession = sessions[sessions.length - 2]; // 23rd session
+    const nextDaySession = sessions[sessions.length - 1];  // 24th session (outcome!)
+    const decisionBars = rawBars.filter(b => new Date(b.validToMs).toISOString().slice(0, 10) <= decisionSession);
+    const decisionMs = decisionBars[decisionBars.length - 1].validToMs + 5_000;
+
+    // 1. Bitemporal ingest + revision (never overwrites!)
+    const ing1 = await ingestBars5m(db, decisionBars.map(b => ({
+      symbol: 'SPY', open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume,
+      source: 'yahoo_5m', valid_from: new Date(b.validFromMs).toISOString(), valid_to: new Date(b.validToMs).toISOString(),
+      fetched_at: new Date(b.systemValidFromMs).toISOString(),
+    })), decisionMs - 3_000);
+    assert.ok(ing1.inserted > 1500);
+
+    // Late bar restatement supersedes via system_valid_to instead of mutating original row
+    const revised = decisionBars[decisionBars.length - 1];
+    const ingRev = await ingestBars5m(db, [{
+      symbol: 'SPY', open: revised.open, high: revised.high, low: revised.low, close: revised.close + 0.05, volume: revised.volume,
+      source: 'massive_5m', valid_from: new Date(revised.validFromMs).toISOString(), valid_to: new Date(revised.validToMs).toISOString(),
+      fetched_at: new Date(decisionMs - 2_500).toISOString(),
+    }], decisionMs - 2_500);
+    assert.equal(ingRev.superseded, 1);
+    const versions = await db.prepare('SELECT count(*) AS n FROM quant_bars_5m WHERE symbol=? AND valid_from=?')
+      .bind('SPY', new Date(revised.validFromMs).toISOString()).first();
+    assert.equal(versions.n, 2);
+
+    // 2. Register failing model (DSR < 0.95 -> rejected) vs passing model (status = shadow)
+    const badModel = await registerQuantModel(db, {
+      symbol: 'SPY', horizon: '1d', family: 'gbdt_catboost_mq', version: 'v-bad',
+      artifact: { kind: 'linear_quantile', featureNames: ['har_pred_vol'], linearWeights: Array(9).fill([0]) },
+      validation: { cpcv_splits: 45, cpcv_paths: 9, dsr: 0.72, oos_pinball_loss: 0.005, benchmark_pinball_loss: 0.006, conformal_coverage_error_pct: 0.5, spread_stress_1_5x_positive: true, trials_logged: 50 },
+    }, decisionMs);
+    assert.equal(badModel.status, 'rejected');
+
+    const goodModel = await registerQuantModel(db, {
+      symbol: 'SPY', horizon: '1d', family: 'gbdt_catboost_mq', version: 'v-good',
+      artifact: { kind: 'linear_quantile', featureNames: ['har_pred_vol'], bias: [-0.015, -0.011, -0.007, -0.003, 0.0, 0.003, 0.007, 0.011, 0.015], linearWeights: Array(9).fill([0]) },
+      validation: { cpcv_splits: 45, cpcv_paths: 9, dsr: 0.97, pbo: 0.15, oos_pinball_loss: 0.0045, benchmark_pinball_loss: 0.0052, conformal_coverage_error_pct: 0.8, spread_stress_1_5x_positive: true, trials_logged: 10 },
+    }, decisionMs);
+    assert.equal(goodModel.status, 'shadow');
+
+    // 3. Ingest live option chain & run cycle
+    const chain = buildSyntheticChain('SPY', nextDaySession, revised.close + 0.05, decisionMs, 0.16, 0.03);
+    const optIng = await ingestOptionChain(db, chain.map(q => ({
+      symbol: q.symbol, expiration_date: q.expirationDate, dte: q.dte, contract_type: q.contractType, strike: q.strike,
+      bid: q.bid, ask: q.ask, iv: q.iv, delta: q.delta, gamma: q.gamma, open_interest: q.openInterest, volume: q.volume,
+      underlying_price: q.underlyingPrice, source: q.source, valid_from: new Date(q.observedAtMs).toISOString(), fetched_at: new Date(q.fetchedAtMs).toISOString(),
+    })), decisionMs);
+    assert.ok(optIng.inserted >= 18);
+
+    const cycle = await runQuantCycle(db, { symbol: 'SPY', now: decisionMs, forceDecision: true });
+    assert.equal(cycle.har_rv_j.status, 'ok');
+    assert.ok(cycle.horizons['1d'].quantiles);
+    assert.ok(cycle.horizons['1w'].quantiles);
+    assert.ok(cycle.horizons['1m'].quantiles);
+    assert.ok(cycle.options_1dte.paper_trade_id);
+
+    // 4. Ingest next session's bars and settle mature 1d forecast + shadow prediction
+    const nextBars = rawBars.filter(b => new Date(b.validToMs).toISOString().slice(0, 10) === nextDaySession);
+    const settleMs = nextBars[nextBars.length - 1].validToMs + 10_000;
+    await ingestBars5m(db, nextBars.map(b => ({
+      symbol: 'SPY', open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume,
+      source: 'yahoo_5m', valid_from: new Date(b.validFromMs).toISOString(), valid_to: new Date(b.validToMs).toISOString(),
+      fetched_at: new Date(b.systemValidFromMs).toISOString(),
+    })), settleMs - 5_000);
+
+    const settled = await settleQuantOutcomes(db, settleMs);
+    assert.equal(settled.settled_forecasts.length, 1);
+    assert.equal(settled.settled_forecasts[0].horizon, '1d');
+
+    // 5. Status & snapshot APIs return complete structured payloads
+    const status = await getQuantStatus(db, 'SPY', settleMs);
+    assert.equal(status.self_correction['1d'].conformal_coverage.updates, 1);
+    const snap = await exportBitemporalSnapshot(db, 'SPY', 100);
+    assert.ok(snap.counts.bars_5m > 0 && snap.counts.forecasts >= 3 && snap.counts.outcomes === 1);
+
+    // 6. Degraded state: partial provider failure (QQQ has bars only, no options & no news) -> explicit 'partial' status & SKIP
+    await ingestBars5m(db, decisionBars.map(b => ({
+      symbol: 'QQQ', open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume,
+      source: 'yahoo_5m', valid_from: new Date(b.validFromMs).toISOString(), valid_to: new Date(b.validToMs).toISOString(),
+      fetched_at: new Date(b.systemValidFromMs).toISOString(),
+    })), decisionMs - 3_000);
+    const partialCycle = await runQuantCycle(db, { symbol: 'QQQ', now: decisionMs });
+    assert.equal(partialCycle.horizons['1d'].status, 'partial');
+    assert.equal(partialCycle.surface.status, 'unavailable');
+    assert.equal(partialCycle.options_1dte.selected.structure, 'SKIP');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

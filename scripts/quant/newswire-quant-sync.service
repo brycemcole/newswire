@@ -1,0 +1,12 @@
+[Unit]
+Description=Newswire Quant nightly bitemporal snapshot export & Cloudflare R2 sync
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/newswire
+ExecStart=/usr/bin/python3 %h/newswire/scripts/quant/r2-sync.py
+TimeoutStartSec=300
+UMask=0077
+Nice=15
+MemoryMax=512M

@@ -11,6 +11,8 @@ import { discoverQuestions, getDiscovery, recordDiscovery } from './research-dis
 import { inputsAt, loadBars } from './market-inputs';
 import { extract, ExtractError } from './extract';
 import { AIBroker, AIError } from './ai';
+import { handleQuantRoute } from './quant/routes';
+import { QuantError } from './quant/engine';
 
 interface Env {
   DB: D1Database;
@@ -26,6 +28,7 @@ interface Env {
   MASSIVE_API_KEY?: string;
   FMP_API_KEY?: string;
   COMPUTE?: DurableObjectNamespace;
+  QUANT_R2?: R2Bucket;
   ORIGIN_URL?: string;
   ORIGIN_TOKEN?: string;
 }
@@ -469,8 +472,14 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
   const write = path === '/v1/ingest' || (path === '/v1/stories' && request.method === 'POST') || (/^\/v1\/stories\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || (path === '/v1/devices' && request.method === 'GET') || (/^\/v1\/devices\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || path.startsWith('/v1/ai/worker/')
+    || (path.startsWith('/v1/quant/') && (request.method !== 'GET' || path === '/v1/quant/snapshot'))
     || (path.startsWith('/v1/research/') && !(path === '/v1/research/discovery' && request.method === 'GET')) || path === '/v1/ships' || path === '/v1/econ/events' || path === '/v1/econ/history' || path === '/v1/econ/series' || path === '/v1/econ/sources' || path === '/v1/market-pulse/impacts' || ['/v1/brain/posts', '/v1/brain/known', '/v1/brain/ai', '/v1/brain/taste'].includes(path);
   await authenticate(request, env, write);
+  if (path.startsWith('/v1/quant/')) {
+    const res = await handleQuantRoute(request, path, url, env.DB, req => readBody(req, 1500000));
+    if (res) return res;
+    throw new ApiError(404, 'not_found', 'Quant route not found');
+  }
   if (path.startsWith('/v1/ai/')) {
     if (!ai) throw new AIError(503, 'AI compute is unavailable');
     query(url.searchParams, []);
@@ -803,12 +812,13 @@ function compute(env: Env, name = 'compute-v2') { return env.COMPUTE!.get(env.CO
 async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker): Promise<Response> {
   let response: Response;
   try { response = await route(request, env, ctx, ai); } catch (error) {
-    if (!(error instanceof ApiError || error instanceof AIError || error instanceof ForecastError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
+    if (!(error instanceof ApiError || error instanceof AIError || error instanceof ForecastError || error instanceof QuantError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
       console.error('Request failed', new URL(request.url).pathname, error instanceof Error ? error.message : 'Unknown error');
     }
     response = error instanceof ApiError ? json({ error: { code: error.code, message: error.message } }, error.status)
       : error instanceof AIError ? json({ error: { code: 'ai_unavailable', message: error.message } }, error.status)
       : error instanceof ForecastError ? json({ error: { code: 'invalid_forecast', message: error.message } }, error.status)
+      : error instanceof QuantError ? json({ error: { code: 'invalid_quant', message: error.message } }, error.status)
       : error instanceof AgentResearchError ? json({ error: { code: error.status === 400 ? 'invalid_request' : 'unavailable', message: error.message } }, error.status)
       : error instanceof ExtractError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 415 ? 'unsupported_media_type' : 'upstream_unavailable', message: error.message } }, error.status)
       : error instanceof DataError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 404 ? 'not_found' : 'upstream_unavailable', message: error.message } }, error.status) : json({ error: { code: 'internal_error', message: 'Internal server error' } }, 500);
@@ -825,11 +835,57 @@ async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: A
   return secured;
 }
 
+async function handleQuantR2(request: Request, env: Env, path: string): Promise<Response> {
+  if (!env.QUANT_R2) return json({ error: { code: 'unavailable', message: 'QUANT_R2 bucket not bound' } }, 503);
+  if (!env.WRITER_TOKEN?.trim()) return json({ error: { code: 'unavailable', message: 'Authentication is not configured' } }, 503);
+  const bearer = /^Bearer ([^\s]+)$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
+  if (!bearer || bearer.length > 4096) return json({ error: { code: 'unauthorized', message: 'Writer bearer token required' } }, 401);
+  const digest = async (s: string) => new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(s)));
+  const [actual, writer] = await Promise.all([digest(bearer), digest(env.WRITER_TOKEN)]);
+  if (actual.reduce((diff, byte, i) => diff | (byte ^ writer[i]), 0) !== 0) {
+    return json({ error: { code: 'forbidden', message: 'Writer token required' } }, 403);
+  }
+  const key = decodeURIComponent(path.slice('/v1/quant/r2/'.length)).replace(/^\/+/, '');
+  if (!key && request.method === 'GET') {
+    const prefix = new URL(request.url).searchParams.get('prefix') ?? '';
+    const listed = await env.QUANT_R2.list({ prefix, limit: 200 });
+    return json({
+      bucket: 'newswire-quant',
+      objects: listed.objects.map(o => ({ key: o.key, size: o.size, uploaded: o.uploaded.toISOString(), etag: o.httpEtag })),
+      truncated: listed.truncated,
+    });
+  }
+  if (!key || key.includes('..') || !/^[a-zA-Z0-9._/-]{1,256}$/.test(key)) {
+    return json({ error: { code: 'invalid_request', message: 'Invalid R2 object key' } }, 400);
+  }
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    const obj = await env.QUANT_R2.get(key);
+    if (!obj) return json({ error: { code: 'not_found', message: 'Object not found' } }, 404);
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    headers.set('ETag', obj.httpEtag);
+    headers.set('Cache-Control', 'no-store');
+    if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+    return new Response(obj.body, { status: 200, headers });
+  }
+  if (request.method === 'PUT') {
+    const contentType = request.headers.get('Content-Type') ?? 'application/octet-stream';
+    const put = await env.QUANT_R2.put(key, request.body, { httpMetadata: { contentType } });
+    return json({ ok: true, key, size: put?.size ?? null, etag: put?.httpEtag ?? null }, 201);
+  }
+  return json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, 405);
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const reqUrl = new URL(request.url);
+    // Serve R2 snapshot/model bridge directly from Cloudflare edge ($0 egress, <2ms CPU, writer-auth only).
+    if (reqUrl.pathname === '/v1/quant/r2' || reqUrl.pathname.startsWith('/v1/quant/r2/')) {
+      return handleQuantR2(request, env, reqUrl.pathname === '/v1/quant/r2' ? '/v1/quant/r2/' : reqUrl.pathname);
+    }
     // With ORIGIN_URL set the API runs on the Mini; this Worker only keeps the public address and forwards.
-    if (env.ORIGIN_URL && new URL(request.url).pathname !== '/v1/brain/ai') {
-      const url = new URL(request.url), headers = new Headers(request.headers);
+    if (env.ORIGIN_URL && reqUrl.pathname !== '/v1/brain/ai') {
+      const url = reqUrl, headers = new Headers(request.headers);
       if (url.pathname === '/__cron') return new Response('Not found', { status: 404 });
       headers.set('X-Forwarded-Host', url.host);
       headers.set('X-Newswire-Origin', env.ORIGIN_TOKEN ?? '');
