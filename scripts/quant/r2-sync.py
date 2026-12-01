@@ -23,6 +23,7 @@ TABLES = [
     "quant_paper_trades",
     "quant_drift_events",
     "quant_models",
+    "econ_events",
 ]
 
 

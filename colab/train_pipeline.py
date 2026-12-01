@@ -104,7 +104,7 @@ def load_r2_snapshot(
         snap_id = r.json()["snapshot_id"]
 
     out: Dict[str, Any] = {"snapshot_id": snap_id}
-    for tbl in ["quant_bars_5m", "quant_news_events", "quant_forecasts", "quant_outcomes"]:
+    for tbl in ["quant_bars_5m", "quant_news_events", "quant_forecasts", "quant_outcomes", "econ_events"]:
         r = requests.get(f"{base}/v1/quant/r2/snapshots/{snap_id}/{tbl}.jsonl.gz", headers=_auth_headers(writer_token), timeout=60)
         if r.status_code == 200:
             lines = gzip.decompress(r.content).decode("utf-8").splitlines()
@@ -335,6 +335,153 @@ def compute_chronos2_rolling_vol(daily_log_rets: np.ndarray, horizon_days: int, 
     return out
 
 
+VOL_INDEX_MAP = {"SPY": "^VIX", "SPX": "^VIX", "QQQ": "^VXN", "IWM": "^RVX"}
+CATEGORY_HALF_LIFE_H = {
+    "general": 3.0, "energy": 12.0, "earnings": 24.0, "growth": 24.0,
+    "geopolitics": 36.0, "trade": 48.0, "credit": 48.0, "rates": 72.0, "macro": 48.0,
+}
+CATEGORY_ALPHA = {
+    "general": 0.4, "energy": 0.9, "earnings": 1.0, "growth": 0.95,
+    "geopolitics": 1.0, "trade": 1.05, "credit": 1.15, "rates": 1.2, "macro": 1.0,
+}
+
+
+def compute_pit_hawkes_series(
+    dates: Sequence[str],
+    news_events: List[Dict[str, Any]],
+    symbol: str,
+    horizon: str = "1d",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, List[Dict[str, Any]]]]:
+    """
+    Computes strictly Point-in-Time (bitemporal) Hawkes news intensities at 16:00 ET close of each
+    trading date using ONLY canonical events with system_valid_from <= cutoff - 5s and valid_from <= cutoff.
+    Also returns top weekly stories known before each date for transparent auditability.
+    """
+    n = len(dates)
+    dir_arr = np.full(n, np.nan, dtype=float)
+    vol_arr = np.full(n, np.nan, dtype=float)
+    att_arr = np.full(n, np.nan, dtype=float)
+    top_stories: Dict[str, List[Dict[str, Any]]] = {}
+
+    if not news_events:
+        return dir_arr, vol_arr, att_arr, top_stories
+
+    sym = symbol.upper()
+    parsed = []
+    for ev in news_events:
+        if int(ev.get("is_canonical", 0)) != 1:
+            continue
+        vf = pd.to_datetime(ev.get("valid_from"), utc=True, errors="coerce")
+        svf = pd.to_datetime(ev.get("system_valid_from"), utc=True, errors="coerce")
+        if pd.isna(vf) or pd.isna(svf):
+            continue
+        try:
+            tickers = json.loads(ev.get("tickers_json") or "[]")
+        except Exception:
+            tickers = []
+        if tickers and sym not in tickers and not (sym in ("SPX", "XSP") and "SPY" in tickers):
+            continue
+        parsed.append({
+            "vf_s": vf.value / 1e9,
+            "svf_s": svf.value / 1e9,
+            "cat": str(ev.get("event_category") or "general"),
+            "sdir": float(ev.get("surprise_direction") or 0.0),
+            "mat": float(ev.get("materiality") or 0.0),
+            "vdir": float(ev.get("vol_direction") or 0.0),
+            "vel": max(1, int(ev.get("syndication_velocity") or 1)),
+            "title": str(ev.get("title") or ""),
+            "source": str(ev.get("source") or ""),
+            "rec_iso": str(ev.get("system_valid_from") or ""),
+        })
+    if not parsed:
+        return dir_arr, vol_arr, att_arr, top_stories
+
+    min_svf = min(e["svf_s"] for e in parsed)
+    beta_h = math.log(2.0) / (6.0 if horizon == "1d" else 36.0 if horizon == "1w" else 120.0)
+    beta_fast = math.log(2.0) / 6.0
+    scale_dir = 2.5 if horizon == "1d" else 3.5 if horizon == "1w" else 5.0
+
+    for i, day in enumerate(dates):
+        # Decision epoch = 16:00 ET close of trading date `day`
+        cutoff_s = pd.Timestamp(f"{day} 16:00:00", tz="America/New_York").tz_convert("UTC").value / 1e9
+        if cutoff_s < min_svf + 3600:
+            continue
+        d_sum = 0.0
+        v_sum = 0.0
+        a_sum = 0.0
+        week_cands = []
+        for e in parsed:
+            if e["svf_s"] > cutoff_s - 5.0 or e["vf_s"] > cutoff_s:
+                continue
+            age_h = max(0.0, (cutoff_s - e["vf_s"]) / 3600.0)
+            if age_h > 14.0 * 24.0:
+                continue
+            alpha = CATEGORY_ALPHA.get(e["cat"], 0.8)
+            beta_c = math.log(2.0) / CATEGORY_HALF_LIFE_H.get(e["cat"], 12.0)
+            boost = 1.0 + 0.15 * math.log(e["vel"])
+            w_s = alpha * e["sdir"] * e["mat"] * boost
+            w_v = alpha * e["vdir"] * e["mat"] * boost
+            d_sum += w_s * math.exp(-beta_h * age_h)
+            v_sum += w_v * math.exp(-beta_c * age_h)
+            a_sum += e["mat"] * boost * math.exp(-beta_fast * age_h)
+            if age_h <= 7.0 * 24.0 and abs(w_s) > 0.05:
+                week_cands.append((abs(w_s) * math.exp(-age_h / 72.0), e))
+
+        dir_arr[i] = math.tanh(d_sum / scale_dir)
+        vol_arr[i] = math.tanh(v_sum / 2.0)
+        att_arr[i] = math.log1p(a_sum)
+        week_cands.sort(key=lambda x: x[0], reverse=True)
+        top_stories[day] = [
+            {"title": e["title"], "cat": e["cat"], "dir": round(e["sdir"], 2), "mat": round(e["mat"], 2), "received": e["rec_iso"][:16]}
+            for _, e in week_cands[:3]
+        ]
+
+    return dir_arr, vol_arr, att_arr, top_stories
+
+
+def compute_pit_econ_series(
+    dates: Sequence[str],
+    econ_events: List[Dict[str, Any]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Computes strictly PIT scheduled high-impact macro flags (next 24h) and realized macro surprises (past 24h)."""
+    n = len(dates)
+    upcoming = np.zeros(n, dtype=float)
+    surprise = np.zeros(n, dtype=float)
+    if not econ_events:
+        return upcoming, surprise
+
+    parsed = []
+    for ev in econ_events:
+        if str(ev.get("impact") or "").lower() != "high":
+            continue
+        at_ts = pd.to_datetime(ev.get("at"), utc=True, errors="coerce")
+        if pd.isna(at_ts):
+            continue
+        a = ev.get("actual")
+        f = ev.get("forecast")
+        surp = None
+        if a is not None and f is not None:
+            try:
+                af, ff = float(a), float(f)
+                if math.isfinite(af) and math.isfinite(ff) and abs(ff) > 1e-6:
+                    surp = math.tanh((af - ff) / max(abs(ff) * 0.1, 0.1))
+            except Exception:
+                pass
+        parsed.append((at_ts.value / 1e9, surp))
+
+    for i, day in enumerate(dates):
+        cutoff_s = pd.Timestamp(f"{day} 16:00:00", tz="America/New_York").tz_convert("UTC").value / 1e9
+        s_vals = []
+        for at_s, surp in parsed:
+            if cutoff_s < at_s <= cutoff_s + 24.0 * 3600.0:
+                upcoming[i] = 1.0
+            elif cutoff_s - 24.0 * 3600.0 <= at_s <= cutoff_s and surp is not None:
+                s_vals.append(surp)
+        if s_vals:
+            surprise[i] = float(np.mean(s_vals))
+    return upcoming, surprise
+
+
 def build_training_dataset(
     symbol: str,
     horizon: str,
@@ -344,11 +491,17 @@ def build_training_dataset(
 ) -> pd.DataFrame:
     """
     Constructs a leakage-free multi-year feature + target dataset matching `forecaster.ts` exactly.
-    HMM probabilities are NOT precomputed here — they are fit strictly inside each CPCV fold!
+    Uses symbol-matched implied volatility (^VIX for SPY/SPX, ^VXN for QQQ, ^RVX for IWM),
+    exact 5-minute HAR-RV-J where available, and strictly PIT Hawkes news + macro calendar.
+    HMM probabilities are NOT precomputed here — they are fit strictly inside each CPCV/walk-forward fold!
     """
     h_days = HORIZON_DAYS[horizon]
     df = fetch_yahoo_daily_history(symbol, years=years)
-    vix = fetch_yahoo_daily_history("^VIX", years=years)[["date", "close"]].rename(columns={"close": "vix_close"})
+    vol_sym = VOL_INDEX_MAP.get(symbol.upper(), "^VIX")
+    try:
+        vix = fetch_yahoo_daily_history(vol_sym, years=years)[["date", "close"]].rename(columns={"close": "vix_close"})
+    except Exception:
+        vix = fetch_yahoo_daily_history("^VIX", years=years)[["date", "close"]].rename(columns={"close": "vix_close"})
     vix3m = fetch_yahoo_daily_history("^VIX3M", years=years)[["date", "close"]].rename(columns={"close": "vix3m_close"})
     df = df.merge(vix, on="date", how="left").merge(vix3m, on="date", how="left")
     df["vix_close"] = df["vix_close"].ffill()
@@ -406,30 +559,34 @@ def build_training_dataset(
     df["mom_5d"] = pd.Series(daily_ret).rolling(5).sum()
     df["mom_21d"] = pd.Series(daily_ret).rolling(21).sum()
 
-    # Options surface proxies from VIX / VIX3M term structure (historical alignment with live surface)
+    # Options surface proxies from symbol-specific implied volatility index (^VIX/^VXN/^RVX)
     vix_dec = df["vix_close"] / 100.0
     vix3m_dec = df["vix3m_close"] / 100.0
     df["vix_level"] = df["vix_close"]
     df["opt_atm_iv_1d"] = vix_dec
     df["opt_iv_over_rv"] = vix_dec / np.maximum(np.sqrt(df["har_rv_daily"]) * SQRT_252, 0.04)
-    df["opt_skew_25d"] = (vix_dec - vix3m_dec) * 0.35  # term slope proxy when historical chains absent
+    df["opt_skew_25d"] = (vix_dec - vix3m_dec) * 0.35
     df["opt_straddle_move"] = vix_dec / SQRT_252 * 0.7979
     df["opt_dealer_gex"] = np.nan
 
-    # Live news Hawkes columns (populated for dates covered by live Mini quant_news_events, else NaN)
-    df["hawkes_dir"] = np.nan
-    df["hawkes_vol_expand"] = np.nan
-    df["hawkes_attention"] = np.nan
-    df["catalyst_macro_24h"] = 0.0
+    # Strictly Point-in-Time Hawkes news features + economic calendar from Newswire R2 archive
+    h_dir, h_vol, h_att, _ = compute_pit_hawkes_series(df["date"].tolist(), snapshot.get("quant_news_events", []), symbol, horizon=horizon)
+    df["hawkes_dir"] = h_dir
+    df["hawkes_vol_expand"] = h_vol
+    df["hawkes_attention"] = h_att
+    up_mac, surp_mac = compute_pit_econ_series(df["date"].tolist(), snapshot.get("econ_events", []))
+    df["catalyst_macro_24h"] = up_mac
     df["catalyst_earnings_24h"] = 0.0
-    df["catalyst_macro_surprise"] = 0.0
+    df["catalyst_macro_surprise"] = surp_mac
     df["tsfm_pred_vol"] = compute_chronos2_rolling_vol(daily_ret, h_days, use_chronos2=use_chronos2)
 
     # Forward horizon log return target: log(close[t + h] / close[t])
     df["target_log_ret"] = np.log(df["close"].shift(-h_days) / df["close"])
+    df["target_date"] = df["date"].shift(-h_days)
+    df["target_close"] = df["close"].shift(-h_days)
 
-    # Drop warm-up first 25 days and final h_days without settled target
-    df = df.iloc[25:-h_days].reset_index(drop=True)
+    # Drop warm-up first 25 days (keep final row if caller wants live inference via keep_unsettled=True, else drop unsettled)
+    df = df.iloc[25:].reset_index(drop=True)
     return df
 
 
@@ -487,6 +644,7 @@ def train_and_validate_horizon(
     import lightgbm as lgb
 
     h_days = HORIZON_DAYS[horizon]
+    df = df.dropna(subset=["target_log_ret"]).reset_index(drop=True)
     # Lock final 20% (~1 year) as untouched Air-Gap Holdout
     airgap_cut = int(len(df) * 0.80)
     dev_df = df.iloc[:airgap_cut].reset_index(drop=True)

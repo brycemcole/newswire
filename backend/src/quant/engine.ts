@@ -281,7 +281,7 @@ export async function syncNewswireNewsToQuant(db: DB, now = Date.now()): Promise
   const sinceIso = new Date(now - 72 * 3600_000).toISOString();
   const [impacts, stories] = await Promise.all([
     db.prepare(
-      'SELECT id, title, summary, source, published_at, received_at, direction, channel, size, confidence FROM pulse_impacts WHERE received_at >= ? ORDER BY received_at ASC LIMIT 400',
+      'SELECT id, title, source, published_at, received_at, direction, channel, size, confidence FROM pulse_impacts WHERE received_at >= ? ORDER BY received_at ASC LIMIT 400',
     ).bind(sinceIso).all<any>().catch(() => ({ results: [] })),
     db.prepare(
       'SELECT id, title, summary, source, tickers, published_at, received_at FROM stories WHERE retracted_at IS NULL AND received_at >= ? ORDER BY received_at ASC LIMIT 400',
@@ -296,7 +296,7 @@ export async function syncNewswireNewsToQuant(db: DB, now = Date.now()): Promise
     raw.push({
       id: `imp_${row.id}`,
       title: String(row.title ?? ''),
-      summary: String(row.summary ?? ''),
+      summary: '',
       source: String(row.source ?? 'newswire'),
       validFromMs: vf,
       systemValidFromMs: svf,
