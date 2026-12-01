@@ -27,7 +27,7 @@ async function notify(title, body) {
     const group = targets.filter(device => device.environment === environment);
     if (!group.length) continue;
     const client = connect(host);
-    await Promise.all(group.map(device => send(client, jwt, device, { aps: { alert: { title, body }, sound: 'default' } })));
+    await Promise.all(group.map(device => send(client, jwt, device, { aps: { alert: { title, body }, sound: 'default' } }, 'alert', 'ops')));
     client.close();
   }
 }
