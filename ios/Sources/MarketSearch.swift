@@ -583,7 +583,7 @@ struct MarketSearchSheet: View, Equatable {
 
     private var overview: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 14) {
                 if !recents.isEmpty && searching { recentSection }
                 section("Stocks") {
                     indices
@@ -728,7 +728,7 @@ struct MarketSearchSheet: View, Equatable {
     }
 
     private var movers: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(screeners.pinnedPresets) { preset in
                 let rows = screeners.rows(preset)
                 let state = screeners.state(preset)
@@ -800,7 +800,7 @@ struct MarketSearchSheet: View, Equatable {
     }
 
     private func section<Accessory: View, Content: View>(_ title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
@@ -862,7 +862,7 @@ struct MarketRow: View {
             .frame(minWidth: 76, alignment: .trailing)
         }
         .padding(.horizontal, inset)
-        .frame(minHeight: 60)
+        .frame(minHeight: 50)
         .contentShape(.rect)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibility)
