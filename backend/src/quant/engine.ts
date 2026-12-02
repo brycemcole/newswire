@@ -1103,12 +1103,19 @@ export async function registerQuantModel(db: DB, input: RegisterModelInput, now 
 
 export async function getQuantStatus(db: DB, symbol = 'SPY', now = Date.now()) {
   const sym = normalizeQuantSymbol(symbol);
-  const [risk, states, models, recentDrift, latestForecasts, barCount, optCount, newsCount] = await Promise.all([
+  const [risk, states, models, recentDrift, latestForecasts, recentOutcomes, barCount, optCount, newsCount] = await Promise.all([
     loadPaperRiskSummary(db, now),
     db.prepare('SELECT horizon, state_json, updated_at FROM quant_state WHERE symbol=?').bind(sym).all<any>(),
     db.prepare('SELECT id, horizon, family, version, status, e_value, e_count, created_at, promoted_at FROM quant_models WHERE symbol=? ORDER BY created_at DESC LIMIT 20').bind(sym).all<any>(),
     db.prepare('SELECT id, horizon, kind, severity, metrics_json, attribution_json, r2_snapshot_id, created_at FROM quant_drift_events WHERE symbol=? ORDER BY created_at DESC LIMIT 15').bind(sym).all<any>(),
     db.prepare('SELECT id, horizon, target_session, decision_at, data_status, baseline_price, quantiles_json, conformal_interval_json, hmm_probs_json, har_rv_json FROM quant_forecasts WHERE symbol=? ORDER BY decision_at DESC LIMIT 6').bind(sym).all<any>(),
+    db.prepare(
+      `SELECT o.forecast_id, o.horizon, o.target_session, o.baseline_price, o.baseline_at, o.endpoint_price, o.endpoint_at,
+              o.return_pct, o.in_interval_90, o.pinball_loss, o.winkler_score, o.ingested_at,
+              f.quantiles_json, f.conformal_interval_json
+       FROM quant_outcomes o JOIN quant_forecasts f ON f.id = o.forecast_id
+       WHERE o.symbol=? ORDER BY o.ingested_at DESC LIMIT 15`,
+    ).bind(sym).all<any>(),
     db.prepare('SELECT count(*) AS n, MAX(valid_to) AS latest FROM quant_bars_5m WHERE symbol=? AND system_valid_to IS NULL').bind(sym).first<{ n: number; latest: string | null }>(),
     db.prepare('SELECT count(*) AS n, MAX(valid_from) AS latest FROM quant_option_chains WHERE symbol=? AND system_valid_to IS NULL').bind(sym).first<{ n: number; latest: string | null }>(),
     db.prepare('SELECT count(*) AS n, MAX(system_valid_from) AS latest FROM quant_news_events WHERE is_canonical=1').first<{ n: number; latest: string | null }>(),
@@ -1176,6 +1183,22 @@ export async function getQuantStatus(db: DB, symbol = 'SPY', now = Date.now()) {
       conformal: r.conformal_interval_json ? JSON.parse(r.conformal_interval_json) : null,
       hmm: JSON.parse(r.hmm_probs_json),
       har_rv_j: JSON.parse(r.har_rv_json),
+    })),
+    recent_outcomes: (recentOutcomes.results ?? []).map(r => ({
+      forecast_id: r.forecast_id,
+      horizon: r.horizon,
+      target_session: r.target_session,
+      baseline_price: r.baseline_price,
+      baseline_at: r.baseline_at,
+      endpoint_price: r.endpoint_price,
+      endpoint_at: r.endpoint_at,
+      return_pct: r.return_pct,
+      in_interval_90: Boolean(r.in_interval_90),
+      pinball_loss: r.pinball_loss,
+      winkler_score: r.winkler_score,
+      ingested_at: r.ingested_at,
+      quantiles: r.quantiles_json ? JSON.parse(r.quantiles_json) : null,
+      conformal: r.conformal_interval_json ? JSON.parse(r.conformal_interval_json) : null,
     })),
     recent_drift_events: (recentDrift.results ?? []).map(r => ({
       ...r,
