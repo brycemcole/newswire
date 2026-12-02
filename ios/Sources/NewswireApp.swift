@@ -43,6 +43,12 @@ import SwiftUI
                     NavigationStack { PriceWatchView(preview: true) }
                 } else if MarketResearchFixture.launch != nil || CommandLine.arguments.contains("-openResearch") {
                     MarketResearchView()
+                } else if CommandLine.arguments.contains("-quantPreviewBottom") {
+                    QuantForecastView(preview: true, scrollToSection: "selfCorrection")
+                } else if CommandLine.arguments.contains("-quantPreview") {
+                    QuantForecastView(preview: true)
+                } else if CommandLine.arguments.contains("-quant") {
+                    QuantForecastView()
                 } else if CommandLine.arguments.contains("-notificationSetupPreview") {
                     NavigationStack { PushSettingsView(preview: PushStatusPreview.fromArguments) }
                 } else if CommandLine.arguments.contains("-savedStoriesPreview") {

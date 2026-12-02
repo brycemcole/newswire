@@ -497,6 +497,7 @@ struct PulseDetail: View {
     @State private var macro = MacroStore.shared
     @State private var reading: Story?
     @State private var showingResearch = false
+    @State private var showingQuant = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
 
@@ -523,6 +524,7 @@ struct PulseDetail: View {
                         hero(pulse)
                     }
                     PredictionHistorySection(symbol: store.symbol).id("predictionHistory")
+                    QuantOutlookStrip(symbol: store.symbol)
                     if let learning = pulse.learning {
                         Section {
                             DisclosureGroup("Prediction learning") {
@@ -591,13 +593,16 @@ struct PulseDetail: View {
             .navigationTitle("Market outlook")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { showingQuant = true } label: { Label("Quant", systemImage: "waveform.path.ecg") }
+                        .accessibilityHint("View multi-horizon quantile distributions and live self-correction")
                     Button { showingResearch = true } label: { Label("Research", systemImage: "doc.text.magnifyingglass") }
                         .accessibilityHint("View frozen forecasts and measured performance")
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .sheet(isPresented: $showingResearch) { MarketResearchView() }
+            .sheet(isPresented: $showingQuant) { QuantForecastView(initialSymbol: store.symbol) }
             .refreshable { await store.refresh(force: true) }
             .task(id: "\(store.symbol)-\(phase == .active)") {
                 guard phase == .active, !FinancialFreshnessPreview.active else { return }
