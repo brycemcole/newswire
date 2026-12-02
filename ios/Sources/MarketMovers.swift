@@ -88,19 +88,21 @@ struct MoverPillRows: View {
     let pills: [MoverPill]
     let onSelect: (String) -> Void
 
-    // Pills fill a row left to right and wrap to the next, with the same 8 pt gap between every pair.
-    // A two-row grid sized each column to its widest pill, which left uneven gaps.
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
-            FlowLayout(spacing: 8) {
-                ForEach(pills) { pill in
-                    Button { onSelect(pill.symbol) } label: { MoverPillLabel(pill: pill) }
-                        .buttonStyle(PressSpringStyle())
+        ScrollView(.horizontal) {
+            GlassEffectContainer(spacing: 8) {
+                LazyHGrid(rows: [GridItem(.fixed(44), spacing: 8), GridItem(.fixed(44), spacing: 8)], spacing: 8) {
+                    ForEach(pills) { pill in
+                        Button { onSelect(pill.symbol) } label: { MoverPillLabel(pill: pill) }
+                            .buttonStyle(PressSpringStyle())
+                    }
                 }
+                .padding(.horizontal, 16)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 16)
+        .scrollIndicators(.hidden)
+        .scrollClipDisabled()
+        .frame(height: 96)
     }
 }
 
@@ -108,28 +110,25 @@ private struct MoverPillLabel: View {
     let pill: MoverPill
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text(pill.label).font(.subheadline.weight(.semibold))
-            if let detail = pill.detail {
-                Text(detail)
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            if let change = pill.changePercent {
-                HStack(spacing: 3) {
-                    Image(systemName: change >= 0 ? "arrowtriangle.up.fill" : "arrowtriangle.down.fill").font(.system(size: 8))
-                    Text(String(format: "%.2f%%", abs(change)))
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(pill.label).font(.footnote.weight(.bold).monospaced()).lineLimit(1)
+                if let detail = pill.detail {
+                    Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(QuoteFormat.color(change))
+            }
+            Spacer(minLength: 0)
+            if let change = pill.changePercent {
+                Text(String(format: "%@%.1f%%", change >= 0 ? "+" : "−", abs(change)))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(QuoteFormat.color(change))
             }
         }
         .monospacedDigit()
-        .lineLimit(1)
-        .fixedSize()
-        .padding(.horizontal, 14)
-        .frame(height: 40)
-        .contentShape(.capsule)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .padding(.horizontal, 12)
+        .frame(width: 148, height: 44)
+        .contentShape(.rect(cornerRadius: 14))
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
     }
