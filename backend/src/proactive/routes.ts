@@ -9,21 +9,28 @@ import {
   ingestThesisEvidence,
   labelGateItem,
   listDepositPicks,
+  listFollowedInstitutions,
+  listInstitutionAlerts,
   listProactiveOwnerDevices,
   listRotationSignals,
   listTheses,
   logPaperCall,
   markGatePinged,
+  markInstitutionAlertsPinged,
   ProactiveError,
+  recordInstitutionFilingCheck,
   scoreGateStories,
   settlePaperLedger,
   storeRotationSignals,
+  syncFollowedInstitutions,
   syncPortfolioContext,
   updateDepositPickStatus,
   upsertThesis,
   type BrainTasteInput,
   type FinvizFlowInput,
+  type FollowedInstitutionInput,
   type GateStoryInput,
+  type InstitutionFilingCheckInput,
   type PortfolioPositionInput,
   type PriceObservation,
   type SectorQuoteInput,
@@ -41,6 +48,8 @@ export function isProactiveWriterRoute(path: string, method: string): boolean {
     '/v1/proactive/rotation/ingest',
     '/v1/proactive/ledger/call',
     '/v1/proactive/ledger/settle',
+    '/v1/proactive/institutions/ingest',
+    '/v1/proactive/institutions/pinged',
   ].includes(path);
 }
 
@@ -202,6 +211,37 @@ export async function handleProactiveRoute(
     const body = (await readBody(request)) as { prices?: Record<string, PriceObservation> };
     if (!body || !body.prices || typeof body.prices !== 'object') throw new ProactiveError('Expected { prices: { ... } }');
     return Response.json(await settlePaperLedger(db, body.prices));
+  }
+
+  if (path === '/v1/proactive/institutions') {
+    if (request.method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 20);
+      const [followed, alerts] = await Promise.all([
+        listFollowedInstitutions(db),
+        listInstitutionAlerts(db, Number.isFinite(limit) ? limit : 20),
+      ]);
+      return Response.json({ followed, alerts });
+    }
+    if (request.method === 'POST') {
+      const body = (await readBody(request)) as { institutions?: FollowedInstitutionInput[] };
+      if (!body || !Array.isArray(body.institutions)) throw new ProactiveError('Expected { institutions: [...] }');
+      return Response.json(await syncFollowedInstitutions(db, body.institutions), { status: 201 });
+    }
+    return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+  }
+
+  if (path === '/v1/proactive/institutions/ingest') {
+    if (request.method !== 'POST') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const body = (await readBody(request)) as InstitutionFilingCheckInput;
+    if (!body || typeof body !== 'object') throw new ProactiveError('Expected institution filing payload');
+    return Response.json(await recordInstitutionFilingCheck(db, body), { status: 201 });
+  }
+
+  if (path === '/v1/proactive/institutions/pinged') {
+    if (request.method !== 'POST') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const body = (await readBody(request)) as { ids?: string[] };
+    if (!body || !Array.isArray(body.ids)) throw new ProactiveError('Expected { ids: [...] }');
+    return Response.json({ marked: await markInstitutionAlertsPinged(db, body.ids.filter(i => typeof i === 'string')) });
   }
 
   return null;

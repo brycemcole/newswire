@@ -35,6 +35,8 @@ async function notifyOwnerDevicesOnly(notifications, ownerTokens, bearer) {
         id: item.id,
         url: item.url,
         feed: 'wire',
+        ...(item.data_route ? { data_route: item.data_route } : {}),
+        ...(item.symbol ? { symbol: item.symbol } : {}),
       };
       for (const device of group) {
         const result = await send(client, jwt, device, payload);
@@ -58,6 +60,7 @@ const args = new Set(process.argv.slice(2));
 const dryRun = args.has('--dry-run');
 const forceDraftPick = args.has('--draft-pick');
 const skipFinviz = args.has('--no-finviz');
+const forceCheck13F = args.has('--check-13f');
 
 const SECTOR_ETFS = ['XLK', 'XLC', 'XLY', 'XLP', 'XLE', 'XLF', 'XLV', 'XLI', 'XLB', 'XLRE', 'XLU'];
 
@@ -250,6 +253,102 @@ async function run() {
     }).catch(() => {});
   }
 
+  // 3b. Followed 13F Institutional Filers: detect new filings, portfolio overlaps & thesis evidence
+  const instRes = await api('/v1/proactive/institutions', bearer).catch(() => ({ followed: [], alerts: [] }));
+  const followedInstitutions = Array.isArray(instRes.followed) ? instRes.followed : [];
+  const pingedInstitutionAlertIds = [];
+  let checked13FCount = 0;
+  let new13FAlerts = 0;
+  const sixHoursMs = 6 * 3600 * 1000;
+
+  const parseChangePct = (label) => {
+    if (typeof label !== 'string') return null;
+    const match = /\(([+−-]?\d+(?:\.\d+)?)%\)/.exec(label);
+    if (!match) return null;
+    const val = Number(match[1].replace('−', '-'));
+    return Number.isFinite(val) ? val : null;
+  };
+
+  for (const inst of followedInstitutions.slice(0, 12)) {
+    const lastCheckedMs = inst.last_checked_at ? Date.parse(inst.last_checked_at) : 0;
+    if (!forceCheck13F && Number.isFinite(lastCheckedMs) && Date.now() - lastCheckedMs < sixHoursMs) continue;
+    try {
+      const payload = await api(`/v1/data/sec/institutions?manager=${encodeURIComponent(inst.cik)}`, bearer);
+      const sections = Array.isArray(payload.sections) ? payload.sections : [];
+      const overviewRows = sections.find(s => s.title === 'Quarter overview')?.rows ?? [];
+      const periodRow = overviewRows.find(r => r.label === 'Reporting period');
+      const period = periodRow?.value ?? '';
+      const filedMatch = /(\d{4}-\d{2}-\d{2})/.exec(periodRow?.detail ?? '');
+      const filedDate = filedMatch?.[1] ?? '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(period) || !/^\d{4}-\d{2}-\d{2}$/.test(filedDate)) continue;
+
+      const countOf = (label) => {
+        const raw = overviewRows.find(r => r.label === label)?.value;
+        const n = Number(String(raw ?? '').replace(/,/g, ''));
+        return Number.isFinite(n) ? n : 0;
+      };
+
+      const sectionMap = [
+        ['New positions', 'new'],
+        ['Increased positions', 'increased'],
+        ['Reduced positions', 'reduced'],
+        ['Exited positions', 'exited'],
+      ];
+      const changes = [];
+      for (const [title, action] of sectionMap) {
+        const rows = sections.find(s => s.title === title)?.rows ?? [];
+        for (const r of rows) {
+          if (!r?.symbol) continue;
+          changes.push({
+            symbol: r.symbol,
+            label: r.label ?? r.symbol,
+            action,
+            change_pct: action === 'exited' ? -100 : parseChangePct(r.change_label),
+            reported_value: r.value ?? null,
+            change_label: r.change_label ?? null,
+          });
+        }
+      }
+
+      const managerName = String(payload.title ?? inst.name).replace(/\s+institutional positions$/i, '').trim() || inst.name;
+      const checkRes = await api('/v1/proactive/institutions/ingest', bearer, {
+        method: 'POST',
+        body: {
+          cik: inst.cik,
+          manager_name: managerName,
+          period,
+          filed_date: filedDate,
+          new_count: countOf('New positions'),
+          increased_count: countOf('Increased positions'),
+          reduced_count: countOf('Reduced positions'),
+          exited_count: countOf('Exited positions'),
+          changes,
+        },
+      });
+      checked13FCount += 1;
+      new13FAlerts += checkRes.alerts_created ?? 0;
+
+      for (const cand of (checkRes.ping_candidates ?? []).slice(0, 3)) {
+        const isOverlap = cand.kind === 'portfolio_overlap' && cand.symbol;
+        pingNotifications.push({
+          id: cand.id,
+          title: cand.summary,
+          alert: {
+            title: isOverlap ? `13F Overlap · ${cand.symbol}` : `New 13F · ${cand.manager_name}`,
+            subtitle: `${cand.period} snapshot (filed ${cand.filed_date})`,
+            body: cand.summary,
+          },
+          url: payload.url ?? origin,
+          data_route: `data:sec/institutions?manager=${cand.cik}`,
+          tags: ['proactive', '13f'],
+        });
+        pingedInstitutionAlertIds.push(cand.id);
+      }
+    } catch {
+      // Skip individual SEC filer errors so the rest of the proactive run completes
+    }
+  }
+
   // 4. 1st and 15th $10 Deposit Pick (draft within 48h of deposit date or when forced)
   const picksRes = await api('/v1/proactive/picks', bearer);
   const nextDate = picksRes.next_deposit_date;
@@ -317,6 +416,9 @@ async function run() {
       if (pingedGateIds.length && apnsSent > 0) {
         await api('/v1/proactive/gate/pinged', bearer, { method: 'POST', body: { ids: pingedGateIds } });
       }
+      if (pingedInstitutionAlertIds.length && apnsSent > 0) {
+        await api('/v1/proactive/institutions/pinged', bearer, { method: 'POST', body: { ids: pingedInstitutionAlertIds } });
+      }
     }
   }
 
@@ -329,6 +431,8 @@ async function run() {
     thesis_at_risk_alerts: thesisScan.at_risk_alerts?.length ?? 0,
     rotation_stored: rotationRes.stored ?? 0,
     rotation_unreacted: rotationRes.unreacted_flags?.length ?? 0,
+    checked_13f: checked13FCount,
+    new_13f_alerts: new13FAlerts,
     drafted_pick: draftedPick ? `${draftedPick.action} ${draftedPick.symbol} ($${draftedPick.amount_usd})` : null,
     ledger_settlement: settlement,
     apns_sent: apnsSent,

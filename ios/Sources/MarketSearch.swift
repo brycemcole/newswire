@@ -7,7 +7,7 @@ enum MarketSearchSelection {
     }
 }
 
-nonisolated struct Spark: Sendable, Hashable {
+nonisolated struct Spark: Codable, Sendable, Hashable {
     let points: [Double]
     let baseline: Double?
 }
@@ -107,7 +107,7 @@ nonisolated enum QuoteFetchStatus: Equatable, Sendable {
     case failed
 }
 
-nonisolated struct MarketQuote: Sendable, Hashable, Identifiable {
+nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
     let symbol: String
     let name: String
     let type: String?
@@ -249,11 +249,22 @@ nonisolated struct MarketQuote: Sendable, Hashable, Identifiable {
         "LMT", "T", "PFE", "ARM", "SMCI", "DELL", "ANET", "MRVL", "TSM", "ASML", "FDX",
     ]
 
+    nonisolated private struct SavedSnapshot: Codable, Sendable {
+        let quotes: [String: MarketQuote]
+        let sparks: [String: Spark]
+        let quotedAt: [String: Date]
+        let sparkedAt: [String: Date]
+        let earningsCheckedAt: Date?
+    }
+
     private(set) var quotes: [String: MarketQuote] = [:]
     private(set) var sparks: [String: Spark] = [:]
     private(set) var quoteStatus: [String: QuoteFetchStatus] = [:]
     private var quotedAt: [String: Date] = [:]
     private var sparkedAt: [String: Date] = [:]
+    private var earningsCheckedAt: Date?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private let persistsToDisk: Bool
     @ObservationIgnored private let fetchQuotes: ([String]) async throws -> [MarketQuote]
     @ObservationIgnored private let fetchSparks: ([String]) async throws -> [String: Spark]
     @ObservationIgnored private let clock: () -> Date
@@ -261,15 +272,60 @@ nonisolated struct MarketQuote: Sendable, Hashable, Identifiable {
     init(
         fetchQuotes: @escaping ([String]) async throws -> [MarketQuote] = { try await MarketClient.quotes($0) },
         fetchSparks: @escaping ([String]) async throws -> [String: Spark] = { try await MarketClient.sparks($0) },
-        clock: @escaping () -> Date = { .now }
+        clock: @escaping () -> Date = { .now },
+        persistsToDisk: Bool = true
     ) {
         self.fetchQuotes = fetchQuotes
         self.fetchSparks = fetchSparks
         self.clock = clock
+        self.persistsToDisk = persistsToDisk
+        if persistsToDisk {
+            Task { [weak self] in
+                await self?.restoreFromDisk()
+            }
+        }
+    }
+
+    private func restoreFromDisk() async {
+        let loaded = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "market-board", key: "snapshot", as: SavedSnapshot.self)
+        }.value
+        guard let saved = loaded?.value else { return }
+        for (sym, quote) in saved.quotes where quotes[sym] == nil {
+            quotes[sym] = quote
+            quotedAt[sym] = saved.quotedAt[sym]
+            quoteStatus[sym] = .ok
+        }
+        for (sym, spark) in saved.sparks where sparks[sym] == nil {
+            sparks[sym] = spark
+            sparkedAt[sym] = saved.sparkedAt[sym]
+        }
+        if earningsCheckedAt == nil { earningsCheckedAt = saved.earningsCheckedAt }
+    }
+
+    private func schedulePersist() {
+        guard persistsToDisk else { return }
+        persistTask?.cancel()
+        let snapshot = SavedSnapshot(quotes: quotes, sparks: sparks, quotedAt: quotedAt, sparkedAt: sparkedAt, earningsCheckedAt: earningsCheckedAt)
+        persistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            DiskCache.save(namespace: "market-board", key: "snapshot", value: snapshot)
+        }
     }
 
     private func stale(_ stamp: Date?, _ limit: TimeInterval) -> Bool {
         stamp.map { clock().timeIntervalSince($0) > limit } ?? true
+    }
+
+    private var quoteTTL: TimeInterval {
+        let now = clock()
+        return (MarketClock.isExtendedTrading(now) || MarketClock.futuresScheduled(now)) ? 25 : 15 * 60
+    }
+
+    private var sparkTTL: TimeInterval {
+        let now = clock()
+        return (MarketClock.isExtendedTrading(now) || MarketClock.futuresScheduled(now)) ? 90 : 30 * 60
     }
 
     #if DEBUG
@@ -302,8 +358,11 @@ nonisolated struct MarketQuote: Sendable, Hashable, Identifiable {
     }
 
     func refresh(quotes wanted: [String], sparks sparkWanted: [String]) async {
-        let needQuotes = Array(Set(wanted.filter { stale(quotedAt[$0], 25) }))
-        let needSparks = Array(Set(sparkWanted.filter { stale(sparkedAt[$0], 90) }).prefix(20))
+        let qLimit = quoteTTL
+        let sLimit = sparkTTL
+        let needQuotes = Array(Set(wanted.filter { stale(quotedAt[$0], qLimit) }))
+        let needSparks = Array(Set(sparkWanted.filter { stale(sparkedAt[$0], sLimit) }).prefix(20))
+        guard !needQuotes.isEmpty || !needSparks.isEmpty else { return }
         let quoteResult: Result<[MarketQuote], Error>
         if needQuotes.isEmpty {
             quoteResult = .success([])
@@ -313,16 +372,31 @@ nonisolated struct MarketQuote: Sendable, Hashable, Identifiable {
         var s: [String: Spark]?
         if !needSparks.isEmpty { s = try? await fetchSparks(needSparks) }
         guard !Task.isCancelled else { return }
+        var changed = false
         switch quoteResult {
         case .success(let found):
             let returned = Set(found.map(\.symbol))
             let stamp = clock()
-            for quote in found { quotes[quote.symbol] = quote; quotedAt[quote.symbol] = stamp; quoteStatus[quote.symbol] = .ok }
+            for quote in found { quotes[quote.symbol] = quote; quotedAt[quote.symbol] = stamp; quoteStatus[quote.symbol] = .ok; changed = true }
             for symbol in needQuotes where !returned.contains(symbol) { quoteStatus[symbol] = .missing }
         case .failure:
             for symbol in needQuotes { quoteStatus[symbol] = .failed }
         }
-        for (symbol, spark) in s ?? [:] { sparks[symbol] = spark; sparkedAt[symbol] = clock() }
+        for (symbol, spark) in s ?? [:] { sparks[symbol] = spark; sparkedAt[symbol] = clock(); changed = true }
+        if changed { schedulePersist() }
+    }
+
+    /// Earnings dates for the 80+ bellwether names only change daily; refresh at most every 12 hours instead of every 30 seconds.
+    func refreshEarningsWatch() async {
+        guard stale(earningsCheckedAt, 12 * 3600) else { return }
+        do {
+            let found = try await fetchQuotes(Self.earningsWatch)
+            guard !Task.isCancelled else { return }
+            let stamp = clock()
+            for quote in found { quotes[quote.symbol] = quote; quotedAt[quote.symbol] = stamp; quoteStatus[quote.symbol] = .ok }
+            earningsCheckedAt = stamp
+            schedulePersist()
+        } catch {}
     }
 
     var upcomingEarnings: [MarketQuote] {
@@ -359,6 +433,9 @@ struct MarketSearchSheet: View, Equatable {
     @State private var screeners = ScreenerStore.shared
     @State private var screenerPreset: ScreenerPreset?
     @State private var watchlist = Watchlist.shared
+    @State private var institutional = InstitutionalDiscoveryStore.shared
+    @State private var followedInstitutions = FollowedInstitutionStore.shared
+    @State private var institutionMatches: [DataPayload.Row] = []
     @State private var selection: TextSelection?
     @FocusState private var searching: Bool
     @Environment(\.scenePhase) private var phase
@@ -416,6 +493,7 @@ struct MarketSearchSheet: View, Equatable {
             if !MarketSearchRecovery.shouldKeepCachedResults(matchesQuery: matchesQuery, query: text) {
                 matches = []
                 matchesQuery = ""
+                institutionMatches = []
             }
             searchFailed = false
             loading = !text.isEmpty
@@ -430,6 +508,9 @@ struct MarketSearchSheet: View, Equatable {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
 #endif
             guard !Task.isCancelled else { return }
+            async let managerSearch: [DataPayload.Row] = text.count >= 3
+                ? institutional.searchManagers(text)
+                : []
             do {
                 let found: [TickerMatch]
 #if DEBUG
@@ -438,13 +519,17 @@ struct MarketSearchSheet: View, Equatable {
 #else
                 found = try await MarketClient.search(text)
 #endif
+                let managersFound = await managerSearch
                 guard !Task.isCancelled else { return }
                 matches = found
                 matchesQuery = text
+                institutionMatches = managersFound
                 let symbols = found.map(\.symbol)
                 await board.refresh(quotes: symbols, sparks: symbols)
             } catch {
+                let managersFound = await managerSearch
                 guard !Task.isCancelled else { return }
+                institutionMatches = managersFound
                 searchFailed = true
             }
         }
@@ -456,11 +541,14 @@ struct MarketSearchSheet: View, Equatable {
             while !Task.isCancelled {
                 if trimmed.isEmpty {
                     let pinned = MarketRecents.popular + recents + Self.financeSymbols.map(\.0) + watchlist.symbols
-                    async let quotes: Void = board.refresh(quotes: pinned + MarketBoard.earningsWatch, sparks: pinned)
+                    async let quotes: Void = board.refresh(quotes: pinned, sparks: pinned)
+                    async let earnings: Void = board.refreshEarningsWatch()
                     async let screeners: Void = refreshScreeners()
-                    _ = await (quotes, screeners)
+                    async let inst: Void = institutional.refreshIfNeeded()
+                    _ = await (quotes, earnings, screeners, inst)
                 }
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                let active = MarketClock.isExtendedTrading() || MarketClock.futuresScheduled(.now)
+                do { try await Task.sleep(for: .seconds(active ? 30 : 300)) } catch { return }
             }
         }
     }
@@ -564,6 +652,52 @@ struct MarketSearchSheet: View, Equatable {
                     }
                     Divider().padding(.leading, 20)
                 }
+                if !institutionMatches.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("13F FILERS")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 14)
+                            .padding(.bottom, 6)
+                        ForEach(institutionMatches, id: \.self) { filer in
+                            if let destination = filer.destination {
+                                Button { choose(destination) } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "building.2.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.indigo)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(filer.label)
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if let detail = filer.detail, !detail.isEmpty {
+                                                Text(detail)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        Text(filer.value)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 20)
+                                    .frame(minHeight: 52)
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                Divider().padding(.leading, 20)
+                            }
+                        }
+                    }
+                }
                 if searchFailed && !matches.isEmpty {
                     HStack(spacing: 8) {
                         Text("Showing cached matches")
@@ -571,7 +705,7 @@ struct MarketSearchSheet: View, Equatable {
                     }
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
                 }
-                if matches.isEmpty && !loading && TerminalCommand.parse(trimmed) == nil {
+                if matches.isEmpty && institutionMatches.isEmpty && !loading && TerminalCommand.parse(trimmed) == nil {
                     VStack(spacing: 10) {
                         if searchFailed {
                             Label("Search unavailable", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
@@ -597,7 +731,7 @@ struct MarketSearchSheet: View, Equatable {
 
     private var overview: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 14) {
                 if !recents.isEmpty && (searching || (page && pageSearch.presented)) { recentSection }
                 section("Stocks") {
                     indices
@@ -610,6 +744,8 @@ struct MarketSearchSheet: View, Equatable {
                 section("Data") {
                     TerminalFunctionsRow(onSelect: choose, excluding: ["INST", "FLOW", "PTR"])
                 }
+                institutionalManagersSection
+                institutionalFlowSections
                 section("Institutions") {
                     TerminalFunctionsRow(onSelect: choose, codes: ["INST", "FLOW", "PTR"])
                 }
@@ -785,6 +921,76 @@ struct MarketSearchSheet: View, Equatable {
             }
             .buttonStyle(PressSpringStyle())
             .padding(.horizontal, 16)
+        }
+    }
+
+    private var institutionalManagersSection: some View {
+        let followed = followedInstitutions.institutions
+        let items = followed.isEmpty ? InstitutionalDiscoveryStore.featuredManagers : followed
+        let title = followed.isEmpty ? "Notable 13F filers" : "Followed 13F filers"
+        return section(title, accessory: {
+            Button("Search all") { choose(DataRoute("sec/institution-search").token) }
+                .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
+        }) {
+            ScrollView(.horizontal) {
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        ForEach(items) { manager in
+                            Button { choose(manager.route.token) } label: {
+                                InstitutionCard(manager: manager, followed: followedInstitutions.contains(manager.cik))
+                            }
+                            .buttonStyle(PressSpringStyle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .scrollIndicators(.hidden)
+            .scrollClipDisabled()
+        }
+    }
+
+    @ViewBuilder
+    private var institutionalFlowSections: some View {
+        institutionalFlowRow(
+            title: "Institutions buying",
+            side: "buying",
+            pills: institutional.buyingPills,
+            state: institutional.buyingState
+        )
+        institutionalFlowRow(
+            title: "Institutions selling",
+            side: "selling",
+            pills: institutional.sellingPills,
+            state: institutional.sellingState
+        )
+    }
+
+    private func institutionalFlowRow(title: String, side: String, pills: [MoverPill], state: MarketLoadState) -> some View {
+        section(title, accessory: {
+            Button("See all") { choose(DataRoute("finviz/institutional-flow", ["side": side]).token) }
+                .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
+        }) {
+            if !pills.isEmpty {
+                MoverPillRows(pills: Array(pills.prefix(10)), onSelect: choose)
+                if state == .unavailable {
+                    HStack(spacing: 6) {
+                        Text("Showing cached results")
+                        Button("Retry") { Task { await institutional.refresh(side: side, force: true) } }.foregroundStyle(Color.wireAccent)
+                    }
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
+                }
+            } else if state == .loading {
+                MoverPillRows(pills: (0..<8).map { MoverPill(symbol: "XXX\($0)", changePercent: 0.0) }, onSelect: { _ in })
+                    .redacted(reason: .placeholder).allowsHitTesting(false)
+            } else {
+                HStack(spacing: 8) {
+                    Text(state == .loaded ? "Nothing to show" : "\(title) unavailable").font(.subheadline).foregroundStyle(.secondary)
+                    Button("Try again") { Task { await institutional.refresh(side: side, force: true) } }
+                        .font(.subheadline).foregroundStyle(Color.wireAccent)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            }
         }
     }
 
@@ -1057,5 +1263,165 @@ private struct EarningsRow: View {
         let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: .now), to: Calendar.current.startOfDay(for: date)).day ?? 0
         let when = days == 0 ? "Today" : days == 1 ? "Tomorrow" : "In \(days) days"
         return [when, quote.earningsTiming ?? (quote.earningsEstimated ? "Estimated" : nil)].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+@Observable final class InstitutionalDiscoveryStore {
+    static let shared = InstitutionalDiscoveryStore()
+    static let featuredManagers: [FollowedInstitution] = [
+        FollowedInstitution(cik: "0001067983", name: "Berkshire Hathaway"),
+        FollowedInstitution(cik: "0001336528", name: "Pershing Square"),
+        FollowedInstitution(cik: "0001536411", name: "Duquesne Family Office"),
+        FollowedInstitution(cik: "0001135730", name: "Coatue Management"),
+        FollowedInstitution(cik: "0001656456", name: "Appaloosa"),
+    ]
+
+    private(set) var buyingPills: [MoverPill] = []
+    private(set) var sellingPills: [MoverPill] = []
+    private(set) var buyingState: MarketLoadState = .loading
+    private(set) var sellingState: MarketLoadState = .loading
+    @ObservationIgnored private var refreshedAt: [String: Date] = [:]
+    @ObservationIgnored private var inflight: Set<String> = []
+    private let ttl: TimeInterval = 30 * 60
+
+    private init() {
+        Task { [weak self] in
+            await self?.restoreCached()
+        }
+    }
+
+    private func apiClient() -> NewswireAPI? {
+        let server = UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"
+        guard let url = NewswireAPI.validatedURL(server) else { return nil }
+        return NewswireAPI(baseURL: url)
+    }
+
+    private func restoreCached() async {
+        for side in ["buying", "selling"] {
+            let route = DataRoute("finviz/institutional-flow", ["side": side])
+            if let cached = await DataCache.load(route) {
+                let pills = Self.parseFlowPills(cached.payload)
+                if !pills.isEmpty {
+                    apply(pills: pills, state: .loaded, side: side)
+                }
+            }
+        }
+    }
+
+    func refreshIfNeeded() async {
+        async let buy: Void = refresh(side: "buying", force: false)
+        async let sell: Void = refresh(side: "selling", force: false)
+        _ = await (buy, sell)
+    }
+
+    func refresh(side: String, force: Bool) async {
+        if !force, let last = refreshedAt[side], Date().timeIntervalSince(last) < ttl { return }
+        guard !inflight.contains(side) else { return }
+        guard let api = apiClient() else {
+            apply(pills: currentPills(for: side), state: .unavailable, side: side)
+            return
+        }
+        inflight.insert(side)
+        defer { inflight.remove(side) }
+        if currentPills(for: side).isEmpty {
+            apply(pills: [], state: .loading, side: side)
+        }
+        let route = DataRoute("finviz/institutional-flow", ["side": side])
+        do {
+            let payload = try await api.data(route)
+            guard !Task.isCancelled else { return }
+            let pills = Self.parseFlowPills(payload)
+            refreshedAt[side] = .now
+            apply(pills: pills, state: .loaded, side: side)
+        } catch {
+            guard !Task.isCancelled else { return }
+            apply(pills: currentPills(for: side), state: .unavailable, side: side)
+        }
+    }
+
+    func searchManagers(_ query: String) async -> [DataPayload.Row] {
+        guard let api = apiClient() else { return [] }
+        let route = DataRoute("sec/institution-search", ["q": query, "limit": "4"])
+        do {
+            let payload = try await api.data(route)
+            return payload.sections.first?.rows.filter { $0.destination != nil } ?? []
+        } catch {
+            return []
+        }
+    }
+
+    private func currentPills(for side: String) -> [MoverPill] {
+        side == "selling" ? sellingPills : buyingPills
+    }
+
+    private func apply(pills: [MoverPill], state: MarketLoadState, side: String) {
+        if side == "selling" {
+            sellingPills = pills
+            sellingState = state
+        } else {
+            buyingPills = pills
+            buyingState = state
+        }
+    }
+
+    private static func parseFlowPills(_ payload: DataPayload) -> [MoverPill] {
+        let preferred = payload.sections.first { $0.title.localizedCaseInsensitiveContains("listed 18+ months") }
+            ?? payload.sections.first { $0.title.localizedCaseInsensitiveContains("recently listed") }
+        let rows = preferred?.rows ?? []
+        return rows.compactMap { row in
+            let symbol = (row.symbol ?? row.label).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !symbol.isEmpty else { return nil }
+            let parts = (row.detail ?? "").components(separatedBy: " · ")
+            let company: String? = parts.first.flatMap { first in
+                let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty || trimmed.hasPrefix("Institutional ownership") ? nil : trimmed
+            }
+            let ownDetail: String? = parts.first { $0.hasPrefix("Institutional ownership ") }.map {
+                let pct = $0.replacingOccurrences(of: "Institutional ownership ", with: "")
+                return "Own \(pct)"
+            }
+            return MoverPill(symbol: symbol, label: symbol, changePercent: row.change, detail: ownDetail ?? "Inst. flow", name: company)
+        }
+    }
+}
+
+private struct InstitutionCard: View {
+    let manager: FollowedInstitution
+    let followed: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "building.2.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.indigo)
+                Spacer(minLength: 4)
+                if followed {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                } else {
+                    Text("13F")
+                        .font(.caption2.weight(.bold).monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(manager.name)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(followed ? "Followed · 13F" : "Quarterly 13F")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(12)
+        .frame(width: 156, height: 92, alignment: .topLeading)
+        .contentShape(.rect(cornerRadius: 18))
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(manager.name), \(followed ? "followed " : "")13F institutional filer")
     }
 }

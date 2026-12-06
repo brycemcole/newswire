@@ -10,6 +10,36 @@ nonisolated struct ProactiveOverviewResponse: Decodable, Sendable {
     let rotation: ProactiveRotationSection
     let picks: ProactivePicksSection
     let ledger: ProactiveLedgerSection
+    var institutions: ProactiveInstitutionsSection? = nil
+}
+
+nonisolated struct ProactiveInstitutionsSection: Decodable, Sendable {
+    let followed: [ProactiveFollowedInstitution]
+    let alerts: [ProactiveInstitutionAlert]
+}
+
+nonisolated struct ProactiveFollowedInstitution: Decodable, Identifiable, Sendable {
+    var id: String { cik }
+    let cik: String
+    let name: String
+    let lastSeenPeriod: String?
+    let lastSeenFiled: String?
+    let lastCheckedAt: String?
+}
+
+nonisolated struct ProactiveInstitutionAlert: Decodable, Identifiable, Sendable {
+    let id: String
+    let cik: String
+    let managerName: String
+    let period: String
+    let filedDate: String
+    let kind: String
+    let symbol: String
+    let action: String?
+    let changePct: Double?
+    let reportedValue: String?
+    let summary: String
+    let detectedAt: String
 }
 
 nonisolated struct ProactivePortfolioSummary: Decodable, Sendable {
@@ -231,6 +261,16 @@ extension NewswireAPI {
         let (_, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
     }
+
+    func syncFollowedInstitutions(_ institutions: [FollowedInstitution]) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/institutions"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload = ["institutions": institutions.map { ["cik": $0.cik, "name": $0.name] }]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
 }
 
 // MARK: - Store
@@ -278,8 +318,21 @@ extension NewswireAPI {
         return parts.isEmpty ? "All quiet across your holdings" : parts.joined(separator: " · ")
     }
 
+    private func restoreIfNeeded() async {
+        guard overview == nil else { return }
+        let loaded = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "proactive", key: "overview", as: ProactiveOverviewResponse.self, decoder: NewswireAPI.decoder())
+        }.value
+        if let loaded, overview == nil {
+            overview = loaded.value
+            lastLoadedAt = loaded.fetchedAt
+        }
+    }
+
     func ensureLoaded() async {
-        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300, overview != nil { return }
+        await restoreIfNeeded()
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 15 * 60
+        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < ttl, overview != nil { return }
         guard !loading else { return }
         let shouldSync = !didSyncContext
         didSyncContext = true
@@ -299,6 +352,7 @@ extension NewswireAPI {
             return
         }
         #endif
+        await restoreIfNeeded()
         loading = true
         defer { loading = false }
         do {
@@ -310,10 +364,16 @@ extension NewswireAPI {
                 if !positions.isEmpty {
                     try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken)
                 }
+                let followed = FollowedInstitutionStore.shared.institutions
+                try? await client.syncFollowedInstitutions(followed)
             }
-            overview = try await client.proactiveOverview()
+            let raw = try await client.proactiveOverviewRaw()
+            overview = try NewswireAPI.decoder().decode(ProactiveOverviewResponse.self, from: raw)
             lastLoadedAt = Date()
             error = nil
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "proactive", key: "overview", payload: raw)
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -334,7 +394,8 @@ extension NewswireAPI {
                 theses: current.theses,
                 rotation: current.rotation,
                 picks: current.picks,
-                ledger: current.ledger
+                ledger: current.ledger,
+                institutions: current.institutions
             )
             return
         }
@@ -529,6 +590,12 @@ extension NewswireAPI {
                         alpha1W: 0.034, alpha4W: nil, alpha12W: nil
                     ),
                 ]
+            ),
+            institutions: ProactiveInstitutionsSection(
+                followed: [
+                    ProactiveFollowedInstitution(cik: "0001067983", name: "Berkshire Hathaway", lastSeenPeriod: "2026-09-30", lastSeenFiled: "2026-11-14", lastCheckedAt: "2026-12-06T12:00:00Z"),
+                ],
+                alerts: []
             )
         )
     }
@@ -539,6 +606,7 @@ extension NewswireAPI {
 enum ProactiveSectionTab: String, CaseIterable, Identifiable {
     case gate = "Gate"
     case theses = "Theses"
+    case institutions = "13F"
     case rotation = "Rotation"
     case pick = "1st & 15th"
     case ledger = "Ledger"
@@ -570,6 +638,7 @@ struct ProactiveAgentView: View {
                     switch selectedTab {
                     case .gate: gateSection(overview.gate)
                     case .theses: thesesSection(overview.theses, heldSymbols: overview.portfolio.heldSymbols)
+                    case .institutions: institutionsSection(overview.institutions)
                     case .rotation: rotationSection(overview.rotation)
                     case .pick: pickSection(overview.picks)
                     case .ledger: ledgerSection(overview.ledger)
@@ -608,6 +677,97 @@ struct ProactiveAgentView: View {
                 lockedSymbol: true
             ) { sym, why, breaks in
                 await store.saveThesis(symbol: sym, whyOwn: why, whatBreaks: breaks)
+            }
+        }
+    }
+
+    // MARK: 13F Filers
+
+    @ViewBuilder
+    private func institutionsSection(_ section: ProactiveInstitutionsSection?) -> some View {
+        let followed = section?.followed ?? []
+        let alerts = section?.alerts ?? []
+        VStack(alignment: .leading, spacing: 14) {
+            if alerts.isEmpty {
+                ContentUnavailableView(
+                    "No 13F Alerts Yet",
+                    systemImage: "building.2",
+                    description: Text(followed.isEmpty
+                        ? "Follow 13F managers from the Markets search tab to get notified when they file new quarterly holdings or move on stocks you own."
+                        : "Watching \(followed.count) followed \(followed.count == 1 ? "manager" : "managers") for new SEC Form 13F filings and portfolio overlaps.")
+                )
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+            } else {
+                ForEach(alerts) { alert in
+                    Button {
+                        if let encoded = "data:sec/institutions?manager=\(alert.cik)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                           let link = URL(string: "newswire://data?token=\(encoded)") {
+                            openURL(link)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: alert.kind == "portfolio_overlap" ? "briefcase.fill" : "building.2.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(alert.kind == "portfolio_overlap" ? .orange : .indigo)
+                                Text(alert.kind == "portfolio_overlap" ? "Portfolio Overlap · \(alert.symbol)" : alert.managerName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(alert.filedDate)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Text(alert.summary)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Text("Positions as of \(alert.period) · SEC Form 13F")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !followed.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("MONITORED 13F FILERS")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                    ForEach(followed) { inst in
+                        Button {
+                            if let encoded = "data:sec/institutions?manager=\(inst.cik)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                               let link = URL(string: "newswire://data?token=\(encoded)") {
+                                openURL(link)
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(inst.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(inst.lastSeenPeriod.map { "Latest: \($0) (filed \(inst.lastSeenFiled ?? "—"))" } ?? "Waiting for next 13F check")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
     }

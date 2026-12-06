@@ -611,6 +611,12 @@ struct FeedView: View {
                 portfolio = false
                 guard let symbol = url.pathComponents.dropFirst().first else { return }
                 open(quote: symbol)
+            case "data":
+                portfolio = false
+                if let token = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "token" })?.value,
+                   token.hasPrefix("data:") {
+                    open(quote: token)
+                }
             case "story":
                 portfolio = false
                 guard let id = url.pathComponents.dropFirst().first else { return }

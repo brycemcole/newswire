@@ -1438,8 +1438,313 @@ export async function getPaperLedger(db: D1Database, limit = 50) {
   };
 }
 
+export interface FollowedInstitutionInput {
+  cik: string;
+  name: string;
+}
+
+export interface InstitutionChangeInput {
+  symbol: string;
+  label: string;
+  action: 'new' | 'increased' | 'reduced' | 'exited';
+  change_pct?: number | null;
+  reported_value?: string | null;
+  change_label?: string | null;
+}
+
+export interface InstitutionFilingCheckInput {
+  cik: string;
+  manager_name: string;
+  period: string;
+  filed_date: string;
+  new_count?: number;
+  increased_count?: number;
+  reduced_count?: number;
+  exited_count?: number;
+  changes?: InstitutionChangeInput[];
+}
+
+export interface FollowedInstitutionRow {
+  cik: string;
+  name: string;
+  last_seen_period: string | null;
+  last_seen_filed: string | null;
+  last_checked_at: string | null;
+  updated_at: string;
+}
+
+export interface InstitutionAlertRow {
+  id: string;
+  cik: string;
+  manager_name: string;
+  period: string;
+  filed_date: string;
+  kind: 'new_filing' | 'portfolio_overlap' | 'consensus';
+  symbol: string;
+  action: string | null;
+  change_pct: number | null;
+  reported_value: string | null;
+  summary: string;
+  detected_at: string;
+  pinged_at: string | null;
+}
+
+function cleanCIK(raw: unknown): string {
+  if (typeof raw !== 'string') throw new ProactiveError('Invalid CIK');
+  const digits = raw.trim();
+  if (!/^\d{1,10}$/.test(digits)) throw new ProactiveError(`Invalid CIK: ${raw}`);
+  return digits.padStart(10, '0');
+}
+
+export async function syncFollowedInstitutions(
+  db: D1Database,
+  institutions: FollowedInstitutionInput[],
+  nowMs = Date.now(),
+): Promise<{ synced: number; updated_at: string }> {
+  if (!Array.isArray(institutions) || institutions.length > 60) {
+    throw new ProactiveError('institutions must be an array of at most 60 items');
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  const deduped = new Map<string, string>();
+  for (const item of institutions) {
+    const cik = cleanCIK(item?.cik);
+    const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 160) : `SEC filer ${cik}`;
+    deduped.set(cik, name);
+  }
+
+  const existing = await db.prepare('SELECT cik FROM proactive_followed_institutions').all<{ cik: string }>();
+  const stmts: D1PreparedStatement[] = [];
+  for (const row of existing.results) {
+    if (!deduped.has(row.cik)) {
+      stmts.push(db.prepare('DELETE FROM proactive_followed_institutions WHERE cik = ?').bind(row.cik));
+    }
+  }
+  for (const [cik, name] of deduped) {
+    stmts.push(
+      db.prepare(
+        `INSERT INTO proactive_followed_institutions (cik, name, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(cik) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`,
+      ).bind(cik, name, nowIso),
+    );
+  }
+  if (stmts.length) await db.batch(stmts);
+  return { synced: deduped.size, updated_at: nowIso };
+}
+
+export async function listFollowedInstitutions(db: D1Database): Promise<FollowedInstitutionRow[]> {
+  const rows = await db.prepare(
+    'SELECT cik, name, last_seen_period, last_seen_filed, last_checked_at, updated_at FROM proactive_followed_institutions ORDER BY name COLLATE NOCASE ASC',
+  ).all<FollowedInstitutionRow>();
+  return rows.results;
+}
+
+export async function listInstitutionAlerts(db: D1Database, limit = 20): Promise<InstitutionAlertRow[]> {
+  const capped = Math.max(1, Math.min(100, Math.trunc(limit)));
+  const rows = await db.prepare(
+    `SELECT id, cik, manager_name, period, filed_date, kind, symbol, action, change_pct, reported_value, summary, detected_at, pinged_at
+     FROM proactive_institution_alerts
+     ORDER BY filed_date DESC, detected_at DESC
+     LIMIT ?`,
+  ).bind(capped).all<InstitutionAlertRow>();
+  return rows.results;
+}
+
+export async function recordInstitutionFilingCheck(
+  db: D1Database,
+  input: InstitutionFilingCheckInput,
+  nowMs = Date.now(),
+): Promise<{
+  is_new_filing: boolean;
+  alerts_created: number;
+  thesis_evidence_added: number;
+  ping_candidates: InstitutionAlertRow[];
+}> {
+  const cik = cleanCIK(input?.cik);
+  const managerName = typeof input?.manager_name === 'string' && input.manager_name.trim()
+    ? input.manager_name.trim().slice(0, 160)
+    : `SEC filer ${cik}`;
+  const period = typeof input?.period === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.period.trim())
+    ? input.period.trim()
+    : '';
+  const filedDate = typeof input?.filed_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.filed_date.trim())
+    ? input.filed_date.trim()
+    : '';
+  if (!period || !filedDate) throw new ProactiveError('period and filed_date must be YYYY-MM-DD');
+
+  const nowIso = new Date(nowMs).toISOString();
+  const prev = await db.prepare(
+    'SELECT cik, name, last_seen_period, last_seen_filed FROM proactive_followed_institutions WHERE cik = ?',
+  ).bind(cik).first<{ cik: string; name: string; last_seen_period: string | null; last_seen_filed: string | null }>();
+
+  const filedMs = Date.parse(`${filedDate}T12:00:00Z`);
+  const filedRecently = Number.isFinite(filedMs) && (nowMs - filedMs) <= 14 * 86400000;
+  const isNewFiling = prev?.last_seen_period
+    ? period > prev.last_seen_period || (period === prev.last_seen_period && !!prev.last_seen_filed && filedDate > prev.last_seen_filed)
+    : filedRecently;
+
+  await db.prepare(
+    `INSERT INTO proactive_followed_institutions (cik, name, last_seen_period, last_seen_filed, last_checked_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cik) DO UPDATE SET
+       name = excluded.name,
+       last_seen_period = excluded.last_seen_period,
+       last_seen_filed = excluded.last_seen_filed,
+       last_checked_at = excluded.last_checked_at,
+       updated_at = excluded.updated_at`,
+  ).bind(cik, managerName, period, filedDate, nowIso, nowIso).run();
+
+  const [context, theses] = await Promise.all([loadPortfolioContext(db), listTheses(db)]);
+  const heldSet = new Set(context.heldSymbols);
+  const watchedSet = new Set(context.watchedSymbols);
+  const thesisSet = new Set(theses.map(t => t.symbol.toUpperCase()));
+
+  const alertsToInsert: Array<{
+    id: string;
+    kind: 'new_filing' | 'portfolio_overlap';
+    symbol: string;
+    action: string | null;
+    change_pct: number | null;
+    reported_value: string | null;
+    summary: string;
+    shouldPing: boolean;
+  }> = [];
+
+  if (isNewFiling) {
+    const parts: string[] = [];
+    if (input.new_count) parts.push(`${input.new_count} new`);
+    if (input.exited_count) parts.push(`${input.exited_count} exited`);
+    if (input.increased_count) parts.push(`${input.increased_count} added`);
+    if (input.reduced_count) parts.push(`${input.reduced_count} trimmed`);
+    const detail = parts.length ? parts.join(' · ') : 'Quarterly 13F holdings updated';
+    alertsToInsert.push({
+      id: newId('inst'),
+      kind: 'new_filing',
+      symbol: '',
+      action: null,
+      change_pct: null,
+      reported_value: null,
+      summary: `${managerName} filed ${period} 13F (${detail})`,
+      shouldPing: true,
+    });
+  }
+
+  const thesisItems: ThesisEvidenceInput[] = [];
+  const filingUrl = `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${cik}&type=13F-HR`;
+  const changes = Array.isArray(input.changes) ? input.changes : [];
+
+  for (const ch of changes) {
+    if (!ch || typeof ch.symbol !== 'string') continue;
+    const sym = ch.symbol.trim().toUpperCase();
+    if (!SYMBOL_RE.test(sym)) continue;
+    const action = ch.action;
+    if (!['new', 'increased', 'reduced', 'exited'].includes(action)) continue;
+    const pct = typeof ch.change_pct === 'number' && Number.isFinite(ch.change_pct) ? Math.round(ch.change_pct * 10) / 10 : null;
+    const highConviction = action === 'new' || action === 'exited' || (pct !== null && Math.abs(pct) >= 25);
+    if (!highConviction) continue;
+
+    const isHeld = heldSet.has(sym);
+    const isWatched = watchedSet.has(sym);
+    const verb = action === 'new'
+      ? 'initiated a new stake in'
+      : action === 'exited'
+        ? 'exited'
+        : action === 'increased'
+          ? `increased ${sym} by ${pct !== null ? `+${Math.abs(pct).toFixed(0)}%` : ''}`.trim()
+          : `cut ${sym} by ${pct !== null ? `${Math.abs(pct).toFixed(0)}%` : ''}`.trim();
+    const headline = action === 'new' || action === 'exited'
+      ? `${managerName} ${verb} ${sym}${ch.reported_value ? ` (${ch.reported_value})` : ''}`
+      : `${managerName} ${verb}${ch.reported_value ? ` (${ch.reported_value})` : ''}`;
+
+    if (isHeld || isWatched) {
+      const relation = isHeld ? 'Held' : 'Watched';
+      alertsToInsert.push({
+        id: newId('inst'),
+        kind: 'portfolio_overlap',
+        symbol: sym,
+        action,
+        change_pct: pct,
+        reported_value: ch.reported_value ?? null,
+        summary: `${relation}: ${headline} in ${period} 13F`,
+        shouldPing: isNewFiling,
+      });
+    }
+
+    if (thesisSet.has(sym)) {
+      const stance = action === 'new' || action === 'increased' ? 'supports' : 'threatens';
+      thesisItems.push({
+        symbol: sym,
+        headline: `13F: ${headline}`,
+        source: `SEC 13F · ${managerName}`,
+        url: `${filingUrl}#${period}-${sym}`,
+        published_at: `${filedDate}T12:00:00Z`,
+        stance,
+        strength: action === 'new' || action === 'exited' ? 0.8 : 0.6,
+        summary: `${managerName} ${period} Form 13F (filed ${filedDate}): ${ch.change_label ?? action}`,
+      });
+    }
+  }
+
+  let alertsCreated = 0;
+  for (const alert of alertsToInsert) {
+    const res = await db.prepare(
+      `INSERT INTO proactive_institution_alerts
+       (id, cik, manager_name, period, filed_date, kind, symbol, action, change_pct, reported_value, summary, detected_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cik, period, kind, symbol) DO NOTHING`,
+    ).bind(
+      alert.id,
+      cik,
+      managerName,
+      period,
+      filedDate,
+      alert.kind,
+      alert.symbol,
+      alert.action,
+      alert.change_pct,
+      alert.reported_value,
+      alert.summary,
+      nowIso,
+    ).run();
+    if (res.meta.changes > 0) alertsCreated += 1;
+  }
+
+  let thesisEvidenceAdded = 0;
+  if (thesisItems.length) {
+    const scan = await ingestThesisEvidence(db, thesisItems, nowMs);
+    thesisEvidenceAdded = scan.recorded;
+  }
+
+  const unpinged = isNewFiling
+    ? (await db.prepare(
+        `SELECT id, cik, manager_name, period, filed_date, kind, symbol, action, change_pct, reported_value, summary, detected_at, pinged_at
+         FROM proactive_institution_alerts
+         WHERE cik = ? AND period = ? AND pinged_at IS NULL
+         ORDER BY CASE kind WHEN 'portfolio_overlap' THEN 0 ELSE 1 END, detected_at DESC
+         LIMIT 5`,
+      ).bind(cik, period).all<InstitutionAlertRow>()).results
+    : [];
+
+  return {
+    is_new_filing: isNewFiling,
+    alerts_created: alertsCreated,
+    thesis_evidence_added: thesisEvidenceAdded,
+    ping_candidates: unpinged,
+  };
+}
+
+export async function markInstitutionAlertsPinged(db: D1Database, ids: string[], nowMs = Date.now()): Promise<number> {
+  if (!ids.length) return 0;
+  const nowIso = new Date(nowMs).toISOString();
+  const stmts = ids.slice(0, 50).map(id =>
+    db.prepare('UPDATE proactive_institution_alerts SET pinged_at = ? WHERE id = ? AND pinged_at IS NULL').bind(nowIso, id),
+  );
+  const results = await db.batch(stmts);
+  return results.reduce((sum, r) => sum + (r.meta.changes ?? 0), 0);
+}
+
 export async function getProactiveOverview(db: D1Database, nowMs = Date.now()) {
-  const [context, gate, benchmark, theses, rotation, picks, ledger] = await Promise.all([
+  const [context, gate, benchmark, theses, rotation, picks, ledger, followedInstitutions, institutionAlerts] = await Promise.all([
     loadPortfolioContext(db),
     getGateFeed(db, 20, false),
     getGateBenchmark(db),
@@ -1447,6 +1752,8 @@ export async function getProactiveOverview(db: D1Database, nowMs = Date.now()) {
     listRotationSignals(db, 16),
     listDepositPicks(db, 6, nowMs),
     getPaperLedger(db, 30),
+    listFollowedInstitutions(db).catch(() => [] as FollowedInstitutionRow[]),
+    listInstitutionAlerts(db, 15).catch(() => [] as InstitutionAlertRow[]),
   ]);
 
   return {
@@ -1466,5 +1773,9 @@ export async function getProactiveOverview(db: D1Database, nowMs = Date.now()) {
     },
     picks,
     ledger,
+    institutions: {
+      followed: followedInstitutions,
+      alerts: institutionAlerts,
+    },
   };
 }
