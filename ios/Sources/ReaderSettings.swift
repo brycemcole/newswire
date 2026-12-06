@@ -94,21 +94,39 @@ import UIKit
         restored = true
     }
 
+    /// Application Support rather than Caches: iOS purges Caches under storage pressure, which left the feed empty whenever a load failed.
     nonisolated private static func cacheFileURL() -> URL {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appending(path: "newswire-pages.json")
+    }
+
+    nonisolated private static var legacyCacheFileURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-pages.json")
     }
 
     @concurrent nonisolated private static func readSnapshots() async -> [String: PageSnapshot] {
-        guard let data = try? Data(contentsOf: cacheFileURL()),
-              let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) else { return [:] }
-        return decoded
+        for url in [cacheFileURL(), legacyCacheFileURL] {
+            if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) {
+                return decoded
+            }
+        }
+        return [:]
     }
 
     private var cachedSelection: PageSnapshot? {
         if let snapshot = Self.snapshots[cacheKey] { return snapshot }
-        guard !category.isEmpty, query.isEmpty, filters.isEmpty,
-              let all = Self.snapshots[Self.key(serverURL: serverURL)] else { return nil }
-        return PageSnapshot(stories: all.stories.filter { $0.category == category }, cursor: nil, fetchedAt: nil)
+        guard query.isEmpty, filters.isEmpty, let all = Self.lastFullFeed(serverURL: serverURL) else { return nil }
+        // Nothing saved for this exact view: show the last full feed read (narrowed to the category) so a failed load still shows stories.
+        let stories = category.isEmpty ? all.stories : all.stories.filter { $0.category == category }
+        return PageSnapshot(stories: stories, cursor: nil, fetchedAt: nil)
+    }
+
+    /// The unfiltered feed for this server, or failing that the newest unfiltered feed saved from any server.
+    private static func lastFullFeed(serverURL: String) -> PageSnapshot? {
+        if let snapshot = snapshots[key(serverURL: serverURL)] { return snapshot }
+        return snapshots.filter { $0.key.hasPrefix("feed|") && $0.key.hasSuffix("||") && !$0.value.stories.isEmpty }
+            .max { ($0.value.fetchedAt ?? .distantPast) < ($1.value.fetchedAt ?? .distantPast) }?.value
     }
 
     private func restoreCache() {

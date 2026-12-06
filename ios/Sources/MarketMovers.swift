@@ -69,18 +69,22 @@ struct MoverPill: Identifiable, Hashable {
     let label: String
     let changePercent: Double?
     var detail: String?
+    var name: String?
 
     var id: String { symbol }
 
-    init(symbol: String, label: String? = nil, changePercent: Double?, detail: String? = nil) {
+    init(symbol: String, label: String? = nil, changePercent: Double?, detail: String? = nil, name: String? = nil) {
         self.symbol = symbol
         self.label = label ?? symbol
         self.changePercent = changePercent
         self.detail = detail
+        self.name = name
     }
 
     init(_ row: ScreenerRow, metric: ScreenerMetric) {
-        self.init(symbol: row.symbol, label: row.label, changePercent: row.changePercent, detail: row.metric(metric))
+        let name = row.name.trimmingCharacters(in: .whitespaces)
+        self.init(symbol: row.symbol, label: row.label, changePercent: row.changePercent, detail: row.metric(metric),
+                  name: name.isEmpty || name.caseInsensitiveCompare(row.label) == .orderedSame ? nil : name)
     }
 }
 
@@ -113,20 +117,29 @@ private struct MoverPillLabel: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(pill.label).font(.footnote.weight(.bold).monospaced()).lineLimit(1)
-                if let detail = pill.detail {
+                if let name = pill.name {
+                    Text(name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                } else if let detail = pill.detail {
                     Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
-            if let change = pill.changePercent {
-                Text(String(format: "%@%.1f%%", change >= 0 ? "+" : "−", abs(change)))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(QuoteFormat.color(change))
+            VStack(alignment: .trailing, spacing: 1) {
+                if let change = pill.changePercent {
+                    Text(String(format: "%@%.1f%%", change >= 0 ? "+" : "−", abs(change)))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(QuoteFormat.color(change))
+                }
+                // With a name on the left, a metric such as implied volatility moves under the change.
+                if pill.name != nil, let detail = pill.detail {
+                    Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
+            .fixedSize()
         }
         .monospacedDigit()
         .padding(.horizontal, 12)
-        .frame(width: 148, height: 44)
+        .frame(width: 176, height: 44)
         .contentShape(.rect(cornerRadius: 14))
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
         .accessibilityElement(children: .ignore)
@@ -135,6 +148,7 @@ private struct MoverPillLabel: View {
 
     private var label: String {
         var parts = [pill.label]
+        if let name = pill.name { parts.append(name) }
         if let detail = pill.detail { parts.append(detail) }
         if let change = pill.changePercent { parts.append(QuoteFormat.percent(change)) }
         return parts.joined(separator: ", ")

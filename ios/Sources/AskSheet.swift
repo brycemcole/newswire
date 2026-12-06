@@ -140,6 +140,10 @@ struct AskSheet: View {
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: chat.messages.count)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: chat.activity)
                 }
+                // Opens on the latest message, and while the reader is there, answers that grow as they lay out keep it pinned to the bottom.
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(isAtLatest ? .bottom : .top, for: .sizeChanges)
+                .id(thread.id)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     geometry.visibleRect.maxY - geometry.contentInsets.bottom >= geometry.contentSize.height - 48
@@ -297,6 +301,7 @@ struct AskSheet: View {
         restored.messages = saved.messages
         thread = saved
         chat = restored
+        isAtLatest = true
     }
 
     private var emptyState: some View {

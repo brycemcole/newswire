@@ -305,7 +305,7 @@ private struct ConditionalWireSearch: ViewModifier {
 
 struct FeedView: View {
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dockAboveTabBar) private var dockAboveTabBar
+    @Environment(\.marketSearchTab) private var marketSearchTab
     @State private var store = FeedStore.shared
     @State private var settings = false
     @State private var showingSaved = false
@@ -364,21 +364,32 @@ struct FeedView: View {
                             .listRowSeparator(.visible)
                     }
                     if !store.configured && store.stories.isEmpty {
-                        state("CONNECT YOUR WIRE", message: "Add your HTTPS server URL to start reading.", icon: "antenna.radiowaves.left.and.right.slash")
-                        Button("Open settings") { settings = true }
+                        state("Connect Your Wire", message: "Add your server URL in Settings to start reading.", icon: "antenna.radiowaves.left.and.right") {
+                            Button("Open Settings") { settings = true }.buttonStyle(.borderedProminent)
+                        }
                     } else if !store.restored {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
+                    } else if store.stories.isEmpty, let error = store.error {
+                        state("Headlines Unavailable", message: error, icon: "wifi.exclamationmark") {
+                            Button("Try Again") { Task { await store.sync(.replace) } }.buttonStyle(.bordered)
+                        }
                     } else if store.stories.isEmpty && (store.loading || !store.hasLoaded) {
-                        state("YOUR WIRE", message: "Connecting to your latest headlines.", icon: "newspaper")
-                    } else if store.stories.isEmpty && !store.loading && store.error == nil && store.hasLoaded {
-                        state("NO STORIES", message: "No stories match these filters. Pull to refresh or choose another category.", icon: "text.magnifyingglass")
-                    }
-                    if let error = store.error {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
-                            Button("Retry") { Task { await store.sync(.replace) } }
-                        }.font(.system(.caption, design: .monospaced)).padding(.vertical, 8)
+                        ProgressView("Loading headlines")
+                            .frame(maxWidth: .infinity).padding(.vertical, 48)
+                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                    } else if store.stories.isEmpty && store.hasLoaded {
+                        state("No Stories", message: "Nothing matches these filters. Pull to refresh or choose another category.", icon: "line.3.horizontal.decrease.circle")
+                    } else if let error = store.error {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text(error).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                            Spacer(minLength: 8)
+                            Button("Retry") { Task { await store.sync(.replace) } }.font(.footnote.weight(.semibold))
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                     let olderTrigger = store.olderTriggerID
                     ForEach(store.stories) { story in
@@ -547,9 +558,20 @@ struct FeedView: View {
         .onChange(of: settings) { _, _ in dock = .peek }
         .onChange(of: portfolio) { _, _ in dock = .peek }
         .overlay {
-            if !hidesMarketDock {
+            if marketSearchTab {
                 StorySuggestionsReader(source: storySuggestions) { suggestedSymbols in
-                    MarketDock(detent: $dock, aboveTabBar: dockAboveTabBar, onSelect: { symbol in
+                    if !suggestedSymbols.isEmpty {
+                        StorySymbolChips(symbols: suggestedSymbols) { open(quote: $0) }
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 8)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.18), value: storySuggestions.symbols)
+            } else if !hidesMarketDock {
+                StorySuggestionsReader(source: storySuggestions) { suggestedSymbols in
+                    MarketDock(detent: $dock, onSelect: { symbol in
                         if symbol == TerminalExploreView.token {
                             withAnimation(selectionAnimation) { dock = .peek }
                             marketDepth = nil
@@ -659,11 +681,16 @@ struct FeedView: View {
         marketDepth = store.path.count
     }
 
-    private func state(_ title: String, message: String, icon: String) -> some View {
+    private func state(_ title: String, message: String, icon: String, @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
         ContentUnavailableView {
-            Label(title, systemImage: icon).font(.system(.headline, design: .monospaced))
-        } description: { Text(message) }
+            Label(title, systemImage: icon)
+        } description: {
+            Text(message)
+        } actions: {
+            actions()
+        }
         .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 }
 struct StoryRow: View {
