@@ -347,7 +347,7 @@ extension NewswireAPI {
         let started = startedAt ?? clock()
         let pulse = await fetchPulse()
         let chat = makeChat()
-        chat.customInstructions = Self.format
+        chat.customFormat = Self.format
         self.chat = chat
         let model = await modelName(chat)
         chat.send(Self.prompt(pulse: pulse, now: started), symbol: "", name: "Markets", price: nil)

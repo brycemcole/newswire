@@ -278,21 +278,8 @@ extension NewswireAPI {
         return parts.isEmpty ? "All quiet across your holdings" : parts.joined(separator: " · ")
     }
 
-    private func restoreIfNeeded() async {
-        guard overview == nil else { return }
-        let loaded = await Task.detached(priority: .utility) {
-            DiskCache.load(namespace: "proactive", key: "overview", as: ProactiveOverviewResponse.self, decoder: NewswireAPI.decoder())
-        }.value
-        if let loaded, overview == nil {
-            overview = loaded.value
-            lastLoadedAt = loaded.fetchedAt
-        }
-    }
-
     func ensureLoaded() async {
-        await restoreIfNeeded()
-        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 15 * 60
-        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < ttl, overview != nil { return }
+        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300, overview != nil { return }
         guard !loading else { return }
         let shouldSync = !didSyncContext
         didSyncContext = true
@@ -312,7 +299,6 @@ extension NewswireAPI {
             return
         }
         #endif
-        await restoreIfNeeded()
         loading = true
         defer { loading = false }
         do {
@@ -325,13 +311,9 @@ extension NewswireAPI {
                     try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken)
                 }
             }
-            let raw = try await client.proactiveOverviewRaw()
-            overview = try NewswireAPI.decoder().decode(ProactiveOverviewResponse.self, from: raw)
+            overview = try await client.proactiveOverview()
             lastLoadedAt = Date()
             error = nil
-            Task.detached(priority: .utility) {
-                DiskCache.save(namespace: "proactive", key: "overview", payload: raw)
-            }
         } catch {
             self.error = error.localizedDescription
         }
