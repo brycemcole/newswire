@@ -1403,8 +1403,8 @@ const tools: Tool[] = [
       if (selectedPeriod && selectedIndex < 0) throw new DataError(404, `No 13F snapshot found for ${selectedPeriod}`);
       const filings = allFilings.slice(selectedIndex, selectedIndex + 2);
       if (!filings.length) throw new DataError(404, `No recent 13F filings found for ${managerName}`);
-      const current = await filing13FTable(managerCIK, filings[0].accession);
-      const previous = filings.length > 1 ? await filing13FTable(managerCIK, filings[1].accession) : undefined;
+      const current = await filing13FSnapshot(managerCIK, filings[0]);
+      const previous = filings.length > 1 ? await filing13FSnapshot(managerCIK, filings[1]) : undefined;
       const issuerSymbols = await secIssuerSymbols();
       const latest = current.rows, prior = previous?.rows ?? new Map<string, ThirteenFRow>();
       const list = text(args.list, 'list', 12) || 'positions';
@@ -1450,40 +1450,42 @@ const tools: Tool[] = [
       const started = Date.now();
       for (const filing of previous ? allFilings.slice(selectedIndex + 2, selectedIndex + 2 + ownershipLookback) : []) {
         if (Date.now() - started > 8000 || !consecutiveQuarters(filing.period, snapshots.at(-1)!.period)) break;
-        try { snapshots.push({ period: filing.period, cusips: new Set(await filing13FCUSIPs(managerCIK, filing.accession)) }); }
+        try { snapshots.push({ period: filing.period, cusips: new Set(await filing13FCUSIPs(managerCIK, filing)) }); }
         catch { break; }
       }
       const since = (cusip: string, from: number) => heldSince(cusip, snapshots, from);
 
-      // Names alone miss many holdings ("LENNAR CORP" vs SEC's "LENNAR CORP /NEW/", foreign listings), so shown rows the name map
-      // misses are looked up by CUSIP, then by issuer name, with each answer cached per CUSIP.
-      const shownHoldings = [...Object.values(groups).flat().map(item => item.holding), ...pageCUSIPs.map(cusip => latest.get(cusip)!)];
+      // Names alone miss many holdings ("LENNAR CORP" vs SEC's "LENNAR CORP /NEW/", foreign listings) and multi-class issuers
+      // (BRK-A/BRK-B, GOOGL/GOOG) are excluded from the name map so each share class resolves by CUSIP instead.
+      const shownHoldings = [...Object.values(groups).flat().map(item => item.holding), ...pageCUSIPs.map(cusip => latest.get(cusip)!)].filter(holding => holding.unit === 'SH');
       // A fund trust ("ISHARES TR") issues many funds under one name, so only its CUSIP says which one.
-      const nameSymbol = (holding: ThirteenFRow) => /\b(?:tr|trust|etf|fund|funds|ser|series)\b/i.test(holding.issuer) ? undefined : issuerSymbols[issuerKey(holding.issuer)];
+      const nameSymbol = (holding: ThirteenFRow) => holding.unit !== 'SH' || /\b(?:tr|trust|etf|fund|funds|ser|series)\b/i.test(holding.issuer) ? undefined : issuerSymbols[issuerKey(holding.issuer)];
       const bySymbolLookup = await cusipSymbols(shownHoldings.filter(holding => !nameSymbol(holding)));
-      const symbolOf = (holding: ThirteenFRow) => nameSymbol(holding) ?? bySymbolLookup[holding.cusip];
+      const symbolOf = (holding: ThirteenFRow) => holding.unit !== 'SH' ? undefined : bySymbolLookup[holding.cusip] ?? nameSymbol(holding);
       const wanted = new Set<string>();
       for (const item of Object.values(groups).flat()) { const symbol = symbolOf(item.holding); if (symbol) wanted.add(symbol); }
       for (const cusip of pageCUSIPs) { const symbol = symbolOf(latest.get(cusip)!); if (symbol) wanted.add(symbol); }
       const prices = await currentPrices([...wanted]);
-      const currentOf = (holding: ThirteenFRow) => { const symbol = symbolOf(holding); const price = symbol ? prices[symbol] : undefined; return price && holding.shares ? price * holding.shares : undefined; };
+      const currentOf = (holding: ThirteenFRow) => { if (holding.unit !== 'SH') return undefined; const symbol = symbolOf(holding); const price = symbol ? prices[symbol] : undefined; return price && holding.shares ? price * holding.shares : undefined; };
       const currentFields = (holding: ThirteenFRow) => {
         const now = currentOf(holding);
-        if (now === undefined) return {};
+        if (now === undefined || holding.value <= 0) return {};
         const change = (now / holding.value - 1) * 100;
         return { current_value: `${money(now)} now · ${change >= 0 ? '+' : '−'}${fmt(Math.abs(change), 1)}%`, current_change: Math.round(change * 10) / 10 };
       };
       const shareText = (shares: number) => Math.round(shares).toLocaleString('en-US');
+      const unitText = (holding: ThirteenFRow) => holding.unit === 'PRN' ? 'principal' : 'shares';
       const makeChangeRow = (item: Change, kind: 'NEW' | 'INCREASED' | 'REDUCED'): Row => {
         const amount = shareText(Math.abs(item.delta));
+        const unit = unitText(item.holding);
         const signedPercent = `${item.percent > 0 ? '+' : item.percent < 0 ? '−' : ''}${fmt(Math.abs(item.percent), 1)}%`;
-        const changeLabel = kind === 'NEW' ? 'NEW' : kind === 'INCREASED' ? `+${amount} (${signedPercent}) shares` : `−${amount} (${signedPercent}) shares`;
-        return { label: item.holding.issuer, value: money(item.holding.value), detail: `CUSIP ${item.cusip} · ${shareText(item.holding.shares)} shares${item.old ? ` · prior ${shareText(item.old.shares)}` : ''}`, change_label: changeLabel, symbol: symbolOf(item.holding), ...currentFields(item.holding), ...since(item.cusip, 0) };
+        const changeLabel = kind === 'NEW' ? 'NEW' : kind === 'INCREASED' ? `+${amount} (${signedPercent}) ${unit}` : `−${amount} (${signedPercent}) ${unit}`;
+        return { label: item.holding.issuer, value: money(item.holding.value), detail: `CUSIP ${item.cusip} · ${shareText(item.holding.shares)} ${unit}${item.old ? ` · prior ${shareText(item.old.shares)}` : ''}`, change_label: changeLabel, symbol: symbolOf(item.holding), ...currentFields(item.holding), ...since(item.cusip, 0) };
       };
       const sections: Section[] = [];
       const page = (total: number) => ({ total, offset, limit: pageSize });
       const changeSection = (title: string, items: Change[], total: number, kind: 'NEW' | 'INCREASED' | 'REDUCED') => ({ title, total, rows: items.map(item => makeChangeRow(item, kind)) });
-      const exitedSection = () => ({ title: 'Exited positions', total: exited.length, rows: groups.exited.map(({ holding, cusip }) => ({ label: holding.issuer, value: money(holding.value), detail: `CUSIP ${cusip} · ${shareText(holding.shares)} shares in prior report`, change_label: 'EXITED', symbol: symbolOf(holding), ...since(cusip, 1) })) });
+      const exitedSection = () => ({ title: 'Exited positions', total: exited.length, rows: groups.exited.map(({ holding, cusip }) => ({ label: holding.issuer, value: money(holding.value), detail: `CUSIP ${cusip} · ${shareText(holding.shares)} ${unitText(holding)} in prior report`, change_label: 'EXITED', symbol: symbolOf(holding), ...since(cusip, 1) })) });
       const ownershipRow = (): Row => {
         const oldest = snapshots.at(-1)!.period;
         return { label: 'Ownership history', value: oldest, detail: `${snapshots.length} quarterly reports checked, back to positions as of ${oldest}` };
@@ -1502,7 +1504,7 @@ const tools: Tool[] = [
 
       const holdings = pageCUSIPs.map(cusip => {
         const holding = latest.get(cusip)!;
-        return { label: holding.issuer, value: money(holding.value), detail: `CUSIP ${cusip} · ${shareText(holding.shares)} shares`, symbol: symbolOf(holding), ...currentFields(holding), ...since(cusip, 0) };
+        return { label: holding.issuer, value: money(holding.value), detail: `CUSIP ${cusip} · ${shareText(holding.shares)} ${unitText(holding)}`, symbol: symbolOf(holding), ...currentFields(holding), ...since(cusip, 0) };
       });
       const valueDelta = currentValue - priorValue;
       const signedMoney = `${valueDelta > 0 ? '+' : valueDelta < 0 ? '−' : ''}${money(Math.abs(valueDelta))}`;
@@ -1517,7 +1519,9 @@ const tools: Tool[] = [
       if (offset === 0) {
         const basket: { holding: ThirteenFRow; symbol: string }[] = [];
         for (const cusip of pageCUSIPs) {
-          const holding = latest.get(cusip)!, symbol = symbolOf(holding);
+          const holding = latest.get(cusip)!;
+          if (holding.unit !== 'SH') continue;
+          const symbol = symbolOf(holding);
           if (symbol && !basket.some(item => item.symbol === symbol)) basket.push({ holding, symbol });
           if (basket.length >= 60) break;
         }
@@ -1795,28 +1799,45 @@ async function cik(value: string | undefined) {
 interface FilingSet { form: string[]; filingDate: string[]; reportDate?: string[]; accessionNumber: string[]; primaryDocument: string[]; primaryDocDescription?: string[]; items?: string[] }
 export interface Submissions { name?: string; filings: { recent: FilingSet; files?: { name: string; filingFrom?: string; filingTo?: string }[] } }
 const submissions = (id: string) => cached(`sec/submissions/v1/${id}`, 1800, () => getJSON<Submissions>(`https://data.sec.gov/submissions/CIK${id}.json`, { headers: { 'User-Agent': sec }, timeout: 15000 }));
-interface HistoricalFiling { date: string; period: string; accession: string; document: string }
+interface FilingRef { form: '13F-HR' | '13F-HR/A'; date: string; period: string; accession: string; document: string }
+interface HistoricalFiling { date: string; period: string; accession: string; document: string; amendments: FilingRef[] }
 async function historical13FFilings(profile: Submissions): Promise<HistoricalFiling[]> {
-  const filings: HistoricalFiling[] = [];
+  const filings: FilingRef[] = [];
   const append = (set: FilingSet) => {
     for (let i = 0; i < set.form.length; i++) {
-      if (set.form[i] !== '13F-HR' || !set.accessionNumber[i] || !set.primaryDocument[i]) continue;
-      filings.push({ date: set.filingDate[i], period: set.reportDate?.[i] || 'unknown quarter end', accession: set.accessionNumber[i], document: set.primaryDocument[i] });
+      const form = set.form[i];
+      if ((form !== '13F-HR' && form !== '13F-HR/A') || !set.accessionNumber[i] || !set.primaryDocument[i]) continue;
+      filings.push({ form, date: set.filingDate[i], period: set.reportDate?.[i] || 'unknown quarter end', accession: set.accessionNumber[i], document: set.primaryDocument[i] });
     }
   };
   append(profile.filings.recent);
+  const distinctPeriods = () => new Set(filings.filter(filing => filing.period !== 'unknown quarter end').map(filing => filing.period)).size;
   for (const file of [...(profile.filings.files ?? [])].reverse()) {
-    if (filings.filter(filing => filing.period !== 'unknown quarter end').length >= 40) break;
+    if (distinctPeriods() >= 40) break;
     try {
       const older = await cached(`sec/submissions-archive/v1/${file.name}`, 86400, () => getJSON<FilingSet>(`https://data.sec.gov/submissions/${file.name}`, { headers: { 'User-Agent': sec }, timeout: 15000 }));
       append(older);
     } catch { }
   }
-  const byPeriod = new Map<string, HistoricalFiling>();
-  for (const filing of filings.filter(item => item.period !== 'unknown quarter end').sort((a, b) => b.date.localeCompare(a.date))) {
-    if (!byPeriod.has(filing.period)) byPeriod.set(filing.period, filing);
+  const grouped = new Map<string, FilingRef[]>();
+  for (const filing of filings) {
+    if (filing.period === 'unknown quarter end') continue;
+    const list = grouped.get(filing.period) ?? [];
+    if (!list.some(item => item.accession === filing.accession)) list.push(filing);
+    grouped.set(filing.period, list);
   }
-  return [...byPeriod.values()].sort((a, b) => b.period.localeCompare(a.period)).slice(0, 40);
+  const result: HistoricalFiling[] = [];
+  for (const [period, list] of grouped) {
+    // Chronological order: original 13F-HR before 13F-HR/A filed on the same date.
+    list.sort((a, b) => a.date.localeCompare(b.date) || (a.form === b.form ? 0 : a.form === '13F-HR' ? -1 : 1) || a.accession.localeCompare(b.accession));
+    const originals = list.filter(item => item.form === '13F-HR');
+    const base = originals.at(-1) ?? list[0];
+    const baseIndex = list.indexOf(base);
+    const amendments = list.slice(baseIndex + 1).filter(item => item.form === '13F-HR/A');
+    const latest = amendments.at(-1) ?? base;
+    result.push({ date: latest.date, period, accession: base.accession, document: base.document, amendments });
+  }
+  return result.sort((a, b) => b.period.localeCompare(a.period)).slice(0, 40);
 }
 const filingURL = (id: string, accession: string, document: string) => `https://www.sec.gov/Archives/edgar/data/${Number(id)}/${accession.replaceAll('-', '')}/${document.includes('/') ? `${accession}-index.htm` : document}`;
 
@@ -1970,20 +1991,24 @@ async function dailyCloses(symbols: string[]): Promise<Record<string, Map<string
   return result;
 }
 
-const secIssuerSymbols = () => cached('sec/issuer-tickers/v2', 86400, async () => {
-  const data = await getJSON<Record<string, { cik_str: number; ticker: string; title: string }>>('https://www.sec.gov/files/company_tickers.json', { headers: { 'User-Agent': sec }, timeout: 15000 });
+export function buildIssuerSymbolMap(items: { cik_str: number; ticker: string; title: string }[]): Record<string, string> {
   const map: Record<string, string> = {};
-  const owner: Record<string, number> = {};
   const collisions = new Set<string>();
-  // The file lists each company's primary ticker first (GOOGL before GOOG, JPM before its preferreds), so later
-  // tickers from the same company are skipped; only a name shared by different companies is ambiguous.
-  for (const item of Object.values(data)) {
+  // Any issuer with multiple tickers (e.g. BRK-A/BRK-B, GOOGL/GOOG, common + preferreds) or a shared name is omitted
+  // so those holdings resolve by CUSIP instead of mapping every security to the primary ticker.
+  for (const item of items) {
     const key = issuerKey(item.title);
-    if (owner[key] === undefined) { owner[key] = item.cik_str; map[key] = item.ticker.replaceAll('.', '-'); }
-    else if (owner[key] !== item.cik_str) collisions.add(key);
+    if (!key) continue;
+    const ticker = item.ticker.replaceAll('.', '-');
+    if (map[key] === undefined) map[key] = ticker;
+    else if (map[key] !== ticker) collisions.add(key);
   }
   for (const key of collisions) delete map[key];
   return map;
+}
+const secIssuerSymbols = () => cached('sec/issuer-tickers/v3', 86400, async () => {
+  const data = await getJSON<Record<string, { cik_str: number; ticker: string; title: string }>>('https://www.sec.gov/files/company_tickers.json', { headers: { 'User-Agent': sec }, timeout: 15000 });
+  return buildIssuerSymbolMap(Object.values(data));
 }) as Promise<Record<string, string>>;
 
 async function yahooFirstTradeDate(symbol: string): Promise<string | null> {
@@ -2046,7 +2071,8 @@ async function housePTRIndex(year: number): Promise<HousePTR[]> {
 }
 
 interface ThirteenFiling { form: string[]; filingDate: string[]; accessionNumber: string[]; primaryDocument: string[]; }
-interface ThirteenFRow { issuer: string; cusip: string; value: number; shares: number; }
+export interface ThirteenFRow { issuer: string; cusip: string; value: number; shares: number; unit: 'SH' | 'PRN'; }
+export interface ThirteenFTable { rows: Map<string, ThirteenFRow>; options: number; }
 function xmlField(xml: string, tag: string): string {
   const match = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i').exec(xml);
   return (match?.[1] ?? '').replace(/<[^>]*>/g, '').replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').trim();
@@ -2056,24 +2082,58 @@ function xmlText(value: string): string {
     .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n)))
     .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(parseInt(n, 16))).trim();
 }
-function parse13F(xml: string, filingYear: number): { rows: Map<string, ThirteenFRow>; options: number } {
+export function parse13F(xml: string, filingYear: number): ThirteenFTable {
   const valueMultiplier = filingYear >= 2023 ? 1 : 1000;
   const rows = new Map<string, ThirteenFRow>();
   let options = 0;
   const tag = (name: string) => `(?:[\\w.-]+:)?${name}`;
-  const pattern = new RegExp(`<${tag('infoTable')}\\b[^>]*>[\\s\\S]*?<${tag('nameOfIssuer')}\\b[^>]*>([^<]*)<\\/${tag('nameOfIssuer')}\\s*>[\\s\\S]*?<${tag('cusip')}\\b[^>]*>([^<]*)<\\/${tag('cusip')}\\s*>[\\s\\S]*?<${tag('value')}\\b[^>]*>([^<]*)<\\/${tag('value')}\\s*>[\\s\\S]*?<${tag('sshPrnamt')}\\b[^>]*>([^<]*)<\\/${tag('sshPrnamt')}\\s*>[\\s\\S]*?<\\/${tag('infoTable')}\\s*>`, 'gi');
+  const entryPattern = new RegExp(`<${tag('infoTable')}\\b[^>]*>([\\s\\S]*?)<\\/${tag('infoTable')}\\s*>`, 'gi');
+  const field = (block: string, name: string) => {
+    const m = new RegExp(`<${tag(name)}\\b[^>]*>([^<]*)<\\/${tag(name)}\\s*>`, 'i').exec(block);
+    return m ? xmlText(m[1]) : '';
+  };
   const optionPattern = new RegExp(`<${tag('putCall')}\\b[^>]*>\\s*(?:put|call)\\s*<`, 'i');
-  for (const match of xml.matchAll(pattern)) {
-    const issuer = xmlText(match[1]), cusip = xmlText(match[2]);
-    const value = Number(match[3].replaceAll(',', '').trim()) * valueMultiplier;
-    const shares = Number(match[4].replaceAll(',', '').trim());
-    if (!issuer || !cusip || !Number.isFinite(value) || !Number.isFinite(shares)) continue;
-    if (optionPattern.test(match[0])) { options += value; continue; }
+  for (const match of xml.matchAll(entryPattern)) {
+    const block = match[1];
+    const issuer = field(block, 'nameOfIssuer');
+    const cusip = field(block, 'cusip').toUpperCase().replace(/\s+/g, '');
+    const rawValue = field(block, 'value').replaceAll(',', '').trim();
+    const rawShares = field(block, 'sshPrnamt').replaceAll(',', '').trim();
+    const value = rawValue ? Number(rawValue) * valueMultiplier : NaN;
+    const shares = rawShares ? Number(rawShares) : NaN;
+    if (!issuer || !cusip || !Number.isFinite(value) || !Number.isFinite(shares) || shares <= 0) continue;
+    if (optionPattern.test(block)) { options += value; continue; }
+    const unit: 'SH' | 'PRN' = /^prn$/i.test(field(block, 'sshPrnamtType')) ? 'PRN' : 'SH';
     const holding = rows.get(cusip);
-    if (holding) { holding.value += value; holding.shares += shares; }
-    else rows.set(cusip, { issuer, cusip, value, shares });
+    if (holding) {
+      holding.value += value;
+      if (holding.unit === unit) holding.shares += shares;
+    } else {
+      rows.set(cusip, { issuer, cusip, value, shares, unit });
+    }
   }
   return { rows, options };
+}
+export function merge13FTables(base: ThirteenFTable, addition: ThirteenFTable): ThirteenFTable {
+  const rows = new Map<string, ThirteenFRow>();
+  for (const [cusip, row] of base.rows) rows.set(cusip, { ...row });
+  for (const [cusip, row] of addition.rows) {
+    const existing = rows.get(cusip);
+    if (existing) {
+      existing.value += row.value;
+      if (existing.unit === row.unit) existing.shares += row.shares;
+    } else {
+      rows.set(cusip, { ...row });
+    }
+  }
+  return { rows, options: base.options + addition.options };
+}
+export function parse13FAmendmentType(primaryXml: string): 'RESTATEMENT' | 'NEW HOLDINGS' | null {
+  const match = /<(?:[\w.-]+:)?amendmentType\b[^>]*>([^<]*)<\/(?:[\w.-]+:)?amendmentType\s*>/i.exec(primaryXml);
+  const raw = match ? xmlText(match[1]).toUpperCase().replace(/\s+/g, ' ') : '';
+  if (raw === 'RESTATEMENT') return 'RESTATEMENT';
+  if (raw === 'NEW HOLDINGS') return 'NEW HOLDINGS';
+  return null;
 }
 async function filing13FTable(cik: string, accession: string): Promise<{ rows: Map<string, ThirteenFRow>; options: number; url: string }> {
   const compact = accession.replaceAll('-', '');
@@ -2086,8 +2146,37 @@ async function filing13FTable(cik: string, accession: string): Promise<{ rows: M
   const xml = await cached(`sec/13f/table/v1/${compact}`, 86400, () => getText(`${base}/${table.name}`, { headers: { 'User-Agent': sec }, timeout: 15000 }));
   const filingYear = 2000 + Number(/-(\d{2})-/.exec(accession)?.[1] ?? 0);
   const { rows, options } = parse13F(xml, filingYear);
-  if (!rows.size) throw new DataError(502, 'SEC information table contained no parseable positions');
+  if (!rows.size && options <= 0) throw new DataError(502, 'SEC information table contained no parseable positions');
   return { rows, options, url: `${base}/${table.name}` };
+}
+async function filing13FAmendmentType(cik: string, ref: FilingRef): Promise<'RESTATEMENT' | 'NEW HOLDINGS' | null> {
+  const compact = ref.accession.replaceAll('-', '');
+  const doc = ref.document.split('/').pop() || 'primary_doc.xml';
+  if (!doc.toLowerCase().endsWith('.xml')) return null;
+  const url = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${compact}/${doc}`;
+  return cached(`sec/13f/amend-type/v1/${compact}`, 30 * 86400, async () => {
+    const xml = await getText(url, { headers: { 'User-Agent': sec }, timeout: 10000 });
+    return parse13FAmendmentType(xml);
+  }).catch(() => null);
+}
+async function filing13FSnapshot(cik: string, filing: HistoricalFiling): Promise<{ rows: Map<string, ThirteenFRow>; options: number; url: string }> {
+  if (!filing.amendments.length) return filing13FTable(cik, filing.accession);
+  const typed = await Promise.all(filing.amendments.map(async ref => ({ ref, type: await filing13FAmendmentType(cik, ref) })));
+  let startAccession = filing.accession;
+  let additions: FilingRef[] = [];
+  for (const { ref, type } of typed) {
+    if (type === 'RESTATEMENT') { startAccession = ref.accession; additions = []; }
+    else if (type === 'NEW HOLDINGS') additions.push(ref);
+  }
+  let snapshot = await filing13FTable(cik, startAccession);
+  for (const add of additions) {
+    try {
+      const extra = await filing13FTable(cik, add.accession);
+      const merged = merge13FTables(snapshot, extra);
+      snapshot = { ...merged, url: snapshot.url };
+    } catch { }
+  }
+  return snapshot;
 }
 
 // Older reports checked for "held since", beyond the current and prior quarter: two years in all.
@@ -2104,7 +2193,10 @@ export function heldSince(cusip: string, snapshots: { period: string; cusips: Se
   return continues(index + 1) ? { held_since: snapshots[index].period } : { held_since: snapshots[index].period, held_since_bound: true };
 }
 // Filings never change, so the compact CUSIP list is kept long after the full table would be.
-const filing13FCUSIPs = (cik: string, accession: string) => cached(`sec/13f/cusips/v1/${accession.replaceAll('-', '')}`, 30 * 86400, async () => [...(await filing13FTable(cik, accession)).rows.keys()]);
+const filing13FCUSIPs = (cik: string, filing: HistoricalFiling) => {
+  const key = [filing.accession, ...filing.amendments.map(a => a.accession)].map(id => id.replaceAll('-', '')).join('_');
+  return cached(`sec/13f/cusips/v2/${key}`, 30 * 86400, async () => [...(await filing13FSnapshot(cik, filing)).rows.keys()]);
+};
 
 tools.push(...filingTools({ cik, submissions }));
 
