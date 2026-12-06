@@ -500,25 +500,48 @@ nonisolated enum MarketClient {
         return data
     }
 
-    static func authed(_ path: String, _ items: [URLQueryItem]) async throws -> YValue {
+    static func authedData(_ path: String, _ items: [URLQueryItem]) async throws -> Data {
         for attempt in 0..<2 {
             let crumb = try await YahooAuth.shared.crumb(refresh: attempt > 0)
             let (data, code) = try await load(url("query2.finance.yahoo.com", path, items + [URLQueryItem(name: "crumb", value: crumb)]))
             if code == 401 || code == 403 { continue }
             guard (200..<300).contains(code) else { throw code == 404 ? MarketError.notFound(path) : MarketError.status(code) }
-            return try JSONDecoder().decode(YValue.self, from: data)
+            return data
         }
         throw MarketError.status(401)
     }
 
+    static func authed(_ path: String, _ items: [URLQueryItem]) async throws -> YValue {
+        let data = try await authedData(path, items)
+        return try JSONDecoder().decode(YValue.self, from: data)
+    }
+
     @concurrent static func summary(_ symbol: String) async throws -> QuoteSummary {
+        let key = symbol.uppercased()
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 2 * 3600 : 12 * 3600
+        let cached = DiskCache.load(namespace: "quote-summary", key: key)
+        if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl,
+           let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
+           let result = root["quoteSummary"]?["result"]?.array.first {
+            return QuoteSummary(root: result)
+        }
         let modules = "price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,calendarEvents,recommendationTrend,earnings,earningsHistory,fundProfile,topHoldings"
-        let root: YValue
         do {
-            root = try await authed("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: modules)])
-        } catch MarketError.notFound { throw MarketError.notFound(symbol) }
-        guard let result = root["quoteSummary"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
-        return QuoteSummary(root: result)
+            let data = try await authedData("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: modules)])
+            let root = try JSONDecoder().decode(YValue.self, from: data)
+            guard let result = root["quoteSummary"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
+            DiskCache.save(namespace: "quote-summary", key: key, payload: data)
+            return QuoteSummary(root: result)
+        } catch MarketError.notFound {
+            throw MarketError.notFound(symbol)
+        } catch {
+            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400,
+               let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
+               let result = root["quoteSummary"]?["result"]?.array.first {
+                return QuoteSummary(root: result)
+            }
+            throw error
+        }
     }
 
     @concurrent static func quotes(_ symbols: [String]) async throws -> [MarketQuote] {
@@ -549,20 +572,55 @@ nonisolated enum MarketClient {
     }
 
     @concurrent static func search(_ query: String) async throws -> [TickerMatch] {
-        let data = try await get("/v1/finance/search", [
-            URLQueryItem(name: "q", value: query), URLQueryItem(name: "quotesCount", value: "30"),
-            URLQueryItem(name: "newsCount", value: "0"), URLQueryItem(name: "listsCount", value: "0"),
-            URLQueryItem(name: "enableFuzzyQuery", value: "false"),
-        ])
-        return try JSONDecoder().decode(SearchEnvelope.self, from: data).quotes
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cached = DiskCache.load(namespace: "ticker-search", key: key)
+        if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 12 * 3600,
+           let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+            return matches
+        }
+        do {
+            let data = try await get("/v1/finance/search", [
+                URLQueryItem(name: "q", value: query), URLQueryItem(name: "quotesCount", value: "30"),
+                URLQueryItem(name: "newsCount", value: "0"), URLQueryItem(name: "listsCount", value: "0"),
+                URLQueryItem(name: "enableFuzzyQuery", value: "false"),
+            ])
+            let matches = try JSONDecoder().decode(SearchEnvelope.self, from: data).quotes
+            DiskCache.save(namespace: "ticker-search", key: key, payload: data)
+            return matches
+        } catch {
+            if let cached, let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+                return matches
+            }
+            throw error
+        }
+    }
+
+    private static func dailyHistoryData(_ symbol: String, from start: Date) async throws -> Data {
+        let dayBucket = Int(start.timeIntervalSince1970 / 86_400)
+        let key = "\(symbol.uppercased())-\(dayBucket)"
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 15 * 60 : 12 * 3600
+        let cached = DiskCache.load(namespace: "daily-history", key: key)
+        if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
+            return cached.payload
+        }
+        do {
+            let data = try await get("/v8/finance/chart/\(symbol)", [
+                URLQueryItem(name: "period1", value: String(Int(start.timeIntervalSince1970))),
+                URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
+                URLQueryItem(name: "interval", value: "1d"), URLQueryItem(name: "events", value: "div,split"),
+            ])
+            DiskCache.save(namespace: "daily-history", key: key, payload: data)
+            return data
+        } catch {
+            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400 {
+                return cached.payload
+            }
+            throw error
+        }
     }
 
     @concurrent static func portfolioHistory(_ symbol: String, from start: Date) async throws -> [HistoryPoint] {
-        let data = try await get("/v8/finance/chart/\(symbol)", [
-            URLQueryItem(name: "period1", value: String(Int(start.timeIntervalSince1970))),
-            URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
-            URLQueryItem(name: "interval", value: "1d"), URLQueryItem(name: "events", value: "div,split")
-        ])
+        let data = try await dailyHistoryData(symbol, from: start)
         guard let result = try JSONDecoder().decode(YValue.self, from: data)["chart"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
         guard result["meta"]?["currency"]?.text == "USD" else {
             throw PortfolioHistoryError.unavailable("Currency conversion history is unavailable for \(symbol).")
@@ -576,11 +634,7 @@ nonisolated enum MarketClient {
     @concurrent static func history(_ symbol: String, from start: Date) async throws -> [HistoryPoint] {
         let data: Data
         do {
-            data = try await get("/v8/finance/chart/\(symbol)", [
-                URLQueryItem(name: "period1", value: String(Int(start.timeIntervalSince1970))),
-                URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
-                URLQueryItem(name: "interval", value: "1d"), URLQueryItem(name: "events", value: "div,split"),
-            ])
+            data = try await dailyHistoryData(symbol, from: start)
         } catch MarketError.notFound { throw MarketError.notFound(symbol) }
         guard let result = try JSONDecoder().decode(YValue.self, from: data)["chart"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
         return HistoryPoint.parse(result)

@@ -125,7 +125,9 @@ struct PortfolioHome: View {
             .sheet(isPresented: $showingSettings) { PortfolioView() }
             .asksAbout(AskContext(screen: askScreen))
             .task {
-                store.reloadFromKeychain()
+                if store.items.isEmpty && store.snapshot.positions.isEmpty {
+                    store.reloadFromKeychain()
+                }
                 let snapshot = store.snapshot
                 if !accounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
                 await ProactiveAgentStore.shared.ensureLoaded()

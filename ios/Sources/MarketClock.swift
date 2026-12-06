@@ -67,6 +67,13 @@ nonisolated enum MarketClock {
         return weekday != 7 && !(weekday == 1 && hour < 18) && !(weekday == 6 && hour >= 17) && hour != 17
     }
 
+    /// True during US pre-market, regular, or after-hours trading (04:00–20:00 ET on trading days).
+    static func isExtendedTrading(_ now: Date = .now) -> Bool {
+        guard session(on: now) != nil else { return false }
+        let hour = calendar.component(.hour, from: now)
+        return hour >= 4 && hour < 20
+    }
+
     static func title(at now: Date) -> String {
         if let session = session(on: now) {
             if session.contains(now) { return "The market is open" }
