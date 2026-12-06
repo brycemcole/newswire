@@ -82,7 +82,6 @@ struct MarketDock: View {
     var onFrameChange: (CGRect) -> Void = { _ in }
     @State private var drag: CGFloat = 0
     @State private var keyboard: CGFloat = 0
-    @State private var quoteStore = QuoteStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let radius: CGFloat = 34
@@ -189,12 +188,24 @@ struct MarketDock: View {
     }
 
     private var storySuggestions: some View {
-        return ScrollView(.horizontal) {
+        StorySymbolChips(symbols: suggestedSymbols) { symbol in
+            if let onSuggestionSelect { onSuggestionSelect(symbol) } else { onSelect(symbol) }
+        }
+    }
+}
+
+/// Symbols the open story mentions, as glass chips with their day's move.
+struct StorySymbolChips: View {
+    let symbols: [String]
+    let onSelect: (String) -> Void
+    @State private var quoteStore = QuoteStore.shared
+
+    var body: some View {
+        ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                ForEach(suggestedSymbols.prefix(6), id: \.self) { symbol in
+                ForEach(symbols.prefix(6), id: \.self) { symbol in
                     Button {
-                        if let onSuggestionSelect { onSuggestionSelect(symbol) }
-                        else { onSelect(symbol) }
+                        onSelect(symbol)
                     } label: {
                         HStack(spacing: 6) {
                             Text(symbol)
@@ -221,23 +232,26 @@ struct MarketDock: View {
     }
 }
 
-private struct DockAboveTabBarKey: EnvironmentKey { static let defaultValue = false }
+private struct MarketSearchTabKey: EnvironmentKey { static let defaultValue = false }
 
 extension EnvironmentValues {
-    /// True when the app's tab bar is showing, so the dock rests above it instead of at the screen's bottom edge.
-    var dockAboveTabBar: Bool {
-        get { self[DockAboveTabBarKey.self] }
-        set { self[DockAboveTabBarKey.self] = newValue }
+    /// True when market search has its own tab, so screens show no dock and keep no room for one.
+    var marketSearchTab: Bool {
+        get { self[MarketSearchTabKey.self] }
+        set { self[MarketSearchTabKey.self] = newValue }
     }
 }
 
 private struct DockClearance: ViewModifier {
     let suggestions: Bool
-    @Environment(\.dockAboveTabBar) private var aboveTabBar
+    @Environment(\.marketSearchTab) private var searchTab
 
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) {
-            Color.clear.frame(height: (aboveTabBar ? MarketDock.tabbedClearance : MarketDock.clearance) + (suggestions ? MarketDock.storySuggestionHeight : 0))
+        let height = (searchTab ? 0 : MarketDock.clearance) + (suggestions ? MarketDock.storySuggestionHeight : 0)
+        if height > 0 {
+            content.safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: height) }
+        } else {
+            content
         }
     }
 }

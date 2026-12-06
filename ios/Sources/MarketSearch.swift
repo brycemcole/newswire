@@ -341,9 +341,12 @@ struct MarketSearchSheet: View, Equatable {
     private static let financeSymbols: [(String, String)] = [("^KS11", "KOSPI"), ("^N225", "NIKKEI"), ("^HSI", "HANG SENG"), ("^GDAXI", "DAX"), ("^FTSE", "FTSE"),
                                                               ("^TNX", "US 10Y"), ("DX-Y.NYB", "DOLLAR"), ("JPY=X", "USD/JPY"), ("CL=F", "WTI"), ("GC=F", "GOLD")]
     @Binding var detent: DockDetent
+    /// A full page in the Search tab: the system search field replaces the sheet's own.
+    var page = false
     let onSelect: (String) -> Void
     var onAsk: (String) -> Void = { _ in }
-    @State private var query = ""
+    @State private var ownQuery = ""
+    @State private var pageSearch = PageSearchState.shared
     @State private var matches: [TickerMatch] = []
     @State private var matchesQuery = ""
     @State private var loading = false
@@ -360,6 +363,12 @@ struct MarketSearchSheet: View, Equatable {
     @FocusState private var searching: Bool
     @Environment(\.scenePhase) private var phase
 
+    /// In the Search tab the query comes from the tab bar's search field.
+    private var query: String {
+        get { page ? pageSearch.text : ownQuery }
+        nonmutating set { if page { pageSearch.text = newValue } else { ownQuery = newValue } }
+    }
+
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// The dock re-renders on every frame of a drag; its closures never compare equal, so without this the whole overview rebuilt each frame.
@@ -367,9 +376,11 @@ struct MarketSearchSheet: View, Equatable {
 
     var body: some View {
         VStack(spacing: 0) {
-            searchBar
-                .padding(.horizontal, MarketDock.barInset)
-                .padding(.bottom, MarketDock.barInset)
+            if !page {
+                searchBar
+                    .padding(.horizontal, MarketDock.barInset)
+                    .padding(.bottom, MarketDock.barInset)
+            }
             if trimmed.isEmpty {
                 overview
             } else {
@@ -377,6 +388,7 @@ struct MarketSearchSheet: View, Equatable {
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        .onChange(of: pageSearch.submissions) { if page { submit() } }
         .animation(.easeOut(duration: 0.18), value: trimmed.isEmpty)
         #if DEBUG
         .onAppear {
@@ -464,15 +476,12 @@ struct MarketSearchSheet: View, Equatable {
     private var searchField: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search markets", text: $query, selection: $selection)
+            TextField("Search markets", text: $ownQuery, selection: $selection)
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .focused($searching)
-                .onSubmit {
-                    if let command = TerminalCommand.parse(query) { choose(command.token) }
-                    else { choose(MarketSearchSelection.symbol(query: query, matchesQuery: matchesQuery, firstMatch: matches.first?.symbol)) }
-                }
+                .onSubmit(submit)
             if loading {
                 ProgressView().controlSize(.small)
             }
@@ -487,6 +496,11 @@ struct MarketSearchSheet: View, Equatable {
         .contentShape(.capsule)
         .onTapGesture { searching = true }
         .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private func submit() {
+        if let command = TerminalCommand.parse(query) { choose(command.token) }
+        else { choose(MarketSearchSelection.symbol(query: query, matchesQuery: matchesQuery, firstMatch: matches.first?.symbol)) }
     }
 
     /// Focusing a field that already holds a query selects it, so typing replaces it. Deferred a tick so the tap's own caret placement doesn't override it.
@@ -584,7 +598,7 @@ struct MarketSearchSheet: View, Equatable {
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !recents.isEmpty && searching { recentSection }
+                if !recents.isEmpty && (searching || (page && pageSearch.presented)) { recentSection }
                 section("Stocks") {
                     indices
                 }
@@ -822,6 +836,52 @@ struct MarketSearchSheet: View, Equatable {
         }
         searching = false
         onSelect(symbol)
+    }
+}
+
+/// The Search tab's search field, read by the market page under it.
+@Observable final class PageSearchState {
+    static let shared = PageSearchState()
+    var text = ""
+    var presented = false
+    private(set) var submissions = 0
+
+    func submit() { submissions += 1 }
+}
+
+/// Market search as its own tab, opening quotes and data pages in the tab's own navigation stack.
+struct MarketSearchTab: View {
+    private enum Destination: Hashable { case explore }
+    @State private var path = NavigationPath()
+    @State private var search = PageSearchState.shared
+    @State private var asking: AskContext?
+    @State private var askPrompt = ""
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            MarketSearchSheet(detent: .constant(.large), page: true, onSelect: open, onAsk: { question in
+                askPrompt = question
+                asking = .markets
+            })
+            .navigationTitle("Markets")
+            .searchable(text: $search.text, isPresented: $search.presented, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search markets")
+            .textInputAutocapitalization(.characters)
+            .autocorrectionDisabled()
+            .onSubmit(of: .search) { search.submit() }
+            .navigationDestination(for: MarketSymbol.self) { QuoteDetail(symbol: $0.id).id($0.id) }
+            .navigationDestination(for: DataRoute.self) { DataScreen(route: $0).id($0.id) }
+            .navigationDestination(for: Destination.self) { _ in TerminalExploreView { open($0) } }
+            .sheet(item: $asking, onDismiss: { askPrompt = "" }) { AskSheet(context: $0, initialQuestion: askPrompt) }
+        }
+        .environment(\.feedStore, FeedStore.shared)
+        .environment(\.openURL, OpenURLAction { InAppWeb.handle($0) })
+        .asksAbout(.markets)
+    }
+
+    private func open(_ symbol: String) {
+        if symbol == TerminalExploreView.token { path.append(Destination.explore) }
+        else if let route = DataRoute(token: symbol) { path.append(route) }
+        else { path.append(MarketSymbol(id: symbol)) }
     }
 }
 
