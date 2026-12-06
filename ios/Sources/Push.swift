@@ -112,6 +112,8 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
                 if !contextPayload.isEmpty {
                     try? await api.syncProactiveContext(positions: contextPayload, deviceToken: device)
                 }
+                let followed = FollowedInstitutionStore.shared.institutions
+                try? await api.syncFollowedInstitutions(followed)
             }
             UserDefaults.standard.set("Synced: \(symbols.count) held stocks · \(PriceWatchStore.shared.watches.count) price watches · \(SessionAlertStore.shared.alerts.count) market alerts", forKey: "pushServerStatus")
         }
@@ -126,6 +128,13 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
+        if let route = info["data_route"] as? String,
+           let encoded = route.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let link = URL(string: "newswire://data?token=" + encoded) {
+            completionHandler()
+            Task { await UIApplication.shared.open(link) }
+            return
+        }
         if let symbol = info["symbol"] as? String,
            let link = URL(string: "newswire://quote/" + symbol.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!) {
             completionHandler()

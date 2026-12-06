@@ -154,7 +154,7 @@ nonisolated struct ScreenerPreset: Identifiable, Hashable, Sendable {
     static func preset(_ id: String) -> ScreenerPreset? { all.first { $0.id == id } }
 }
 
-nonisolated struct ScreenerRow: Identifiable, Hashable, Sendable {
+nonisolated struct ScreenerRow: Codable, Identifiable, Hashable, Sendable {
     let symbol: String
     let name: String
     let price: Double
@@ -336,22 +336,37 @@ extension MarketClient {
     }
 
     private func stale(_ preset: ScreenerPreset) -> Bool {
-        updatedAt[preset.id].map { clock().timeIntervalSince($0) > 60 } ?? true
+        let ttl: TimeInterval = MarketClock.isExtendedTrading(clock()) ? 60 : 15 * 60
+        return updatedAt[preset.id].map { clock().timeIntervalSince($0) > ttl } ?? true
     }
 
     func refresh(_ preset: ScreenerPreset, force: Bool = false) async {
+        if fetched[preset.id] == nil {
+            let loaded = await Task.detached(priority: .utility) {
+                DiskCache.load(namespace: "screener", key: preset.id, as: [ScreenerRow].self)
+            }.value
+            if let loaded, fetched[preset.id] == nil {
+                fetched[preset.id] = loaded.value
+                updatedAt[preset.id] = loaded.fetchedAt
+                states[preset.id] = .loaded
+            }
+        }
         guard force || stale(preset), inFlight.insert(preset.id).inserted else { return }
         defer { inFlight.remove(preset.id) }
         if fetched[preset.id] == nil { states[preset.id] = .loading }
         do {
             let found = try await fetch(preset)
             guard !Task.isCancelled else { return }
+            let now = clock()
             fetched[preset.id] = found
-            updatedAt[preset.id] = clock()
+            updatedAt[preset.id] = now
             states[preset.id] = .loaded
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "screener", key: preset.id, value: found, at: now)
+            }
         } catch {
             guard !Task.isCancelled else { return }
-            states[preset.id] = .unavailable
+            if fetched[preset.id] == nil { states[preset.id] = .unavailable }
             return
         }
         if case .impliedVolatility(let universe) = preset.ranking {

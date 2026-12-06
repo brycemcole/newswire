@@ -148,7 +148,7 @@ nonisolated struct QuantOptionsResponse: Decodable, Sendable {
 // MARK: - NewswireAPI Quant Endpoints
 
 extension NewswireAPI {
-    @concurrent func quantRequest<T: Decodable & Sendable>(path: String, symbol: String) async throws -> T {
+    @concurrent func quantRaw(path: String, symbol: String) async throws -> Data {
         var components = URLComponents(url: baseURL.appending(path: path), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "symbol", value: symbol)]
         guard let url = components?.url else { throw WireError.configuration }
@@ -156,6 +156,11 @@ extension NewswireAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+        return data
+    }
+
+    @concurrent func quantRequest<T: Decodable & Sendable>(path: String, symbol: String) async throws -> T {
+        let data = try await quantRaw(path: path, symbol: symbol)
         return try Self.decoder().decode(T.self, from: data)
     }
 }
@@ -179,29 +184,57 @@ extension NewswireAPI {
     var options: QuantOptionsResponse? { optionsBySymbol[symbol] }
     var fetchedAt: Date? { fetchedAtBySymbol[symbol] }
 
+    private func restoreIfNeeded(symbol sym: String) async {
+        guard forecastBySymbol[sym] == nil else { return }
+        let loaded = await Task.detached(priority: .utility) { () -> (QuantForecastResponse, QuantStatusResponse, QuantOptionsResponse, Date)? in
+            let decoder = NewswireAPI.decoder()
+            guard let f = DiskCache.load(namespace: "quant", key: "forecast-\(sym)", as: QuantForecastResponse.self, decoder: decoder),
+                  let s = DiskCache.load(namespace: "quant", key: "status-\(sym)", as: QuantStatusResponse.self, decoder: decoder),
+                  let o = DiskCache.load(namespace: "quant", key: "options-\(sym)", as: QuantOptionsResponse.self, decoder: decoder) else { return nil }
+            return (f.value, s.value, o.value, min(f.fetchedAt, min(s.fetchedAt, o.fetchedAt)))
+        }.value
+        guard let (f, s, o, stamp) = loaded, forecastBySymbol[sym] == nil else { return }
+        forecastBySymbol[sym] = f
+        statusBySymbol[sym] = s
+        optionsBySymbol[sym] = o
+        fetchedAtBySymbol[sym] = stamp
+    }
+
     func refresh(symbol target: String? = nil, force: Bool = false) async {
         let sym = target ?? symbol
-        if !force, let last = fetchedAtBySymbol[sym], Date().timeIntervalSince(last) < 45 { return }
+        await restoreIfNeeded(symbol: sym)
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 60 : 15 * 60
+        if !force, let last = fetchedAtBySymbol[sym], Date().timeIntervalSince(last) < ttl { return }
         loading = true
         defer { loading = false }
         do {
-            async let fData: QuantForecastResponse = fetch("v1/quant/forecast", symbol: sym)
-            async let sData: QuantStatusResponse = fetch("v1/quant/status", symbol: sym)
-            async let oData: QuantOptionsResponse = fetch("v1/quant/options", symbol: sym)
-            let (f, s, o) = try await (fData, sData, oData)
+            async let fRaw = fetchRaw("v1/quant/forecast", symbol: sym)
+            async let sRaw = fetchRaw("v1/quant/status", symbol: sym)
+            async let oRaw = fetchRaw("v1/quant/options", symbol: sym)
+            let (fd, sd, od) = try await (fRaw, sRaw, oRaw)
+            let decoder = NewswireAPI.decoder()
+            let f = try decoder.decode(QuantForecastResponse.self, from: fd)
+            let s = try decoder.decode(QuantStatusResponse.self, from: sd)
+            let o = try decoder.decode(QuantOptionsResponse.self, from: od)
+            let now = Date()
             forecastBySymbol[sym] = f
             statusBySymbol[sym] = s
             optionsBySymbol[sym] = o
-            fetchedAtBySymbol[sym] = Date()
+            fetchedAtBySymbol[sym] = now
             failed = false
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "quant", key: "forecast-\(sym)", payload: fd, at: now)
+                DiskCache.save(namespace: "quant", key: "status-\(sym)", payload: sd, at: now)
+                DiskCache.save(namespace: "quant", key: "options-\(sym)", payload: od, at: now)
+            }
         } catch {
             failed = true
         }
     }
 
-    private func fetch<T: Decodable & Sendable>(_ path: String, symbol: String) async throws -> T {
+    private func fetchRaw(_ path: String, symbol: String) async throws -> Data {
         guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { throw WireError.configuration }
-        return try await NewswireAPI(baseURL: baseURL).quantRequest(path: path, symbol: symbol)
+        return try await NewswireAPI(baseURL: baseURL).quantRaw(path: path, symbol: symbol)
     }
 
     func loadPreview() {
@@ -219,13 +252,18 @@ struct QuantForecastView: View {
     var initialSymbol: String? = nil
     var preview: Bool = false
     var scrollToSection: String? = nil
+    var pushed: Bool = false
 
     @State private var store = QuantStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        NavigationStack {
+        if pushed { content } else { NavigationStack { content }.presentationDetents([.large]) }
+    }
+
+    private var content: some View {
+        Group {
             ScrollViewReader { proxy in
                 List {
                     Section {
@@ -275,8 +313,10 @@ struct QuantForecastView: View {
             .navigationTitle("Quant Forecasts")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                if !pushed {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
                 }
             }
             .refreshable {
@@ -298,7 +338,6 @@ struct QuantForecastView: View {
                 }
             }
         }
-        .presentationDetents([.large])
     }
 
     // MARK: Sections

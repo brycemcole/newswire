@@ -1,7 +1,7 @@
 import Charts
 import SwiftUI
 
-nonisolated struct PerformancePoint: Identifiable, Hashable, Sendable {
+nonisolated struct PerformancePoint: Codable, Identifiable, Hashable, Sendable {
     let id: Int
     let date: Date
     let value: Double
@@ -9,7 +9,7 @@ nonisolated struct PerformancePoint: Identifiable, Hashable, Sendable {
     var rate: Double?
 }
 
-nonisolated struct PerformanceSeries: Sendable {
+nonisolated struct PerformanceSeries: Codable, Sendable {
     let points: [PerformancePoint]
     let baseline: Double
     var transactionBased = false
@@ -48,10 +48,22 @@ nonisolated struct PerformanceSeries: Sendable {
     }
     #endif
 
-    func refresh(_ snapshot: PortfolioSnapshot) async {
+    nonisolated private struct SavedPerformance: Codable, Sendable {
+        let signature: Data
+        let series: [String: PerformanceSeries]
+        let fetchedAt: [String: Date]
+    }
+
+    private static func contentSignature(for snapshot: PortfolioSnapshot) -> Data? {
+        var normalized = snapshot
+        normalized.updated = nil
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        let key = try? encoder.encode(snapshot)
+        return try? encoder.encode(normalized)
+    }
+
+    func refresh(_ snapshot: PortfolioSnapshot) async {
+        let key = Self.contentSignature(for: snapshot)
         var changed = key != signature
         if changed {
             signature = key
@@ -59,9 +71,21 @@ nonisolated struct PerformanceSeries: Sendable {
             recorded = [:]
             errors = [:]
             fetchedAt = [:]
+            if let key, let cached = await Task.detached(priority: .utility, operation: {
+                DiskCache.load(namespace: "portfolio-performance", key: "series", as: SavedPerformance.self)
+            }).value?.value, cached.signature == key {
+                for (raw, value) in cached.series {
+                    if let r = ChartRange(rawValue: raw) { series[r] = value }
+                }
+                for (raw, stamp) in cached.fetchedAt {
+                    if let r = ChartRange(rawValue: raw) { fetchedAt[r] = stamp }
+                }
+            }
         }
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 1800
+        var updatedDisk = false
         for wanted in Set([ChartRange.day, range]) {
-            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < 300 { continue }
+            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < ttl { continue }
             let observations = await PortfolioBalanceHistory.points(snapshot: snapshot, range: wanted)
             guard key == signature else { return }
             recorded[wanted] = observations
@@ -70,13 +94,21 @@ nonisolated struct PerformanceSeries: Sendable {
                 guard key == signature else { return }
                 series[wanted] = built
                 errors[wanted] = nil
+                updatedDisk = true
             } catch {
                 guard key == signature else { return }
-                series[wanted] = nil
-                errors[wanted] = error.localizedDescription
+                if series[wanted] == nil { errors[wanted] = error.localizedDescription }
             }
             fetchedAt[wanted] = .now
             if wanted == .day { changed = true }
+        }
+        if updatedDisk, let key {
+            let encodedSeries = Dictionary(uniqueKeysWithValues: series.map { ($0.key.rawValue, $0.value) })
+            let encodedStamps = Dictionary(uniqueKeysWithValues: fetchedAt.map { ($0.key.rawValue, $0.value) })
+            let payload = SavedPerformance(signature: key, series: encodedSeries, fetchedAt: encodedStamps)
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "portfolio-performance", key: "series", value: payload)
+            }
         }
         if changed && publishesWidgets { WidgetFeed.publish(snapshot, day: series[.day]) }
     }

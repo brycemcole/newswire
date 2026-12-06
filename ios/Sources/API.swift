@@ -275,3 +275,43 @@ nonisolated final class RedirectBlocker: NSObject, URLSessionTaskDelegate, Senda
         completionHandler(nil)
     }
 }
+
+/// Lightweight JSON/blob cache in Caches/<namespace>/<key>.json with a recorded fetch timestamp.
+nonisolated enum DiskCache {
+    struct Entry: Codable, Sendable {
+        let fetchedAt: Date
+        let payload: Data
+    }
+
+    private static let root = URL.cachesDirectory.appending(path: "newswire-cache-v1", directoryHint: .isDirectory)
+
+    private static func fileURL(namespace: String, key: String) -> URL {
+        let safe = key.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" ? Character($0) : "_" }
+        let name = String(safe).prefix(120)
+        return root.appending(path: namespace, directoryHint: .isDirectory).appending(path: "\(name).json")
+    }
+
+    static func load(namespace: String, key: String) -> Entry? {
+        let url = fileURL(namespace: namespace, key: key)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Entry.self, from: data)
+    }
+
+    static func save(namespace: String, key: String, payload: Data, at date: Date = .now) {
+        let url = fileURL(namespace: namespace, key: key)
+        guard let encoded = try? JSONEncoder().encode(Entry(fetchedAt: date, payload: payload)) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? encoded.write(to: url, options: .atomic)
+    }
+
+    static func load<T: Decodable>(namespace: String, key: String, as type: T.Type, decoder: JSONDecoder = JSONDecoder()) -> (value: T, fetchedAt: Date)? {
+        guard let entry = load(namespace: namespace, key: key),
+              let value = try? decoder.decode(type, from: entry.payload) else { return nil }
+        return (value, entry.fetchedAt)
+    }
+
+    static func save<T: Encodable>(namespace: String, key: String, value: T, encoder: JSONEncoder = JSONEncoder(), at date: Date = .now) {
+        guard let payload = try? encoder.encode(value) else { return }
+        save(namespace: namespace, key: key, payload: payload, at: date)
+    }
+}
