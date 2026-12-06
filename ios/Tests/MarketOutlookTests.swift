@@ -40,6 +40,7 @@ import Testing
             },
             modelName: { _ in "test-model" },
             isAvailable: { true },
+            prefersMac: { false },
             clock: { now }
         )
 
@@ -99,6 +100,7 @@ import Testing
             },
             modelName: { _ in "test-model" },
             isAvailable: { true },
+            prefersMac: { false },
             clock: { now }
         )
 
@@ -159,6 +161,7 @@ import Testing
             },
             modelName: { _ in "test-model" },
             isAvailable: { true },
+            prefersMac: { false },
             clock: { now }
         )
 
@@ -182,6 +185,130 @@ import Testing
         #expect(store.progressLog.isEmpty)
         #expect(store.thinking.isEmpty)
         #expect(store.streamingText.isEmpty)
+    }
+
+    @Test func delegatesToMacWithoutRunningOnDeviceWhenSignedIn() async throws {
+        let now = ISO8601DateFormatter().date(from: "2026-12-01T14:00:00Z")!
+        let finished = MarketOutlook(
+            headline: "Stocks lean higher on Mac",
+            deck: "Generated off-device while the app could be closed.",
+            body: "**Stocks lean higher.**",
+            tone: "bullish",
+            symbols: ["SPY", "QQQ"],
+            sources: [],
+            provider: "ChatGPT",
+            model: "gpt-5.4",
+            generatedAt: now,
+            validUntil: now.addingTimeInterval(7 * 3600),
+            pulseAsOf: now.addingTimeInterval(-300)
+        )
+        var onDeviceCalls = 0
+        var requestCalls = 0
+        var polls = 0
+
+        let store = MarketOutlookStore(
+            defaults: isolatedDefaults(),
+            storageKey: "test.outlook.mac",
+            fetchPulse: { nil },
+            makeChat: {
+                onDeviceCalls += 1
+                return StockChat { _, _, _, _, _ in Self.validAnswer }
+            },
+            modelName: { _ in "test-model" },
+            isAvailable: { true },
+            prefersMac: { true },
+            fetchRemoteStatus: {
+                polls += 1
+                if polls == 1 {
+                    return MarketOutlookRemoteStatus(workerAvailable: true, outlook: nil, job: nil)
+                }
+                if polls == 2 {
+                    return MarketOutlookRemoteStatus(
+                        workerAvailable: true,
+                        outlook: nil,
+                        job: MarketOutlookRemoteJob(
+                            id: "job-1",
+                            status: "running",
+                            startedAt: now,
+                            updatedAt: now,
+                            activity: "Searching the web…",
+                            progressLog: ["Reading the market on Mac…", "Searching the web…"],
+                            thinking: "Checking futures.",
+                            streamingText: "",
+                            error: nil
+                        )
+                    )
+                }
+                return MarketOutlookRemoteStatus(workerAvailable: true, outlook: finished, job: nil)
+            },
+            requestRemoteGeneration: { _ in
+                requestCalls += 1
+                return MarketOutlookRemoteStatus(
+                    workerAvailable: true,
+                    outlook: nil,
+                    job: MarketOutlookRemoteJob(
+                        id: "job-1",
+                        status: "queued",
+                        startedAt: now,
+                        updatedAt: now,
+                        activity: "Queued for Mac…",
+                        progressLog: ["Queued for Mac…"],
+                        thinking: "",
+                        streamingText: "",
+                        error: nil
+                    )
+                )
+            },
+            pollInterval: .milliseconds(10),
+            clock: { now }
+        )
+
+        store.ensure(now: now)
+        try await waitUntil { store.outlook == finished && !store.generating }
+
+        #expect(onDeviceCalls == 0)
+        #expect(requestCalls == 1)
+        #expect(store.error == nil)
+        #expect(store.outlook?.headline == "Stocks lean higher on Mac")
+    }
+
+    @Test func adoptsCompletedMacOutlookAfterAppReopenWithoutReRequesting() async throws {
+        let now = ISO8601DateFormatter().date(from: "2026-12-01T14:00:00Z")!
+        let finished = MarketOutlook(
+            headline: "Already ready from Mac",
+            deck: "Finished while the app was closed.",
+            body: "**Ready immediately.**",
+            tone: "mixed",
+            symbols: ["SPY"],
+            sources: [],
+            provider: "ChatGPT",
+            model: "gpt-5.4",
+            generatedAt: now,
+            validUntil: now.addingTimeInterval(7 * 3600),
+            pulseAsOf: nil
+        )
+        var requestCalls = 0
+        let store = MarketOutlookStore(
+            defaults: isolatedDefaults(),
+            storageKey: "test.outlook.mac.reopen",
+            fetchPulse: { nil },
+            makeChat: { StockChat { _, _, _, _, _ in Self.validAnswer } },
+            modelName: { _ in "test-model" },
+            isAvailable: { true },
+            prefersMac: { true },
+            fetchRemoteStatus: { MarketOutlookRemoteStatus(workerAvailable: true, outlook: finished, job: nil) },
+            requestRemoteGeneration: { _ in
+                requestCalls += 1
+                return nil
+            },
+            pollInterval: .milliseconds(10),
+            clock: { now }
+        )
+
+        store.ensure(now: now)
+        try await waitUntil { store.outlook == finished }
+        #expect(requestCalls == 0)
+        #expect(!store.generating)
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async throws {

@@ -130,7 +130,7 @@ nonisolated struct ProactiveLedgerSummary: Decodable, Sendable {
     let h12W: HorizonScore
 
     enum CodingKeys: String, CodingKey {
-        case totalCalls = "total_calls"
+        case totalCalls
         case h1W = "h1w"
         case h4W = "h4w"
         case h12W = "h12w"
@@ -160,23 +160,21 @@ nonisolated struct ProactiveLedgerEntry: Decodable, Identifiable, Sendable {
     let alpha1W: Double?
     let alpha4W: Double?
     let alpha12W: Double?
-
-    enum CodingKeys: String, CodingKey {
-        case id, calledAt = "called_at", callType = "call_type", symbol, direction, rationale
-        case entryPrice = "entry_price", spyEntryPrice = "spy_entry_price", entryStatus = "entry_status"
-        case target1WDate = "target_1w_date", target4WDate = "target_4w_date", target12WDate = "target_12w_date"
-        case alpha1W = "alpha_1w", alpha4W = "alpha_4w", alpha12W = "alpha_12w"
-    }
 }
 
 // MARK: - API Client
 
 extension NewswireAPI {
-    func proactiveOverview() async throws -> ProactiveOverviewResponse {
+    func proactiveOverviewRaw() async throws -> Data {
         var request = URLRequest(url: baseURL.appending(path: "v1/proactive/overview"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+        return data
+    }
+
+    func proactiveOverview() async throws -> ProactiveOverviewResponse {
+        let data = try await proactiveOverviewRaw()
         return try Self.decoder().decode(ProactiveOverviewResponse.self, from: data)
     }
 
@@ -243,6 +241,63 @@ extension NewswireAPI {
     var loading = false
     var error: String?
     var isPreview = false
+    @ObservationIgnored private var lastLoadedAt: Date?
+    @ObservationIgnored private var didSyncContext = false
+
+    var signalCount: Int {
+        overview?.gate.items.filter(\.shouldPing).count ?? 0
+    }
+
+    var atRiskThesisCount: Int {
+        overview?.theses.filter { $0.status == "at_risk" }.count ?? 0
+    }
+
+    var topSignal: ProactiveGateItem? {
+        overview?.gate.items.first(where: \.shouldPing) ?? overview?.gate.items.first
+    }
+
+    var compactSummary: String {
+        guard let overview else {
+            return "Portfolio gate, theses, rotation radar & $10 pick"
+        }
+        var parts: [String] = []
+        if atRiskThesisCount > 0 {
+            parts.append("\(atRiskThesisCount) thesis at risk")
+        }
+        if signalCount > 0 {
+            parts.append("\(signalCount) portfolio \(signalCount == 1 ? "signal" : "signals")")
+        } else if !overview.gate.items.isEmpty {
+            parts.append("\(overview.gate.items.count) scored")
+        }
+        if overview.rotation.unreactedCount > 0 {
+            parts.append("\(overview.rotation.unreactedCount) rotation")
+        }
+        if !overview.picks.nextDepositDate.isEmpty {
+            parts.append("Next $10 pick \(overview.picks.nextDepositDate)")
+        }
+        return parts.isEmpty ? "All quiet across your holdings" : parts.joined(separator: " · ")
+    }
+
+    private func restoreIfNeeded() async {
+        guard overview == nil else { return }
+        let loaded = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "proactive", key: "overview", as: ProactiveOverviewResponse.self, decoder: NewswireAPI.decoder())
+        }.value
+        if let loaded, overview == nil {
+            overview = loaded.value
+            lastLoadedAt = loaded.fetchedAt
+        }
+    }
+
+    func ensureLoaded() async {
+        await restoreIfNeeded()
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 15 * 60
+        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < ttl, overview != nil { return }
+        guard !loading else { return }
+        let shouldSync = !didSyncContext
+        didSyncContext = true
+        await refresh(syncPositions: shouldSync)
+    }
 
     private func api() throws -> NewswireAPI {
         guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { throw WireError.configuration }
@@ -257,6 +312,7 @@ extension NewswireAPI {
             return
         }
         #endif
+        await restoreIfNeeded()
         loading = true
         defer { loading = false }
         do {
@@ -269,8 +325,13 @@ extension NewswireAPI {
                     try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken)
                 }
             }
-            overview = try await client.proactiveOverview()
+            let raw = try await client.proactiveOverviewRaw()
+            overview = try NewswireAPI.decoder().decode(ProactiveOverviewResponse.self, from: raw)
+            lastLoadedAt = Date()
             error = nil
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "proactive", key: "overview", payload: raw)
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -1039,6 +1100,68 @@ private struct ThesisEditorSheet: View {
                               || whatBreaks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+        }
+    }
+}
+
+struct ProactiveAgentRoute: Hashable {}
+
+struct ProactiveAgentStripRow: View {
+    @State private var store = ProactiveAgentStore.shared
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.caption)
+                    .foregroundStyle(store.atRiskThesisCount > 0 ? Color.orange : Color.wireAccent)
+                    .accessibilityHidden(true)
+                Text("Proactive")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(.secondary)
+                if store.signalCount > 0 {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("\(store.signalCount) \(store.signalCount == 1 ? "signal" : "signals")")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            if let top = store.topSignal {
+                Text(top.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    if !top.matchedSymbols.isEmpty {
+                        Text(top.matchedSymbols.prefix(3).joined(separator: " · "))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !top.reason.isEmpty {
+                        Text(top.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            } else {
+                Text(store.compactSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+        .task(id: phase == .active) {
+            guard phase == .active else { return }
+            await store.ensureLoaded()
         }
     }
 }

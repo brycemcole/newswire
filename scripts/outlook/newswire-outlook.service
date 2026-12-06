@@ -1,0 +1,16 @@
+[Unit]
+Description=Newswire fast self-triggering Market Outlook worker
+After=network-online.target newswire-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/newswire
+Environment=NEWSWIRE_URL=http://127.0.0.1:8787
+ExecStart=/usr/bin/node /home/bryce/newswire/scripts/outlook/fast-outlook.mjs
+Restart=always
+RestartSec=5
+Slice=newswire.slice
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target
