@@ -372,6 +372,11 @@ struct FeedView: View {
                             .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.visible)
+                        ProactiveAgentStripRow()
+                            .background { NavigationLink(value: ProactiveAgentRoute()) { EmptyView() }.opacity(0) }
+                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 12))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.visible)
                     }
                     if !store.configured && store.stories.isEmpty {
                         state("Connect Your Wire", message: "Add your server URL in Settings to start reading.", icon: "antenna.radiowaves.left.and.right") {
@@ -458,6 +463,7 @@ struct FeedView: View {
                 }
                 .navigationDestination(for: MarketSymbol.self) { QuoteDetail(symbol: $0.id).id($0.id).dockClearance() }
                 .navigationDestination(for: MarketOutlookRoute.self) { _ in MarketOutlookDetail().dockClearance() }
+                .navigationDestination(for: ProactiveAgentRoute.self) { _ in ProactiveAgentView().dockClearance() }
                 .navigationDestination(for: DataRoute.self) { route in
                     Group {
                         if DataScreen.designedPaths.contains(route.path) {

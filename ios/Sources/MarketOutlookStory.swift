@@ -14,10 +14,79 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
     var validUntil: Date
     /// When the market pulse it was given was computed; nil when the pulse could not be fetched.
     var pulseAsOf: Date?
+    var benchmarkSymbol: String?
+    var benchmarkChangePct: Double?
+    var benchmarkObservedAt: Date?
+    var triggerStepPct: Double?
+    var triggerDownPct: Double?
+    var triggerUpPct: Double?
+    var triggerReason: String?
+    var triggerNote: String?
 
     var byline: String { model.map { "\(provider) · \($0)" } ?? provider }
 
+    var triggerBandLabel: String? {
+        guard let sym = benchmarkSymbol, let down = triggerDownPct, let up = triggerUpPct else { return nil }
+        return "Watches \(sym) · re-checks at \(Self.signedPct(down)) / \(Self.signedPct(up))"
+    }
+
+    private static func signedPct(_ value: Double) -> String {
+        let sign = value >= 0 ? "+" : ""
+        return "\(sign)\(value.formatted(.number.precision(.fractionLength(2))))%"
+    }
+
     func current(at now: Date) -> Bool { now < validUntil }
+}
+
+nonisolated struct MarketOutlookRemoteJob: Decodable, Equatable, Sendable {
+    var id: String
+    var status: String
+    var startedAt: Date
+    var updatedAt: Date
+    var activity: String?
+    var progressLog: [String]
+    var thinking: String
+    var streamingText: String
+    var error: String?
+
+    var active: Bool { status == "queued" || status == "running" }
+}
+
+nonisolated struct MarketOutlookRemoteStatus: Decodable, Equatable, Sendable {
+    var workerAvailable: Bool
+    var outlook: MarketOutlook?
+    var job: MarketOutlookRemoteJob?
+}
+
+extension NewswireAPI {
+    @concurrent func marketOutlookStatus() async throws -> MarketOutlookRemoteStatus {
+        var request = URLRequest(url: baseURL.appending(path: "v1/market-outlook"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else {
+            if let apiError = try? JSONDecoder().decode(APIError.self, from: data) { throw apiError }
+            throw WireError.status(response.statusCode)
+        }
+        return try Self.decoder().decode(MarketOutlookRemoteStatus.self, from: data)
+    }
+
+    @concurrent func requestMarketOutlook(force: Bool, model: String?, webSearch: Bool, reasoning: Bool, portfolioContext: String?, accessToken: String?) async throws -> MarketOutlookRemoteStatus {
+        var request = URLRequest(url: baseURL.appending(path: "v1/market-outlook/request"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        var payload: [String: Any] = ["force": force, "web_search": webSearch, "reasoning": reasoning]
+        if let model, !model.isEmpty { payload["model"] = model }
+        if let portfolioContext, !portfolioContext.isEmpty { payload["portfolio_context"] = portfolioContext }
+        if let accessToken, !accessToken.isEmpty { payload["access_token"] = accessToken }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else {
+            if let apiError = try? JSONDecoder().decode(APIError.self, from: data) { throw apiError }
+            throw WireError.status(response.statusCode)
+        }
+        return try Self.decoder().decode(MarketOutlookRemoteStatus.self, from: data)
+    }
 }
 
 /// Writes the home screen's market outlook as a full story, whenever the home screen is visible and the last one is out of date.
@@ -40,12 +109,17 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
     @ObservationIgnored private var lastFailure: Date?
     @ObservationIgnored private var chat: StockChat?
     @ObservationIgnored private var generationTask: Task<Void, Never>?
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let storageKey: String
     @ObservationIgnored private let fetchPulse: @MainActor () async -> MarketPulse?
     @ObservationIgnored private let makeChat: @MainActor () -> StockChat
     @ObservationIgnored private let modelName: @MainActor (StockChat) async -> String?
     @ObservationIgnored private let isAvailable: @MainActor () -> Bool
+    @ObservationIgnored private let prefersMac: @MainActor () -> Bool
+    @ObservationIgnored private let fetchRemoteStatus: @MainActor () async throws -> MarketOutlookRemoteStatus?
+    @ObservationIgnored private let requestRemoteGeneration: @MainActor (_ force: Bool) async throws -> MarketOutlookRemoteStatus?
+    @ObservationIgnored private let pollInterval: Duration
     @ObservationIgnored private let clock: () -> Date
 
     init(
@@ -55,6 +129,10 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
         makeChat: @escaping @MainActor () -> StockChat = MarketOutlookStore.defaultChat,
         modelName: @escaping @MainActor (StockChat) async -> String? = MarketOutlookStore.defaultModel,
         isAvailable: @escaping @MainActor () -> Bool = MarketOutlookStore.defaultAvailable,
+        prefersMac: @escaping @MainActor () -> Bool = MarketOutlookStore.defaultPrefersMac,
+        fetchRemoteStatus: @escaping @MainActor () async throws -> MarketOutlookRemoteStatus? = MarketOutlookStore.defaultFetchRemoteStatus,
+        requestRemoteGeneration: @escaping @MainActor (_ force: Bool) async throws -> MarketOutlookRemoteStatus? = MarketOutlookStore.defaultRequestRemoteGeneration,
+        pollInterval: Duration = .milliseconds(1500),
         clock: @escaping () -> Date = { .now }
     ) {
         self.defaults = defaults
@@ -63,6 +141,10 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
         self.makeChat = makeChat
         self.modelName = modelName
         self.isAvailable = isAvailable
+        self.prefersMac = prefersMac
+        self.fetchRemoteStatus = fetchRemoteStatus
+        self.requestRemoteGeneration = requestRemoteGeneration
+        self.pollInterval = pollInterval
         self.clock = clock
         if let data = defaults.data(forKey: storageKey) {
             outlook = try? JSONDecoder().decode(MarketOutlook.self, from: data)
@@ -83,16 +165,29 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
             loadGeneratingSample()
             return
         }
+        if CommandLine.arguments.contains("-outlookSample") {
+            loadSample()
+            return
+        }
         #endif
         let now = now ?? clock()
-        guard !generating, needsRefresh(at: now), isAvailable() else { return }
+        guard !generating else { return }
+        if prefersMac() {
+            guard syncTask == nil else { return }
+            syncTask = Task { [self] in
+                defer { syncTask = nil }
+                await syncFromMac(now: now)
+            }
+            return
+        }
+        guard needsRefresh(at: now), isAvailable() else { return }
         if let lastFailure, now.timeIntervalSince(lastFailure) < Self.retryDelay { return }
         startGeneration()
     }
 
     /// Starts generation in a store-owned task so view disappearance, tab switches, or scrolling cannot cancel it.
     @discardableResult
-    func startGeneration() -> Task<Void, Never> {
+    func startGeneration(force: Bool = true) -> Task<Void, Never> {
         if let generationTask { return generationTask }
         #if DEBUG
         if CommandLine.arguments.contains("-outlookGenerating") {
@@ -107,12 +202,17 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
         generating = true
         error = nil
         startedAt = clock()
-        activity = "Reading the market…"
-        progressLog = ["Reading the market…"]
+        let initial = prefersMac() ? "Checking stocks and headlines…" : "Reading the market…"
+        activity = initial
+        progressLog = [initial]
         thinking = ""
         streamingText = ""
         let task = Task { [self] in
-            await runGeneration()
+            if prefersMac() {
+                await runMacGeneration(requestForce: force, triggerRequest: true)
+            } else {
+                await runGeneration()
+            }
         }
         generationTask = task
         return task
@@ -120,6 +220,110 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
 
     func generate() async {
         await startGeneration().value
+    }
+
+    private func adoptOutlook(_ remote: MarketOutlook) {
+        if let current = outlook, current.generatedAt > remote.generatedAt { return }
+        outlook = remote
+        lastFailure = nil
+        if let data = try? JSONEncoder().encode(remote) { defaults.set(data, forKey: storageKey) }
+    }
+
+    private func applyRemoteJob(_ job: MarketOutlookRemoteJob) {
+        startedAt = job.startedAt
+        if let status = job.activity { activity = status }
+        if !job.progressLog.isEmpty { progressLog = job.progressLog }
+        if job.thinking != thinking { thinking = job.thinking }
+        if job.streamingText != streamingText { streamingText = job.streamingText }
+    }
+
+    private func syncFromMac(now: Date) async {
+        if let status = try? await fetchRemoteStatus() {
+            if let remote = status.outlook { adoptOutlook(remote) }
+            guard !generating else { return }
+            if let job = status.job, job.active {
+                generating = true
+                error = nil
+                applyRemoteJob(job)
+                let task = Task { [self] in
+                    await runMacGeneration(requestForce: false, triggerRequest: false)
+                }
+                generationTask = task
+                return
+            }
+            if let job = status.job, job.status == "failed", let message = job.error {
+                error = message
+                if lastFailure == nil || job.updatedAt > lastFailure! {
+                    lastFailure = job.updatedAt
+                }
+            }
+        }
+        guard !generating, needsRefresh(at: now) else { return }
+        if let lastFailure, now.timeIntervalSince(lastFailure) < Self.retryDelay { return }
+        startGeneration(force: false)
+    }
+
+    private func runMacGeneration(requestForce: Bool, triggerRequest: Bool) async {
+        defer {
+            generating = false
+            activity = nil
+            progressLog = []
+            thinking = ""
+            streamingText = ""
+            startedAt = nil
+            generationTask = nil
+        }
+        var activeJobID: String?
+        if triggerRequest {
+            do {
+                guard let initial = try await requestRemoteGeneration(requestForce) else {
+                    fail("Newswire server URL is not configured.")
+                    return
+                }
+                if let remote = initial.outlook { adoptOutlook(remote) }
+                if let job = initial.job, job.active {
+                    activeJobID = job.id
+                    applyRemoteJob(job)
+                } else if let job = initial.job, job.status == "failed" {
+                    fail(job.error ?? "The outlook worker failed.")
+                    return
+                } else {
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                fail(error.localizedDescription)
+                return
+            }
+        }
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: pollInterval)
+                guard let status = try await fetchRemoteStatus() else { continue }
+                if let remote = status.outlook { adoptOutlook(remote) }
+                if let job = status.job {
+                    if job.active {
+                        activeJobID = job.id
+                        applyRemoteJob(job)
+                        continue
+                    }
+                    if job.status == "failed", activeJobID == nil || job.id == activeJobID {
+                        fail(job.error ?? "The outlook worker failed.")
+                        return
+                    }
+                }
+                // No active job remains; the Mac finished and persisted the outlook.
+                error = nil
+                lastFailure = nil
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                // Transient network hiccup while polling; keep waiting until the Mac finishes or app closes.
+                continue
+            }
+        }
     }
 
     private func recordProgress(_ status: String) {
@@ -143,7 +347,7 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
         let started = startedAt ?? clock()
         let pulse = await fetchPulse()
         let chat = makeChat()
-        chat.customFormat = Self.format
+        chat.customInstructions = Self.format
         self.chat = chat
         let model = await modelName(chat)
         chat.send(Self.prompt(pulse: pulse, now: started), symbol: "", name: "Markets", price: nil)
@@ -197,7 +401,41 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
     }
 
     private static func defaultAvailable() -> Bool {
-        AIRouter.isAvailable(.stockChat) || ChatGPTAccount.shared.ready
+        NewswireAPI.validatedURL(FeedStore.shared.serverURL) != nil || AIRouter.isAvailable(.stockChat) || ChatGPTAccount.shared.ready
+    }
+
+    private static func defaultPrefersMac() -> Bool {
+        NewswireAPI.validatedURL(FeedStore.shared.serverURL) != nil
+    }
+
+    private static func defaultFetchRemoteStatus() async throws -> MarketOutlookRemoteStatus? {
+        guard let url = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { return nil }
+        return try await NewswireAPI(baseURL: url).marketOutlookStatus()
+    }
+
+    private static func defaultRequestRemoteGeneration(force: Bool) async throws -> MarketOutlookRemoteStatus? {
+        guard let url = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { return nil }
+        let model = try? await ChatGPTAccount.shared.model()
+        let webSearch = UserDefaults.standard.object(forKey: ChatGPTAccount.webSearchKey) as? Bool ?? true
+        let reasoning = AskResearchDepth.current == .deep
+        let accessToken = try? await ChatGPTAccount.shared.accessToken()
+        return try await NewswireAPI(baseURL: url).requestMarketOutlook(
+            force: force,
+            model: model,
+            webSearch: webSearch,
+            reasoning: reasoning,
+            portfolioContext: portfolioContext(),
+            accessToken: accessToken
+        )
+    }
+
+    private static func portfolioContext() -> String? {
+        var lines: [String] = []
+        let held = HomeSymbols.held.filter { !$0.contains(" ") }.prefix(15)
+        let watched = HomeSymbols.watched.prefix(15)
+        if !held.isEmpty { lines.append(GoalReviewer.context()) }
+        if !watched.isEmpty { lines.append("Watchlist: \(watched.joined(separator: ", "))") }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     private static func pulse() async -> MarketPulse? {
@@ -306,8 +544,11 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
             body: "[TEST] **Expect a modest upward drift through Wednesday.** [1]\n\n## What's driving it\n\nFutures are firmer overnight [1].\n\n| Input | Level | Change |\n|---|---|---|\n| S&P futures | 6,950 | +0.3% |\n| VIX | 14.1 | −0.4 |\n\n## What to watch\n\n- **PCE** on Tuesday [1].\n\n## The risk to this view\n\nA hot inflation print.",
             tone: "bullish", symbols: ["SPY", "QQQ", "NVDA"],
             sources: [StockSource(title: "Newswire data", url: URL(string: "https://example.com/test")!)],
-            provider: "ChatGPT", model: "test-model", generatedAt: now.addingTimeInterval(-25 * 60),
-            validUntil: now.addingTimeInterval(3600), pulseAsOf: now.addingTimeInterval(-30 * 60))
+            provider: "Terra", model: "gpt-6.1-terra", generatedAt: now.addingTimeInterval(-25 * 60),
+            validUntil: now.addingTimeInterval(3600), pulseAsOf: now.addingTimeInterval(-30 * 60),
+            benchmarkSymbol: "ES=F", benchmarkChangePct: -1.49, benchmarkObservedAt: now.addingTimeInterval(-30 * 60),
+            triggerStepPct: 0.5, triggerDownPct: -1.99, triggerUpPct: -0.99,
+            triggerReason: "initial", triggerNote: "Re-checks if ES=F falls to -1.99% or rises to -0.99%.")
     }
     #endif
 }
@@ -359,7 +600,6 @@ struct MarketOutlookRow: View {
                 Text(outlook.deck).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
             }
             status(outlook, now: now)
-            if !outlook.symbols.isEmpty { OutlookQuotePills(symbols: outlook.symbols) }
         }
     }
 
@@ -397,8 +637,8 @@ struct MarketOutlookRow: View {
             } else if let error = store.error {
                 Text("Outlook unavailable").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                 Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
-            } else if !AIRouter.isAvailable(.stockChat) && !ChatGPTAccount.shared.ready {
-                Text("Sign in to ChatGPT in Settings to get a daily market outlook.").font(.subheadline).foregroundStyle(.secondary)
+            } else if !store.canGenerate {
+                Text("Connect your Newswire server in Settings to load the market outlook.").font(.subheadline).foregroundStyle(.secondary)
             } else {
                 Text("Writing the market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
             }
@@ -549,7 +789,7 @@ struct MarketOutlookDetail: View {
 
     private var thinkingCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Thinking", systemImage: "sparkles")
+            Label("Thinking", systemImage: "text.magnifyingglass")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             Text(store.thinking)
@@ -595,8 +835,8 @@ struct MarketOutlookDetail: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Written \(outlook.generatedAt.formatted(.dateTime.weekday(.abbreviated).hour().minute())) · covers until \(outlook.validUntil.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
                 .foregroundStyle(.secondary)
-            if outlook.pulseAsOf == nil {
-                Text("Market pulse was unavailable when this was written.").foregroundStyle(.orange)
+            if let trigger = outlook.triggerNote ?? outlook.triggerBandLabel {
+                Label(trigger, systemImage: "waveform.path.ecg").foregroundStyle(.secondary)
             }
             if store.generating {
                 Label(store.activity ?? "Updating…", systemImage: "arrow.clockwise").foregroundStyle(.secondary)

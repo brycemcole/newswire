@@ -83,14 +83,15 @@ struct PortfolioHome: View {
                         HStack(spacing: 12) {
                             Image(systemName: "shield.lefthalf.filled")
                                 .font(.title3)
-                                .foregroundStyle(.tint)
+                                .foregroundStyle(ProactiveAgentStore.shared.atRiskThesisCount > 0 ? Color.orange : Color.accentColor)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Proactive Agent")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
-                                Text("Portfolio gate, theses, rotation radar, 1st/15th pick & SPY ledger")
+                                Text(ProactiveAgentStore.shared.compactSummary)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -127,6 +128,7 @@ struct PortfolioHome: View {
                 store.reloadFromKeychain()
                 let snapshot = store.snapshot
                 if !accounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
+                await ProactiveAgentStore.shared.ensureLoaded()
             }
             .task(id: "\(selectedPositions.map(\.id))-\(scenePhase == .active)-\(isSample)") { await refreshQuotes() }
         }

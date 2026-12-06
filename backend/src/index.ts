@@ -11,6 +11,7 @@ import { discoverQuestions, getDiscovery, recordDiscovery } from './research-dis
 import { inputsAt, loadBars } from './market-inputs';
 import { extract, ExtractError } from './extract';
 import { AIBroker, AIError } from './ai';
+import { OutlookBroker, OutlookError } from './outlook';
 import { handleQuantRoute } from './quant/routes';
 import { QuantError } from './quant/engine';
 import { handleProactiveRoute, isProactiveWriterRoute } from './proactive/routes';
@@ -450,7 +451,7 @@ async function brainRoute(request: Request, url: URL, path: string, env: Env) {
   ]);
   return json({ story: brainStory(await load()) });
 }
-async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker): Promise<Response> {
+async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker, outlook?: OutlookBroker): Promise<Response> {
   const url = new URL(request.url);
   if (encoder.encode(request.url).length > 8000) throw new ApiError(413, 'too_large', 'URL exceeds 8000 bytes');
   const path = url.pathname;
@@ -474,6 +475,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
   const write = path === '/v1/ingest' || (path === '/v1/stories' && request.method === 'POST') || (/^\/v1\/stories\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || (path === '/v1/devices' && request.method === 'GET') || (/^\/v1\/devices\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || path.startsWith('/v1/ai/worker/')
+    || path.startsWith('/v1/market-outlook/worker/')
     || (path.startsWith('/v1/quant/') && (request.method !== 'GET' || path === '/v1/quant/snapshot'))
     || isProactiveWriterRoute(path, request.method)
     || (path.startsWith('/v1/research/') && !(path === '/v1/research/discovery' && request.method === 'GET')) || path === '/v1/ships' || path === '/v1/econ/events' || path === '/v1/econ/history' || path === '/v1/econ/series' || path === '/v1/econ/sources' || path === '/v1/market-pulse/impacts' || ['/v1/brain/posts', '/v1/brain/known', '/v1/brain/ai', '/v1/brain/taste'].includes(path);
@@ -499,6 +501,19 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     if (path === '/v1/ai/worker/claim') return json(await ai.claim());
     if (path === '/v1/ai/worker/result') return json(ai.result(body));
     throw new ApiError(404, 'not_found', 'AI route not found');
+  }
+  if (path === '/v1/market-outlook' || path.startsWith('/v1/market-outlook/')) {
+    if (!outlook) throw new OutlookError(503, 'Market outlook compute is unavailable');
+    query(url.searchParams, []);
+    if (path === '/v1/market-outlook' && request.method === 'GET') return json(await outlook.status(env.DB));
+    if (request.method !== 'POST') throw new ApiError(405, 'method_not_allowed', 'Use POST');
+    const body = await readBody(request, 600000) as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('Expected a market outlook request');
+    if (path === '/v1/market-outlook/request') return json(await outlook.request(env.DB, body));
+    if (path === '/v1/market-outlook/worker/claim') return json(await outlook.claim());
+    if (path === '/v1/market-outlook/worker/progress') return json(outlook.progress(body));
+    if (path === '/v1/market-outlook/worker/result') return json(await outlook.result(env.DB, body));
+    throw new ApiError(404, 'not_found', 'Market outlook route not found');
   }
   if (path.startsWith('/v1/brain/')) return brainRoute(request, url, path, env);
   if (path === '/v1/market-session') {
@@ -808,23 +823,25 @@ const isLight = (path: string) => !path.startsWith('/v1/') || lightRoutes.test(p
 
 export class Compute {
   private readonly ai = new AIBroker();
+  private readonly outlook = new OutlookBroker();
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {}
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === '/__cron') { await refreshEarnings(this.env); return new Response('ok'); }
-    return handle(request, this.env, { waitUntil: (promise: Promise<unknown>) => this.state.waitUntil(promise) } as ExecutionContext, this.ai);
+    return handle(request, this.env, { waitUntil: (promise: Promise<unknown>) => this.state.waitUntil(promise) } as ExecutionContext, this.ai, this.outlook);
   }
 }
 
 function compute(env: Env, name = 'compute-v2') { return env.COMPUTE!.get(env.COMPUTE!.idFromName(name)); }
 
-async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker): Promise<Response> {
+async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker, outlook?: OutlookBroker): Promise<Response> {
   let response: Response;
-  try { response = await route(request, env, ctx, ai); } catch (error) {
-    if (!(error instanceof ApiError || error instanceof AIError || error instanceof ForecastError || error instanceof QuantError || error instanceof ProactiveError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
+  try { response = await route(request, env, ctx, ai, outlook); } catch (error) {
+    if (!(error instanceof ApiError || error instanceof AIError || error instanceof OutlookError || error instanceof ForecastError || error instanceof QuantError || error instanceof ProactiveError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
       console.error('Request failed', new URL(request.url).pathname, error instanceof Error ? error.message : 'Unknown error');
     }
     response = error instanceof ApiError ? json({ error: { code: error.code, message: error.message } }, error.status)
       : error instanceof AIError ? json({ error: { code: 'ai_unavailable', message: error.message } }, error.status)
+      : error instanceof OutlookError ? json({ error: { code: 'outlook_error', message: error.message } }, error.status)
       : error instanceof ForecastError ? json({ error: { code: 'invalid_forecast', message: error.message } }, error.status)
       : error instanceof QuantError ? json({ error: { code: 'invalid_quant', message: error.message } }, error.status)
       : error instanceof ProactiveError ? json({ error: { code: 'proactive_error', message: error.message } }, error.status)

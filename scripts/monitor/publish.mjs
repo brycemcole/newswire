@@ -1,6 +1,25 @@
+import { spawn } from 'node:child_process';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+
+const proactiveTriggerFile = join(homedir(), '.config', 'newswire', 'proactive-trigger.json');
+const PROACTIVE_DEBOUNCE_MS = 45_000;
+
+async function triggerProactiveAgent() {
+  if (process.platform !== 'linux' || process.env.NEWSWIRE_SKIP_PROACTIVE_TRIGGER) return;
+  try {
+    const now = Date.now();
+    const prev = JSON.parse(await readFile(proactiveTriggerFile, 'utf8').catch(() => 'null'));
+    if (prev && Number.isFinite(prev.at) && now - prev.at < PROACTIVE_DEBOUNCE_MS) return;
+    await mkdir(join(homedir(), '.config', 'newswire'), { recursive: true, mode: 0o700 });
+    await writeFile(proactiveTriggerFile, JSON.stringify({ at: now }), { mode: 0o600 }).catch(() => {});
+    spawn('systemctl', ['--user', 'start', '--no-block', 'newswire-proactive.service'], {
+      stdio: 'ignore',
+      detached: true,
+    }).unref();
+  } catch {}
+}
 
 const origin = process.env.NEWSWIRE_URL ?? 'https://bryce-newswire.bryce-e19.workers.dev';
 
@@ -28,7 +47,11 @@ export async function publish(story) {
       continue;
     }
     const payload = await response.json().catch(() => ({}));
-    if (response.ok) return { duplicate: Boolean(payload.duplicate), id: payload.story?.id };
+    if (response.ok) {
+      const duplicate = Boolean(payload.duplicate);
+      if (!duplicate) triggerProactiveAgent();
+      return { duplicate, id: payload.story?.id };
+    }
     if (response.status < 500 && response.status !== 429) throw new Error(`${response.status} ${payload.error?.message ?? 'ingest failed'}`);
     lastError = new Error(`${response.status} ${payload.error?.message ?? 'ingest failed'}`);
   }
