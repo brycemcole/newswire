@@ -87,6 +87,9 @@ static float2 skyPosition(float hourAngle, float elevation, float horizon) {
                 : e > -12.0 ? ramp(e, -12.0, 0.28, -8.0, 0.6)
                 : ramp(e, -18.0, 0.13, -12.0, 0.3);
     sky *= light;
+    // Past nautical twilight the airglow fades to true black so an OLED panel stays off behind the stars.
+    float deepNight = smoothstep(-10.0, -16.0, e);
+    sky *= 1.0 - deepNight;
 
     // Daylight scatters many times near the horizon and washes toward white.
     sky = mix(sky, float3(0.6, 0.7, 0.84) * light, day * 0.5 * smoothstep(0.0, horizon + 0.1, v));
@@ -133,7 +136,7 @@ static float2 skyPosition(float hourAngle, float elevation, float horizon) {
         sky = mix(sky, sky * mix(0.4, 1.0, day) + moonLight * mix(1.0, 0.35, day), moonBody);
     }
     float moonHalo = exp(-moonDistance / (size.y * 0.16)) * illumination * moonUp * (1.0 - day);
-    sky += float3(0.45, 0.55, 0.75) * 0.3 * moonHalo + float3(0.01, 0.018, 0.04) * illumination * moonUp * night;
+    sky += float3(0.45, 0.55, 0.75) * 0.3 * moonHalo + float3(0.01, 0.018, 0.04) * illumination * moonUp * night * (1.0 - deepNight);
 
     // Clouds sit on a flat layer seen in perspective: large overhead, thin and crowded toward the horizon.
     float cloudAlpha = 0.0;
@@ -209,7 +212,8 @@ static float2 skyPosition(float hourAngle, float elevation, float horizon) {
     sky = mix(sky, subduedDay, day);
 
     // Dither below one 8-bit step so the long dark gradient never bands.
-    sky += (twilightHash(position) - 0.5) / 255.0;
+    // Skip pixels that are already black, or the noise lights scattered OLED pixels.
+    sky += (twilightHash(position) - 0.5) / 255.0 * step(1.5 / 255.0, max(sky.r, max(sky.g, sky.b)));
 
     return half4(half3(saturate(sky)), 1.0);
 }
