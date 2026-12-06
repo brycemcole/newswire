@@ -143,6 +143,7 @@ struct QuoteDetail: View {
     @State private var showingEarnings = false
     @State private var previewFiling: URL?
     @State private var showingQuestions = false
+    @State private var showingAlert = false
     @State private var aboutExpanded = false
     @State private var watchlist = Watchlist.shared
     @Environment(\.scenePhase) private var phase
@@ -239,6 +240,7 @@ struct QuoteDetail: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("Ask about \(symbol)", systemImage: "bubble.left.and.text.bubble.right") { showingQuestions = true }
+                    Button("Set Price Alert…", systemImage: "bell.badge") { showingAlert = true }
                     NavigationLink { PriceWatchView(initialSymbol: symbol) } label: { Label("Live price and target", systemImage: "waveform.path") }
                     ShareLink(item: yahooURL)
                 } label: { Image(systemName: "ellipsis") }
@@ -248,6 +250,7 @@ struct QuoteDetail: View {
         .sheet(isPresented: $showingEarnings) {
             EarningsHistoryView(symbol: symbol, currency: summary?.text("earnings", "financialCurrency") ?? "USD")
         }
+        .sheet(isPresented: $showingAlert) { PriceAlertComposer(symbol: symbol) }
         .sheet(isPresented: $showingQuestions) {
             AskSheet(context: AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) }))
         }

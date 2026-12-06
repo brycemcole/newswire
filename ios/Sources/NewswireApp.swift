@@ -117,7 +117,7 @@ import SwiftUI
 }
 
 extension Color {
-    static var wireAccent: Color { Theme.shared.accent.color }
+    static var wireAccent: Color { Theme.shared.color }
 }
 
 struct PressSpringStyle: ButtonStyle {
@@ -282,6 +282,17 @@ struct SavedStory: Codable, Identifiable {
     var accent = Accent(rawValue: UserDefaults.standard.string(forKey: "accent") ?? "") ?? .amber {
         didSet { UserDefaults.standard.set(accent.rawValue, forKey: "accent") }
     }
+    var custom: Color? = (UserDefaults.standard.array(forKey: "accentRGB") as? [Double]).flatMap { $0.count == 3 ? Color(red: $0[0], green: $0[1], blue: $0[2]) : nil } {
+        didSet {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if let custom, UIColor(custom).getRed(&r, green: &g, blue: &b, alpha: &a) {
+                UserDefaults.standard.set([Double(r), Double(g), Double(b)], forKey: "accentRGB")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "accentRGB")
+            }
+        }
+    }
+    var color: Color { custom ?? accent.color }
 }
 
 private enum FeedDestination: Hashable { case explore }
@@ -324,7 +335,6 @@ struct FeedView: View {
     @State private var storySuggestions = StorySuggestions()
     @State private var homeClock = Date.now
     @State private var alertSymbol: MarketSymbol?
-    @State private var marketAlerts = false
     @State private var skyScroll = SkyScroll()
     @AppStorage("headlinesOnly") private var headlinesOnly = false
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
@@ -469,12 +479,6 @@ struct FeedView: View {
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { marketAlerts = true } label: {
-                            Image(systemName: "bell").frame(width: 32, height: 32).contentShape(.rect)
-                        }
-                        .accessibilityLabel("Market alerts")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button { AppNavigator.shared.select(.portfolio) } label: { Label("Portfolio", systemImage: "briefcase") }
                             Button { settings = true } label: { Label("Settings", systemImage: "gearshape") }
@@ -494,7 +498,6 @@ struct FeedView: View {
             .sheet(isPresented: $showingSaved) { SavedStoriesView() }
             .sheet(isPresented: $portfolio) { PortfolioView() }
             .sheet(item: $alertSymbol) { PriceAlertComposer(symbol: $0.id) }
-            .sheet(isPresented: $marketAlerts) { SessionAlertsView() }
             .sheet(item: $asking, onDismiss: { askPrompt = "" }) { AskSheet(context: $0, initialQuestion: askPrompt) }
         }
         .task(id: store.category + "|" + search + "|" + store.filters.map(\.id).joined(separator: "|") + "|" + store.serverURL) {
@@ -1668,75 +1671,65 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("headlinesOnly") private var headlinesOnly = false
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var accentNamespace
     let store: FeedStore
-    @State private var url = ""
-    @State private var error: String?
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Feed") {
-                    Toggle("Show summaries", isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 }))
-                    Picker("Home order", selection: $homeOrder) {
-                        Text("Markets first").tag("marketsFirst")
-                        Text("News first").tag("newsFirst")
+            List {
+                Section {
+                    NavigationLink { PushSettingsView() } label: { SettingsLabel("Notifications", "bell.badge.fill", .red) }
+                    NavigationLink { SessionAlertsView() } label: { SettingsLabel("Market Alerts", "clock.badge.fill", .orange) }
+                    NavigationLink { PriceWatchView() } label: { SettingsLabel("Price Targets", "chart.line.uptrend.xyaxis", .blue) }
+                }
+                Section {
+                    Toggle(isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 })) {
+                        SettingsLabel("Show Summaries", "text.alignleft", .gray)
                     }
-                }
-                Section("Accent") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 14) {
-                            ForEach(Accent.allCases) { accent in
-                                Button {
-                                    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.38, bounce: 0.2)) { Theme.shared.accent = accent }
-                                } label: {
-                                    Circle().fill(accent.color).frame(width: 34, height: 34)
-                                        .overlay { Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1) }
-                                        .overlay {
-                                            if Theme.shared.accent == accent {
-                                                Circle().strokeBorder(accent.color, lineWidth: 2.5).padding(-5)
-                                                    .matchedGeometryEffect(id: reduceMotion ? accent.rawValue : "selectedAccent", in: accentNamespace)
-                                            }
-                                        }
-                                        .padding(5)
-                                }
-                                .buttonStyle(PressSpringStyle())
-                                .accessibilityLabel(accent.rawValue.capitalized)
-                                .accessibilityAddTraits(Theme.shared.accent == accent ? .isSelected : [])
-                            }
-                        }
-                    }
-                    .sensoryFeedback(.selection, trigger: Theme.shared.accent)
-                }
-                Section("Brokerage Sync") {
-                    NavigationLink { BrokerageSyncView() } label: { Label("Set up Plaid", systemImage: "building.columns") }
-                }
-                Section("Price watching") {
-                    NavigationLink { SessionAlertsView() } label: { Label("Market session alerts", systemImage: "clock.badge") }
-                    NavigationLink { PriceWatchView() } label: { Label("Live prices and targets", systemImage: "chart.line.uptrend.xyaxis") }
-                }
-                Section("Notifications") {
-                    NavigationLink { PushSettingsView() } label: { Label("Alerts and topics", systemImage: "bell.badge") }
-                }
-                Section("Stock Questions") {
-                    NavigationLink { StockAISettings() } label: { Label("AI", systemImage: "cpu") }
-                }
-                Section("Connection") {
-                    NavigationLink {
-                        ConnectionSettingsView(store: store)
-                    } label: {
-                        LabeledContent("Server URL", value: store.serverURL.isEmpty ? "Not set" : store.serverURL)
+                    Picker(selection: $homeOrder) {
+                        Text("Markets First").tag("marketsFirst")
+                        Text("News First").tag("newsFirst")
+                    } label: { SettingsLabel("Home Order", "list.bullet", .indigo) }
+                    ColorPicker(selection: Binding(get: { Theme.shared.color }, set: { Theme.shared.custom = $0 }), supportsOpacity: false) {
+                        SettingsLabel("Accent Color", "paintpalette.fill", Theme.shared.color)
                     }
                 }
                 Section {
+                    NavigationLink { BrokerageSyncView() } label: { SettingsLabel("Brokerage Sync", "building.columns.fill", .green) }
+                    NavigationLink { StockAISettings() } label: { SettingsLabel("Stock Questions", "cpu", .purple) }
+                }
+                Section {
+                    NavigationLink { ConnectionSettingsView(store: store) } label: {
+                        LabeledContent {
+                            Text(store.serverURL.isEmpty ? "Not Set" : (URL(string: store.serverURL)?.host() ?? store.serverURL))
+                                .lineLimit(1).truncationMode(.middle)
+                        } label: { SettingsLabel("Server", "network", .gray) }
+                    }
+                } footer: {
                     Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 30 seconds while foregrounded.")
-                }.font(.footnote).foregroundStyle(.secondary)
-                if let error { Text(error).foregroundStyle(.red) }
+                }
             }
-            .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+            .listStyle(.insetGrouped)
+            .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
+        }
+    }
+}
+
+private struct SettingsLabel: View {
+    let title: String
+    let symbol: String
+    let color: Color
+    init(_ title: String, _ symbol: String, _ color: Color) { self.title = title; self.symbol = symbol; self.color = color }
+    var body: some View {
+        Label {
+            Text(title)
+        } icon: {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(color.gradient, in: .rect(cornerRadius: 7, style: .continuous))
         }
     }
 }
