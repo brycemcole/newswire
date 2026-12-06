@@ -1,0 +1,11 @@
+[Unit]
+Description=Newswire Proactive Portfolio Agent
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/newswire
+ExecStart=/usr/bin/node %h/newswire/scripts/proactive/agent.mjs
+Environment=NODE_ENV=production
+Environment=NEWSWIRE_URL=http://127.0.0.1:8787
+Nice=10

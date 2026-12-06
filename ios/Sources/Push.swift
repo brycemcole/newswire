@@ -104,8 +104,15 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         let store = PortfolioStore.shared
         let realItems = Set(store.items.filter { $0.environment == .production }.map(\.id))
         let symbols = Set(store.snapshot.positions.filter { realItems.contains($0.itemID) && $0.option == nil && $0.quantity != 0 }.map { $0.symbol.uppercased() }).sorted()
+        let api = NewswireAPI(baseURL: url)
         do {
-            try await NewswireAPI(baseURL: url).register(device: device, environment: environment, symbols: symbols, muted: AlertTopic.muted.sorted(), watches: PriceWatchStore.shared.registration, activities: PriceWatchStore.shared.activityRegistration, sessionAlerts: SessionAlertStore.shared.registration)
+            try await api.register(device: device, environment: environment, symbols: symbols, muted: AlertTopic.muted.sorted(), watches: PriceWatchStore.shared.registration, activities: PriceWatchStore.shared.activityRegistration, sessionAlerts: SessionAlertStore.shared.registration)
+            if UserDefaults.standard.bool(forKey: "proactiveAgentEnabled") {
+                let contextPayload = ProactiveAgentStore.plaidContextPayload()
+                if !contextPayload.isEmpty {
+                    try? await api.syncProactiveContext(positions: contextPayload, deviceToken: device)
+                }
+            }
             UserDefaults.standard.set("Synced: \(symbols.count) held stocks · \(PriceWatchStore.shared.watches.count) price watches · \(SessionAlertStore.shared.alerts.count) market alerts", forKey: "pushServerStatus")
         }
         catch {

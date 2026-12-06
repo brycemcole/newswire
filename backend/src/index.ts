@@ -13,6 +13,8 @@ import { extract, ExtractError } from './extract';
 import { AIBroker, AIError } from './ai';
 import { handleQuantRoute } from './quant/routes';
 import { QuantError } from './quant/engine';
+import { handleProactiveRoute, isProactiveWriterRoute } from './proactive/routes';
+import { ProactiveError } from './proactive/engine';
 
 interface Env {
   DB: D1Database;
@@ -453,7 +455,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
   if (encoder.encode(request.url).length > 8000) throw new ApiError(413, 'too_large', 'URL exceeds 8000 bytes');
   const path = url.pathname;
   const api = path === '/v1' || path.startsWith('/v1/');
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } });
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { Allow: 'GET, POST, PUT, DELETE, OPTIONS' } });
   if (path === '/health') {
     if (request.method !== 'GET') throw new ApiError(405, 'method_not_allowed', 'Method not allowed');
     return json({ ok: true, version: 1 });
@@ -473,12 +475,18 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     || (path === '/v1/devices' && request.method === 'GET') || (/^\/v1\/devices\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || path.startsWith('/v1/ai/worker/')
     || (path.startsWith('/v1/quant/') && (request.method !== 'GET' || path === '/v1/quant/snapshot'))
+    || isProactiveWriterRoute(path, request.method)
     || (path.startsWith('/v1/research/') && !(path === '/v1/research/discovery' && request.method === 'GET')) || path === '/v1/ships' || path === '/v1/econ/events' || path === '/v1/econ/history' || path === '/v1/econ/series' || path === '/v1/econ/sources' || path === '/v1/market-pulse/impacts' || ['/v1/brain/posts', '/v1/brain/known', '/v1/brain/ai', '/v1/brain/taste'].includes(path);
   await authenticate(request, env, write);
   if (path.startsWith('/v1/quant/')) {
     const res = await handleQuantRoute(request, path, url, env.DB, req => readBody(req, 1500000));
     if (res) return res;
     throw new ApiError(404, 'not_found', 'Quant route not found');
+  }
+  if (path.startsWith('/v1/proactive/')) {
+    const res = await handleProactiveRoute(request, path, url, env.DB, req => readBody(req, 1500000));
+    if (res) return res;
+    throw new ApiError(404, 'not_found', 'Proactive route not found');
   }
   if (path.startsWith('/v1/ai/')) {
     if (!ai) throw new AIError(503, 'AI compute is unavailable');
@@ -812,13 +820,14 @@ function compute(env: Env, name = 'compute-v2') { return env.COMPUTE!.get(env.CO
 async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker): Promise<Response> {
   let response: Response;
   try { response = await route(request, env, ctx, ai); } catch (error) {
-    if (!(error instanceof ApiError || error instanceof AIError || error instanceof ForecastError || error instanceof QuantError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
+    if (!(error instanceof ApiError || error instanceof AIError || error instanceof ForecastError || error instanceof QuantError || error instanceof ProactiveError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
       console.error('Request failed', new URL(request.url).pathname, error instanceof Error ? error.message : 'Unknown error');
     }
     response = error instanceof ApiError ? json({ error: { code: error.code, message: error.message } }, error.status)
       : error instanceof AIError ? json({ error: { code: 'ai_unavailable', message: error.message } }, error.status)
       : error instanceof ForecastError ? json({ error: { code: 'invalid_forecast', message: error.message } }, error.status)
       : error instanceof QuantError ? json({ error: { code: 'invalid_quant', message: error.message } }, error.status)
+      : error instanceof ProactiveError ? json({ error: { code: 'proactive_error', message: error.message } }, error.status)
       : error instanceof AgentResearchError ? json({ error: { code: error.status === 400 ? 'invalid_request' : 'unavailable', message: error.message } }, error.status)
       : error instanceof ExtractError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 415 ? 'unsupported_media_type' : 'upstream_unavailable', message: error.message } }, error.status)
       : error instanceof DataError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 404 ? 'not_found' : 'upstream_unavailable', message: error.message } }, error.status) : json({ error: { code: 'internal_error', message: 'Internal server error' } }, 500);

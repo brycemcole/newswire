@@ -49,6 +49,8 @@ import SwiftUI
                     QuantForecastView(preview: true)
                 } else if CommandLine.arguments.contains("-quant") {
                     QuantForecastView()
+                } else if CommandLine.arguments.contains("-proactiveAgentPreview") {
+                    NavigationStack { ProactiveAgentView() }
                 } else if CommandLine.arguments.contains("-notificationSetupPreview") {
                     NavigationStack { PushSettingsView(preview: PushStatusPreview.fromArguments) }
                 } else if CommandLine.arguments.contains("-savedStoriesPreview") {

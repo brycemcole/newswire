@@ -1,0 +1,1044 @@
+import SwiftUI
+
+// MARK: - Models
+
+nonisolated struct ProactiveOverviewResponse: Decodable, Sendable {
+    let generatedAt: String
+    let portfolio: ProactivePortfolioSummary
+    let gate: ProactiveGateSection
+    let theses: [ProactiveThesis]
+    let rotation: ProactiveRotationSection
+    let picks: ProactivePicksSection
+    let ledger: ProactiveLedgerSection
+}
+
+nonisolated struct ProactivePortfolioSummary: Decodable, Sendable {
+    let heldSymbols: [String]
+    let watchedSymbols: [String]
+    let sectors: [String]
+    let holdingsCount: Int
+    let watchesCount: Int
+}
+
+nonisolated struct ProactiveGateSection: Decodable, Sendable {
+    let items: [ProactiveGateItem]
+    let benchmark: ProactiveBenchmark
+}
+
+nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
+    let id: String
+    let storyId: String
+    let title: String
+    let source: String
+    let url: String
+    let publishedAt: String
+    let scoredAt: String
+    let score: Double
+    let exposureType: String
+    let matchedSymbols: [String]
+    let matchedSectors: [String]
+    let brainAffinity: Double
+    let shouldPing: Bool
+    let reason: String
+    var userLabel: String?
+}
+
+nonisolated struct ProactiveBenchmark: Decodable, Sendable {
+    let totalLabeled: Int
+    let useful: Int
+    let acted: Int
+    let noise: Int
+    let signalPrecision: Double?
+    let pingPrecision: Double?
+}
+
+nonisolated struct ProactiveThesis: Decodable, Identifiable, Sendable {
+    var id: String { symbol }
+    let symbol: String
+    let whyOwn: String
+    let whatBreaks: String
+    let status: String
+    let supportCount: Int
+    let threatCount: Int
+    let lastScannedAt: String?
+    let recentEvidence: [ProactiveThesisEvidence]
+}
+
+nonisolated struct ProactiveThesisEvidence: Decodable, Identifiable, Sendable {
+    let id: String
+    let symbol: String
+    let headline: String
+    let source: String
+    let url: String
+    let publishedAt: String
+    let stance: String
+    let strength: Double
+    let summary: String
+}
+
+nonisolated struct ProactiveRotationSection: Decodable, Sendable {
+    let unreactedCount: Int
+    let signals: [ProactiveRotationSignal]
+}
+
+nonisolated struct ProactiveRotationSignal: Decodable, Identifiable, Sendable {
+    let id: String
+    let asOf: String
+    let macroTheme: String
+    let direction: String
+    let sectorEtf: String
+    let sectorName: String
+    let newsScore: Double
+    let etfChangePct: Double?
+    let etfStatus: String
+    let insiderFlowBias: String
+    let institutionalFlowBias: String
+    let priceUnreacted: Bool
+    let headlineCount: Int
+    let sampleHeadlines: [String]
+    let summary: String
+}
+
+nonisolated struct ProactivePicksSection: Decodable, Sendable {
+    let nextDepositDate: String
+    let defaultAmountUsd: Double
+    let picks: [ProactiveDepositPick]
+}
+
+nonisolated struct ProactiveDepositPick: Decodable, Identifiable, Sendable {
+    let id: String
+    let depositDate: String
+    let amountUsd: Double
+    let action: String
+    let symbol: String
+    let trimSymbol: String?
+    let thesisCase: String
+    let newsCase: String
+    var status: String
+    let executionNote: String
+}
+
+nonisolated struct ProactiveLedgerSection: Decodable, Sendable {
+    let summary: ProactiveLedgerSummary
+    let entries: [ProactiveLedgerEntry]
+}
+
+nonisolated struct ProactiveLedgerSummary: Decodable, Sendable {
+    let totalCalls: Int
+    let h1W: HorizonScore
+    let h4W: HorizonScore
+    let h12W: HorizonScore
+
+    enum CodingKeys: String, CodingKey {
+        case totalCalls = "total_calls"
+        case h1W = "h1w"
+        case h4W = "h4w"
+        case h12W = "h12w"
+    }
+
+    nonisolated struct HorizonScore: Decodable, Sendable {
+        let settled: Int
+        let beatSpy: Int
+        let winRate: Double?
+        let avgAlphaPct: Double?
+    }
+}
+
+nonisolated struct ProactiveLedgerEntry: Decodable, Identifiable, Sendable {
+    let id: String
+    let calledAt: String
+    let callType: String
+    let symbol: String
+    let direction: String
+    let rationale: String
+    let entryPrice: Double?
+    let spyEntryPrice: Double?
+    let entryStatus: String
+    let target1WDate: String
+    let target4WDate: String
+    let target12WDate: String
+    let alpha1W: Double?
+    let alpha4W: Double?
+    let alpha12W: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, calledAt = "called_at", callType = "call_type", symbol, direction, rationale
+        case entryPrice = "entry_price", spyEntryPrice = "spy_entry_price", entryStatus = "entry_status"
+        case target1WDate = "target_1w_date", target4WDate = "target_4w_date", target12WDate = "target_12w_date"
+        case alpha1W = "alpha_1w", alpha4W = "alpha_4w", alpha12W = "alpha_12w"
+    }
+}
+
+// MARK: - API Client
+
+extension NewswireAPI {
+    func proactiveOverview() async throws -> ProactiveOverviewResponse {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/overview"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+        return try Self.decoder().decode(ProactiveOverviewResponse.self, from: data)
+    }
+
+    func syncProactiveContext(positions: [[String: Any]], deviceToken: String? = nil) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/context"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = ["positions": positions]
+        if let deviceToken, !deviceToken.isEmpty { payload["device_token"] = deviceToken }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+
+    func labelProactiveGate(id: String, label: String) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/gate/\(id)/label"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["label": label])
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+
+    func saveProactiveThesis(symbol: String, whyOwn: String, whatBreaks: String) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/theses/\(symbol.uppercased())"), timeoutInterval: 20)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["why_own": whyOwn, "what_breaks": whatBreaks])
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+
+    func deleteProactiveThesis(symbol: String) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/theses/\(symbol.uppercased())"), timeoutInterval: 20)
+        request.httpMethod = "DELETE"
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+
+    func draftProactivePick() async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/picks/draft"), timeoutInterval: 25)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+
+    func updateProactivePickStatus(id: String, status: String) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "v1/proactive/picks/\(id)/status"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["status": status])
+        let (_, response) = try await send(request)
+        guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
+    }
+}
+
+// MARK: - Store
+
+@Observable final class ProactiveAgentStore {
+    static let shared = ProactiveAgentStore()
+    var overview: ProactiveOverviewResponse?
+    var loading = false
+    var error: String?
+    var isPreview = false
+
+    private func api() throws -> NewswireAPI {
+        guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { throw WireError.configuration }
+        return NewswireAPI(baseURL: baseURL)
+    }
+
+    func refresh(syncPositions: Bool = false) async {
+        #if DEBUG
+        if CommandLine.arguments.contains("-proactiveAgentPreview") {
+            isPreview = true
+            overview = Self.previewData
+            return
+        }
+        #endif
+        loading = true
+        defer { loading = false }
+        do {
+            let client = try api()
+            if syncPositions {
+                UserDefaults.standard.set(true, forKey: "proactiveAgentEnabled")
+                let positions = Self.plaidContextPayload()
+                let deviceToken = UserDefaults.standard.string(forKey: "pushDevice")
+                if !positions.isEmpty {
+                    try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken)
+                }
+            }
+            overview = try await client.proactiveOverview()
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func label(gateID: String, value: String) async {
+        if isPreview {
+            guard let current = overview else { return }
+            let updatedItems = current.gate.items.map { item -> ProactiveGateItem in
+                var copy = item
+                if copy.id == gateID { copy.userLabel = value }
+                return copy
+            }
+            overview = ProactiveOverviewResponse(
+                generatedAt: current.generatedAt,
+                portfolio: current.portfolio,
+                gate: ProactiveGateSection(items: updatedItems, benchmark: current.gate.benchmark),
+                theses: current.theses,
+                rotation: current.rotation,
+                picks: current.picks,
+                ledger: current.ledger
+            )
+            return
+        }
+        do {
+            try await api().labelProactiveGate(id: gateID, label: value)
+            await refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func saveThesis(symbol: String, whyOwn: String, whatBreaks: String) async {
+        do {
+            try await api().saveProactiveThesis(symbol: symbol, whyOwn: whyOwn, whatBreaks: whatBreaks)
+            await refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func deleteThesis(symbol: String) async {
+        do {
+            try await api().deleteProactiveThesis(symbol: symbol)
+            await refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func draftPick() async {
+        do {
+            try await api().draftProactivePick()
+            await refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func setPickStatus(id: String, status: String) async {
+        do {
+            try await api().updateProactivePickStatus(id: id, status: status)
+            await refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    static func plaidContextPayload() -> [[String: Any]] {
+        let store = PortfolioStore.shared
+        let sandboxItems = Set(store.items.filter { $0.environment != .production }.map(\.id))
+        let realPositions = store.snapshot.positions.filter { !sandboxItems.contains($0.itemID) && $0.quantity != 0 }
+        var bySymbol: [String: (shares: Double, value: Double)] = [:]
+        for pos in realPositions {
+            let sym = pos.symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !sym.isEmpty else { continue }
+            var entry = bySymbol[sym] ?? (0, 0)
+            entry.shares += pos.quantity
+            entry.value += max(0, pos.value ?? 0)
+            bySymbol[sym] = entry
+        }
+        let totalValue = bySymbol.values.reduce(0) { $0 + $1.value }
+        let observedAt = store.snapshot.updated?.ISO8601Format()
+        return bySymbol.map { sym, entry in
+            var row: [String: Any] = ["symbol": sym, "shares": entry.shares, "source": "plaid"]
+            if let observedAt { row["observed_at"] = observedAt }
+            if entry.value > 0 {
+                row["market_value"] = entry.value
+                if totalValue > 0 { row["weight"] = entry.value / totalValue }
+            }
+            return row
+        }
+    }
+
+    static var previewData: ProactiveOverviewResponse {
+        ProactiveOverviewResponse(
+            generatedAt: "2026-12-06T14:20:00Z",
+            portfolio: ProactivePortfolioSummary(
+                heldSymbols: ["NVDA", "HOOD", "VOO", "MSFT"],
+                watchedSymbols: ["PLTR", "AMD"],
+                sectors: ["XLK", "XLF"],
+                holdingsCount: 4,
+                watchesCount: 2
+            ),
+            gate: ProactiveGateSection(
+                items: [
+                    ProactiveGateItem(
+                        id: "gate_1", storyId: "s1",
+                        title: "TSMC 2nm packaging yields jump ahead of Blackwell Ultra ramp",
+                        source: "Reuters", url: "https://example.com/tsmc",
+                        publishedAt: "2026-12-06T13:55:00Z", scoredAt: "2026-12-06T14:00:00Z",
+                        score: 84, exposureType: "supplier",
+                        matchedSymbols: ["TSM", "NVDA"], matchedSectors: ["XLK"],
+                        brainAffinity: 12, shouldPing: true,
+                        reason: "Supplier link: TSM -> NVDA · Brain taste +12",
+                        userLabel: nil
+                    ),
+                    ProactiveGateItem(
+                        id: "gate_2", storyId: "s2",
+                        title: "Robinhood expands overnight index options and retirement match",
+                        source: "Bloomberg", url: "https://example.com/hood",
+                        publishedAt: "2026-12-06T13:10:00Z", scoredAt: "2026-12-06T13:15:00Z",
+                        score: 79, exposureType: "direct",
+                        matchedSymbols: ["HOOD"], matchedSectors: ["XLF"],
+                        brainAffinity: 5, shouldPing: true,
+                        reason: "Direct holding: HOOD · Brain taste +5",
+                        userLabel: "useful"
+                    ),
+                ],
+                benchmark: ProactiveBenchmark(totalLabeled: 18, useful: 11, acted: 4, noise: 3, signalPrecision: 0.833, pingPrecision: 0.857)
+            ),
+            theses: [
+                ProactiveThesis(
+                    symbol: "NVDA",
+                    whyOwn: "Datacenter GPU & CUDA moat driving hyperscaler AI capex.",
+                    whatBreaks: "Hyperscaler capex pause, export ban expansion, or margin drop below 70%.",
+                    status: "at_risk",
+                    supportCount: 3, threatCount: 2,
+                    lastScannedAt: "2026-12-06T14:00:00Z",
+                    recentEvidence: [
+                        ProactiveThesisEvidence(
+                            id: "ev_1", symbol: "NVDA",
+                            headline: "Commerce Dept weighs tighter AI chip export thresholds for 2027",
+                            source: "WSJ", url: "https://example.com/nvda-export",
+                            publishedAt: "2026-12-06T12:40:00Z", stance: "threatens", strength: 0.82,
+                            summary: "Matches thesis risk terms (export, ban)"
+                        ),
+                    ]
+                ),
+                ProactiveThesis(
+                    symbol: "HOOD",
+                    whyOwn: "Retail trading velocity + Gold subscription operating leverage.",
+                    whatBreaks: "Net deposit outflows or regulatory PFOF restrictions.",
+                    status: "intact",
+                    supportCount: 4, threatCount: 0,
+                    lastScannedAt: "2026-12-06T14:00:00Z",
+                    recentEvidence: []
+                ),
+            ],
+            rotation: ProactiveRotationSection(
+                unreactedCount: 1,
+                signals: [
+                    ProactiveRotationSignal(
+                        id: "rot_1", asOf: "2026-12-06T13:50:00Z",
+                        macroTheme: "oil", direction: "bullish",
+                        sectorEtf: "XLE", sectorName: "Energy",
+                        newsScore: 81, etfChangePct: 0.14, etfStatus: "fresh",
+                        insiderFlowBias: "buying", institutionalFlowBias: "accumulating",
+                        priceUnreacted: true, headlineCount: 3,
+                        sampleHeadlines: ["OPEC weighs deeper Q1 crude cut as Gulf shipping tightens"],
+                        summary: "Higher crude prices directly lift energy producer cash flows. XLE is +0.14% (price has not reacted yet). Finviz flows: insiders buying, institutions accumulating."
+                    ),
+                    ProactiveRotationSignal(
+                        id: "rot_2", asOf: "2026-12-06T13:20:00Z",
+                        macroTheme: "rates", direction: "bullish",
+                        sectorEtf: "XLF", sectorName: "Financials",
+                        newsScore: 64, etfChangePct: 0.88, etfStatus: "fresh",
+                        insiderFlowBias: "neutral", institutionalFlowBias: "accumulating",
+                        priceUnreacted: false, headlineCount: 2,
+                        sampleHeadlines: ["10-year yield climbs after resilient services PMI"],
+                        summary: "Higher yields support bank net interest margins. XLF is +0.88%."
+                    ),
+                ]
+            ),
+            picks: ProactivePicksSection(
+                nextDepositDate: "2026-12-15",
+                defaultAmountUsd: 10,
+                picks: [
+                    ProactiveDepositPick(
+                        id: "pick_1", depositDate: "2026-12-15", amountUsd: 10,
+                        action: "rebalance", symbol: "HOOD", trimSymbol: "NVDA",
+                        thesisCase: "Trim NVDA (export threshold risk) and deploy $10.00 into HOOD where thesis remains intact.",
+                        newsCase: "Driven by Robinhood overnight index options expansion and constructive Financials rate tailwind.",
+                        status: "draft",
+                        executionNote: "Place manually in Robinhood"
+                    ),
+                ]
+            ),
+            ledger: ProactiveLedgerSection(
+                summary: ProactiveLedgerSummary(
+                    totalCalls: 9,
+                    h1W: .init(settled: 6, beatSpy: 5, winRate: 0.833, avgAlphaPct: 2.14),
+                    h4W: .init(settled: 3, beatSpy: 2, winRate: 0.667, avgAlphaPct: 4.05),
+                    h12W: .init(settled: 1, beatSpy: 1, winRate: 1.0, avgAlphaPct: 6.40)
+                ),
+                entries: [
+                    ProactiveLedgerEntry(
+                        id: "call_1", calledAt: "2026-12-01T14:30:00Z", callType: "deposit_pick",
+                        symbol: "HOOD", direction: "long",
+                        rationale: "Buy HOOD ($10.00): Gold subscriber momentum + options volume.",
+                        entryPrice: 36.40, spyEntryPrice: 604.20, entryStatus: "valid",
+                        target1WDate: "2026-12-08", target4WDate: "2026-12-30", target12WDate: "2027-02-26",
+                        alpha1W: 0.034, alpha4W: nil, alpha12W: nil
+                    ),
+                ]
+            )
+        )
+    }
+}
+
+// MARK: - Main View
+
+enum ProactiveSectionTab: String, CaseIterable, Identifiable {
+    case gate = "Gate"
+    case theses = "Theses"
+    case rotation = "Rotation"
+    case pick = "1st & 15th"
+    case ledger = "Ledger"
+
+    var id: String { rawValue }
+}
+
+struct ProactiveAgentView: View {
+    @State private var store = ProactiveAgentStore.shared
+    @State private var selectedTab: ProactiveSectionTab = .gate
+    @State private var editingThesis: ProactiveThesis?
+    @State private var addingThesis = false
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                headerSummary
+                sectionPicker
+                if let error = store.error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                }
+                if let overview = store.overview {
+                    switch selectedTab {
+                    case .gate: gateSection(overview.gate)
+                    case .theses: thesesSection(overview.theses, heldSymbols: overview.portfolio.heldSymbols)
+                    case .rotation: rotationSection(overview.rotation)
+                    case .pick: pickSection(overview.picks)
+                    case .ledger: ledgerSection(overview.ledger)
+                    }
+                } else if store.loading {
+                    ProgressView("Loading proactive brief…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .all)
+        .navigationTitle("Proactive Agent")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await store.refresh(syncPositions: true) }
+        .task { await store.refresh(syncPositions: true) }
+        .sheet(isPresented: $addingThesis) {
+            ThesisEditorSheet(
+                initialSymbol: store.overview?.portfolio.heldSymbols.first ?? "",
+                suggestedSymbols: store.overview?.portfolio.heldSymbols ?? [],
+                whyOwn: "",
+                whatBreaks: ""
+            ) { sym, why, breaks in
+                await store.saveThesis(symbol: sym, whyOwn: why, whatBreaks: breaks)
+            }
+        }
+        .sheet(item: $editingThesis) { thesis in
+            ThesisEditorSheet(
+                initialSymbol: thesis.symbol,
+                suggestedSymbols: [thesis.symbol],
+                whyOwn: thesis.whyOwn,
+                whatBreaks: thesis.whatBreaks,
+                lockedSymbol: true
+            ) { sym, why, breaks in
+                await store.saveThesis(symbol: sym, whyOwn: why, whatBreaks: breaks)
+            }
+        }
+    }
+
+    // MARK: Header
+
+    private var headerSummary: some View {
+        let p = store.overview?.portfolio
+        let atRisk = store.overview?.theses.filter { $0.status == "at_risk" }.count ?? 0
+        let unreacted = store.overview?.rotation.unreactedCount ?? 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.tint)
+                Text("Starts from your Plaid positions & price watches")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                if store.isPreview {
+                    Text("Preview")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.secondary.opacity(0.15), in: Capsule())
+                }
+            }
+            HStack(spacing: 12) {
+                statPill(title: "Holdings", value: "\(p?.holdingsCount ?? 0)")
+                statPill(title: "Watches", value: "\(p?.watchesCount ?? 0)")
+                statPill(title: "At Risk", value: "\(atRisk)", tint: atRisk > 0 ? .red : .secondary)
+                statPill(title: "Unreacted", value: "\(unreacted)", tint: unreacted > 0 ? .orange : .secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func statPill(title: String, value: String, tint: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value).font(.headline.monospacedDigit()).foregroundStyle(tint)
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var sectionPicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ProactiveSectionTab.allCases) { tab in
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) { selectedTab = tab }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.subheadline.weight(selectedTab == tab ? .semibold : .regular))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .background(
+                                selectedTab == tab ? Color.accentColor : Color(.secondarySystemBackground),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selectedTab == tab ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: 1. Portfolio-Aware Gate
+
+    private func gateSection(_ gate: ProactiveGateSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Signal Benchmark").font(.subheadline.weight(.semibold))
+                    Text("\(gate.benchmark.totalLabeled) labeled · \(gate.benchmark.useful) useful · \(gate.benchmark.acted) acted · \(gate.benchmark.noise) noise")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let prec = gate.benchmark.signalPrecision {
+                    Text("\(Int((prec * 100).rounded()))% signal")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.green)
+                }
+            }
+            .padding(12)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+            if gate.items.isEmpty {
+                ContentUnavailableView("No scored headlines yet", systemImage: "line.3.horizontal.decrease.circle",
+                                       description: Text("Headlines touching your holdings, peers, suppliers, watches, or Brain taste will appear here."))
+            } else {
+                ForEach(gate.items) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(item.exposureType.replacingOccurrences(of: "_", with: " ").capitalized)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.tint)
+                            Text("Score \(Int(item.score))")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            if item.shouldPing {
+                                Label("Ping", systemImage: "bell.badge.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            Text(item.source).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .onTapGesture {
+                                if let u = URL(string: item.url) { openURL(u) }
+                            }
+                        Text(item.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            labelButton(item: item, value: "useful", title: "Useful", icon: "hand.thumbsup")
+                            labelButton(item: item, value: "acted", title: "Acted", icon: "checkmark.circle")
+                            labelButton(item: item, value: "noise", title: "Noise", icon: "hand.thumbsdown")
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(13)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+    }
+
+    private func labelButton(item: ProactiveGateItem, value: String, title: String, icon: String) -> some View {
+        let active = item.userLabel == value
+        return Button {
+            Task { await store.label(gateID: item.id, value: value) }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(active ? Color.accentColor.opacity(0.2) : Color(.tertiarySystemBackground), in: Capsule())
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 2. Thesis Watch
+
+    private func thesesSection(_ theses: [ProactiveThesis], heldSymbols: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("One line per holding").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button { addingThesis = true } label: {
+                    Label("Add thesis", systemImage: "plus")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+            if theses.isEmpty {
+                ContentUnavailableView("No holding theses yet", systemImage: "doc.text.magnifyingglass",
+                                       description: Text("Write why you own each position and what would break it. The agent scans the archive and pings when a thesis is at risk."))
+            } else {
+                ForEach(theses) { thesis in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(thesis.symbol).font(.headline.monospaced())
+                            statusBadge(thesis.status)
+                            Spacer()
+                            Text("+\(thesis.supportCount) / -\(thesis.threatCount)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Button { editingThesis = thesis } label: {
+                                Image(systemName: "pencil").font(.caption)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Why own").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(thesis.whyOwn).font(.subheadline)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("What breaks it").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(thesis.whatBreaks).font(.subheadline)
+                        }
+                        if !thesis.recentEvidence.isEmpty {
+                            Divider()
+                            ForEach(thesis.recentEvidence.prefix(2)) { ev in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: ev.stance == "threatens" ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(ev.stance == "threatens" ? .red : .green)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ev.headline).font(.caption.weight(.medium))
+                                        Text(ev.summary).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(13)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+    }
+
+    private func statusBadge(_ status: String) -> some View {
+        let color: Color = status == "at_risk" ? .red : status == "watch" ? .orange : .green
+        let label = status == "at_risk" ? "At Risk" : status == "watch" ? "Watch" : "Intact"
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    // MARK: 3. Rotation Radar
+
+    private func rotationSection(_ rotation: ProactiveRotationSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if rotation.signals.isEmpty {
+                ContentUnavailableView("No active rotation signals", systemImage: "arrow.triangle.2.circlepath",
+                                       description: Text("Macro news across rates, dollar, oil, and crypto rules will map into sector ETF moves and Finviz flows here."))
+            } else {
+                ForEach(rotation.signals) { sig in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text(sig.sectorEtf).font(.headline.monospaced())
+                            Text(sig.sectorName).font(.subheadline).foregroundStyle(.secondary)
+                            Spacer()
+                            if sig.priceUnreacted {
+                                Text("Price Unreacted")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(.orange.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        HStack(spacing: 10) {
+                            Label(sig.macroTheme.replacingOccurrences(of: "_", with: " ").capitalized,
+                                  systemImage: sig.direction == "bullish" ? "arrow.up.right" : "arrow.down.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(sig.direction == "bullish" ? .green : .red)
+                            if let chg = sig.etfChangePct {
+                                Text(String(format: "%@%.2f%% (%@)", chg >= 0 ? "+" : "", chg, sig.etfStatus))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("ETF \(sig.etfStatus)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(sig.summary).font(.subheadline)
+                        HStack(spacing: 10) {
+                            Text("Insiders: \(sig.insiderFlowBias.capitalized)").font(.caption2).foregroundStyle(.secondary)
+                            Text("Institutions: \(sig.institutionalFlowBias.capitalized)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(13)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+    }
+
+    // MARK: 4. 1st and 15th Pick
+
+    private func pickSection(_ picks: ProactivePicksSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Next $10 deposit: \(picks.nextDepositDate)").font(.subheadline.weight(.semibold))
+                    Text("Drafts one buy or rebalance · place manually in Robinhood").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Draft") {
+                    Task { await store.draftPick() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+
+            if picks.picks.isEmpty {
+                ContentUnavailableView("No drafted pick yet", systemImage: "calendar.badge.plus",
+                                       description: Text("Tap Draft to generate the next 1st or 15th $10 call from your holdings, theses, and rotation signals."))
+            } else {
+                ForEach(picks.picks) { pick in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("\(pick.action.uppercased()) \(pick.symbol)")
+                                .font(.headline.monospaced())
+                            if let trim = pick.trimSymbol {
+                                Text("from \(trim)").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(String(format: "$%.2f", pick.amountUsd))
+                                .font(.headline.monospacedDigit())
+                        }
+                        Text("\(pick.depositDate) · \(pick.executionNote)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(pick.newsCase).font(.subheadline)
+                        Text(pick.thesisCase).font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await store.setPickStatus(id: pick.id, status: "placed") }
+                            } label: {
+                                Label(pick.status == "placed" ? "Placed in Robinhood" : "Mark Placed", systemImage: "checkmark.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(pick.status == "placed" ? .green : .accentColor)
+
+                            Button {
+                                Task { await store.setPickStatus(id: pick.id, status: "skipped") }
+                            } label: {
+                                Text(pick.status == "skipped" ? "Skipped" : "Skip")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.secondary)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(13)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+    }
+
+    // MARK: 5. Paper Ledger
+
+    private func ledgerSection(_ ledger: ProactiveLedgerSection) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                horizonCard(title: "1W vs SPY", score: ledger.summary.h1W)
+                horizonCard(title: "4W vs SPY", score: ledger.summary.h4W)
+                horizonCard(title: "12W vs SPY", score: ledger.summary.h12W)
+            }
+            if ledger.entries.isEmpty {
+                ContentUnavailableView("No paper calls logged yet", systemImage: "list.bullet.clipboard",
+                                       description: Text("Every call made by the proactive agent is logged with a timestamp and scored against SPY at 1, 4, and 12 weeks."))
+            } else {
+                ForEach(ledger.entries) { entry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(entry.direction.uppercased()) \(entry.symbol)").font(.subheadline.weight(.semibold).monospaced())
+                            Text(entry.callType.replacingOccurrences(of: "_", with: " "))
+                                .font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            if let p = entry.entryPrice {
+                                Text(String(format: "$%.2f", p)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            } else {
+                                Text(entry.entryStatus).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(entry.rationale).font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            alphaLabel("1W", alpha: entry.alpha1W, target: entry.target1WDate)
+                            alphaLabel("4W", alpha: entry.alpha4W, target: entry.target4WDate)
+                            alphaLabel("12W", alpha: entry.alpha12W, target: entry.target12WDate)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+    }
+
+    private func horizonCard(title: String, score: ProactiveLedgerSummary.HorizonScore) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            if let alpha = score.avgAlphaPct {
+                Text(String(format: "%@%.2f%%", alpha >= 0 ? "+" : "", alpha))
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(alpha >= 0 ? .green : .red)
+            } else {
+                Text("—").font(.headline).foregroundStyle(.secondary)
+            }
+            if let wr = score.winRate {
+                Text("\(Int((wr * 100).rounded()))% (\(score.settled))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            } else {
+                Text("Pending").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func alphaLabel(_ label: String, alpha: Double?, target: String) -> some View {
+        Group {
+            if let alpha {
+                let pct = alpha * 100
+                Text(String(format: "%@ %@%.1f%%", label, pct >= 0 ? "+" : "", pct))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(pct >= 0 ? .green : .red)
+            } else {
+                Text("\(label) \(target.suffix(5))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Thesis Editor Sheet
+
+private struct ThesisEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var symbol: String
+    let suggestedSymbols: [String]
+    @State var whyOwn: String
+    @State var whatBreaks: String
+    var lockedSymbol = false
+    let onSave: (String, String, String) async -> Void
+
+    init(initialSymbol: String, suggestedSymbols: [String], whyOwn: String, whatBreaks: String, lockedSymbol: Bool = false, onSave: @escaping (String, String, String) async -> Void) {
+        _symbol = State(initialValue: initialSymbol)
+        self.suggestedSymbols = suggestedSymbols
+        _whyOwn = State(initialValue: whyOwn)
+        _whatBreaks = State(initialValue: whatBreaks)
+        self.lockedSymbol = lockedSymbol
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Holding") {
+                    TextField("Ticker (e.g. NVDA)", text: $symbol)
+                        .textInputAutocapitalization(.characters)
+                        .disabled(lockedSymbol)
+                    if !lockedSymbol && !suggestedSymbols.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(suggestedSymbols, id: \.self) { sym in
+                                    Button(sym) { symbol = sym }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("Why you own it (one line)") {
+                    TextField("Core moat, growth driver, or role in portfolio", text: $whyOwn, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+                Section("What would break it (one line)") {
+                    TextField("Specific risk, metric, or catalyst that invalidates the thesis", text: $whatBreaks, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+            }
+            .navigationTitle(lockedSymbol ? "Edit \(symbol)" : "New Thesis")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task {
+                            await onSave(symbol.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         whyOwn.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         whatBreaks.trimmingCharacters(in: .whitespacesAndNewlines))
+                            dismiss()
+                        }
+                    }
+                    .disabled(symbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || whyOwn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || whatBreaks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}

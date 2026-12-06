@@ -77,6 +77,30 @@ struct PortfolioHome: View {
                         ContentUnavailableView("No open positions", systemImage: "chart.pie",
                                                description: Text("Cash and sale proceeds remain included in your account value."))
                     }
+                    NavigationLink {
+                        ProactiveAgentView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Proactive Agent")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Portfolio gate, theses, rotation radar, 1st/15th pick & SPY ledger")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
                     Button { showingSettings = true } label: {
                         Label("Brokerages, funding and sync", systemImage: "gearshape").font(.subheadline)
                     }
