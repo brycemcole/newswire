@@ -71,6 +71,16 @@ nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
     let shouldPing: Bool
     let reason: String
     var userLabel: String?
+
+    /// Keep the actual holding, watch, supplier or sector relationship in the UI, not the scorer's bonuses.
+    var displayReason: String {
+        reason.components(separatedBy: " · ")
+            .filter { part in
+                !part.hasPrefix("Brain taste ") && !part.hasPrefix("Brain mute ")
+                    && part != "No portfolio, watch, or sector exposure"
+            }
+            .joined(separator: " · ")
+    }
 }
 
 nonisolated struct ProactiveBenchmark: Decodable, Sendable {
@@ -604,12 +614,12 @@ extension NewswireAPI {
 // MARK: - Main View
 
 enum ProactiveSectionTab: String, CaseIterable, Identifiable {
-    case gate = "Gate"
+    case gate = "Headlines"
     case theses = "Theses"
     case institutions = "13F"
     case rotation = "Rotation"
-    case pick = "1st & 15th"
-    case ledger = "Ledger"
+    case pick = "Deposit ideas"
+    case ledger = "Track record"
 
     var id: String { rawValue }
 }
@@ -624,7 +634,12 @@ struct ProactiveAgentView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                headerSummary
+                if store.isPreview {
+                    Text("Sample data").font(.footnote).foregroundStyle(.secondary)
+                }
+                if let overview = store.overview {
+                    headerSummary(overview)
+                }
                 sectionPicker
                 if let error = store.error {
                     Label(error, systemImage: "exclamationmark.triangle")
@@ -644,7 +659,7 @@ struct ProactiveAgentView: View {
                     case .ledger: ledgerSection(overview.ledger)
                     }
                 } else if store.loading {
-                    ProgressView("Loading proactive brief…")
+                    ProgressView("Loading portfolio updates…")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
                 }
@@ -690,7 +705,7 @@ struct ProactiveAgentView: View {
         VStack(alignment: .leading, spacing: 14) {
             if alerts.isEmpty {
                 ContentUnavailableView(
-                    "No 13F Alerts Yet",
+                    "No filing alerts yet",
                     systemImage: "building.2",
                     description: Text(followed.isEmpty
                         ? "Follow 13F managers from the Markets search tab to get notified when they file new quarterly holdings or move on stocks you own."
@@ -737,7 +752,7 @@ struct ProactiveAgentView: View {
 
             if !followed.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("MONITORED 13F FILERS")
+                    Text("Followed managers")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
@@ -774,40 +789,17 @@ struct ProactiveAgentView: View {
 
     // MARK: Header
 
-    private var headerSummary: some View {
-        let p = store.overview?.portfolio
-        let atRisk = store.overview?.theses.filter { $0.status == "at_risk" }.count ?? 0
-        let unreacted = store.overview?.rotation.unreactedCount ?? 0
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.tint)
-                Text("Starts from your Plaid positions & price watches")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                if store.isPreview {
-                    Text("Preview")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(.secondary.opacity(0.15), in: Capsule())
-                }
+    private func headerSummary(_ overview: ProactiveOverviewResponse) -> some View {
+        let atRisk = overview.theses.filter { $0.status == "at_risk" }.count
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("\(overview.portfolio.holdingsCount) holdings · \(overview.portfolio.watchesCount) watched")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+            if atRisk > 0 {
+                Label(atRisk == 1 ? "1 thesis at risk" : "\(atRisk) theses at risk", systemImage: "exclamationmark.triangle")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.orange)
             }
-            HStack(spacing: 12) {
-                statPill(title: "Holdings", value: "\(p?.holdingsCount ?? 0)")
-                statPill(title: "Watches", value: "\(p?.watchesCount ?? 0)")
-                statPill(title: "At Risk", value: "\(atRisk)", tint: atRisk > 0 ? .red : .secondary)
-                statPill(title: "Unreacted", value: "\(unreacted)", tint: unreacted > 0 ? .orange : .secondary)
-            }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    private func statPill(title: String, value: String, tint: Color = .primary) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value).font(.headline.monospacedDigit()).foregroundStyle(tint)
-            Text(title).font(.caption2).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -817,7 +809,7 @@ struct ProactiveAgentView: View {
             HStack(spacing: 8) {
                 ForEach(ProactiveSectionTab.allCases) { tab in
                     Button {
-                        withAnimation(.snappy(duration: 0.22)) { selectedTab = tab }
+                        selectedTab = tab
                     } label: {
                         Text(tab.rawValue)
                             .font(.subheadline.weight(selectedTab == tab ? .semibold : .regular))
@@ -830,6 +822,7 @@ struct ProactiveAgentView: View {
                             .foregroundStyle(selectedTab == tab ? .white : .primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                 }
             }
         }
@@ -839,53 +832,42 @@ struct ProactiveAgentView: View {
 
     private func gateSection(_ gate: ProactiveGateSection) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Signal Benchmark").font(.subheadline.weight(.semibold))
-                    Text("\(gate.benchmark.totalLabeled) labeled · \(gate.benchmark.useful) useful · \(gate.benchmark.acted) acted · \(gate.benchmark.noise) noise")
-                        .font(.caption).foregroundStyle(.secondary)
+            if gate.benchmark.totalLabeled > 0 {
+                DisclosureGroup("Feedback") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(gate.benchmark.totalLabeled) rated · \(gate.benchmark.useful) useful · \(gate.benchmark.acted) acted on · \(gate.benchmark.noise) noise")
+                        if let precision = gate.benchmark.signalPrecision {
+                            Text("\(Int((precision * 100).rounded()))% signal precision")
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 6)
                 }
-                Spacer()
-                if let prec = gate.benchmark.signalPrecision {
-                    Text("\(Int((prec * 100).rounded()))% signal")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.green)
-                }
+                .font(.subheadline)
             }
-            .padding(12)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
             if gate.items.isEmpty {
-                ContentUnavailableView("No scored headlines yet", systemImage: "line.3.horizontal.decrease.circle",
-                                       description: Text("Headlines touching your holdings, peers, suppliers, watches, or Brain taste will appear here."))
+                ContentUnavailableView("No matching headlines yet", systemImage: "newspaper",
+                                       description: Text("Check back for coverage of your holdings and watchlist."))
             } else {
                 ForEach(gate.items) { item in
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text(item.exposureType.replacingOccurrences(of: "_", with: " ").capitalized)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                .foregroundStyle(.tint)
-                            Text("Score \(Int(item.score))")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            if item.shouldPing {
-                                Label("Ping", systemImage: "bell.badge.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.orange)
-                            }
-                            Spacer()
-                            Text(item.source).font(.caption2).foregroundStyle(.secondary)
+                        Button {
+                            if let url = URL(string: item.url) { openURL(url) }
+                        } label: {
+                            Text(item.title)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
                         }
-                        Text(item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .onTapGesture {
-                                if let u = URL(string: item.url) { openURL(u) }
-                            }
-                        Text(item.reason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                        Text(item.source).font(.caption).foregroundStyle(.secondary)
+                        let reason = item.displayReason
+                        if !reason.isEmpty {
+                            Text(reason).font(.subheadline).foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 8) {
                             labelButton(item: item, value: "useful", title: "Useful", icon: "hand.thumbsup")
                             labelButton(item: item, value: "acted", title: "Acted", icon: "checkmark.circle")
@@ -893,8 +875,9 @@ struct ProactiveAgentView: View {
                         }
                         .padding(.top, 2)
                     }
-                    .padding(13)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                    if item.id != gate.items.last?.id { Divider() }
                 }
             }
         }
@@ -1285,8 +1268,9 @@ struct ProactiveAgentStripRow: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    if !top.reason.isEmpty {
-                        Text(top.reason)
+                    let reason = top.displayReason
+                    if !reason.isEmpty {
+                        Text(reason)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

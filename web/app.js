@@ -1,10 +1,19 @@
 const $ = (selector) => document.querySelector(selector);
-const state = { token: '', stories: [], cursor: null, category: '', q: '', priority: '', selected: null, generation: 0, busy: false };
+const state = { token: '', stories: [], cursor: null, category: '', q: '', priority: '', selected: null, generation: 0, busy: false, loaded: false };
 const formatTime = (value) => new Date(value).toLocaleTimeString('en-GB', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit' });
-const formatDate = (value) => new Date(value).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short' });
+const formatDate = (value, includeYear = false) => new Date(value).toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short', ...(includeYear && { year: 'numeric' }) });
 const escape = (value) => String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function notice(text, error = false) { $('#notice').textContent = text; $('#notice').className = error ? 'error' : ''; }
-function status(text, live = false) { $('#status').textContent = text; $('#status-dot').className = live ? 'live' : ''; }
+function status(text, normal = false, showLastCheck = false) {
+  const label = $('#status');
+  label.textContent = text;
+  label.parentElement.hidden = normal;
+  $('#updated').hidden = !showLastCheck || !$('#updated').textContent;
+}
+function checked() {
+  $('#updated').textContent = `Last checked at ${formatTime(Date.now())} UTC`;
+  status('CONNECTED', true);
+}
 function query(cursor) {
   const params = new URLSearchParams({ limit: '50' });
   for (const key of ['category', 'q', 'priority']) if (state[key]) params.set(key, state[key]);
@@ -20,23 +29,27 @@ async function request(cursor) {
   return response.json();
 }
 function render() {
-  $('#stories').innerHTML = state.stories.map((s) => `<button class="story ${state.selected === s.id ? 'selected' : ''}" data-id="${escape(s.id)}"><div class="stamp">${formatTime(s.published_at)}<small>${formatDate(s.published_at)}</small><small>${escape(s.source)}</small></div><div><div class="story-title">${escape(s.title)}</div><div class="meta"><span class="category">${escape(s.category)}</span>${s.priority !== 'normal' ? `<span class="${escape(s.priority)}">● ${escape(s.priority.toUpperCase())}</span>` : ''}${s.tickers.map((t) => `<span class="ticker">${escape(t)}</span>`).join('')}<span>${escape(s.agent)}</span></div></div></button>`).join('');
+  $('#stories').innerHTML = state.stories.map((s) => `<button class="story ${state.selected === s.id ? 'selected' : ''}" data-id="${escape(s.id)}"><div class="stamp">${formatTime(s.published_at)}<small>${formatDate(s.published_at)}</small><small>${escape(s.source)}</small></div><div><div class="story-title">${escape(s.title)}</div><div class="meta">${s.category !== 'general' ? `<span class="category">${escape(s.category)}</span>` : ''}${s.priority !== 'normal' ? `<span class="${escape(s.priority)}">${escape(s.priority)}</span>` : ''}${s.tickers.map((t) => `<span class="ticker">${escape(t)}</span>`).join('')}</div></div></button>`).join('');
   $('#load-more').hidden = !state.cursor;
-  $('#count').textContent = `${state.stories.length} STORIES LOADED`;
-  if (!state.stories.length) notice('The wire is quiet. Stories uploaded by your agents will appear here.');
+  const count = state.stories.length;
+  $('#count').textContent = `${count} ${count === 1 ? 'story' : 'stories'} loaded`;
+  $('#count').hidden = count === 0;
+  if (state.loaded && !count) {
+    notice(state.q || state.category || state.priority ? 'No stories match these filters.' : 'No stories yet.');
+  }
 }
 function resetInspector() {
   const detail = $('#detail');
   detail.classList.remove('open');
-  detail.innerHTML = '<div class="detail-label">STORY INSPECTOR <span>02</span></div><div class="inspector-empty"><div class="crosshair">+</div><h2>Follow the signal.</h2><p>Select a headline to read the report, inspect its source, and see which agent sent it.</p><div class="legend"><span><i class="amber"></i> NORMAL</span><span><i class="red"></i> BREAKING</span></div></div>';
+  detail.innerHTML = '<div class="inspector-empty"><p>Select a headline to read the story.</p></div>';
 }
 async function load(older = false) {
   if (!state.token || (older && state.busy)) return;
   const generation = ++state.generation;
   state.busy = true;
   $('#load-more').disabled = true;
-  status('SYNCING');
-  notice(state.stories.length ? '' : 'Connecting to the wire…');
+  status('Refreshing…', !state.stories.length);
+  notice(state.stories.length ? '' : 'Loading stories…');
   try {
     const data = await request(older ? state.cursor : null);
     if (generation !== state.generation) return;
@@ -45,13 +58,13 @@ async function load(older = false) {
       state.selected = null; resetInspector();
     }
     state.cursor = data.next_cursor;
+    state.loaded = true;
     $('#new-stories').hidden = true;
     notice(''); render();
     if ($('#detail').classList.contains('open') && state.selected) detail(state.selected);
-    status('CONNECTED', true);
-    $('#updated').textContent = `UPDATED ${formatTime(Date.now())} UTC`;
+    checked();
   } catch (error) {
-    if (generation === state.generation) { status('CONNECTION ERROR'); notice(error.message, true); }
+    if (generation === state.generation) { status('Couldn’t refresh stories', !state.stories.length, true); notice(error.message, true); }
   } finally {
     if (generation === state.generation) { state.busy = false; $('#load-more').disabled = false; }
   }
@@ -68,10 +81,10 @@ function detail(id, preserveAction = null) {
   preserveAction ||= currentAction;
   state.selected = id; render();
   const index = state.stories.findIndex((story) => story.id === id);
-  const controls = `<div class="report-controls"><button id="report-prev" data-inspector-action="previous" ${index === 0 ? 'disabled' : ''}>← PREVIOUS</button><span id="report-position">${index + 1} OF ${state.stories.length} LOADED</span><button id="report-next" data-inspector-action="next" ${index === state.stories.length - 1 ? 'disabled' : ''}>NEXT →</button><button id="report-close" class="close-detail" data-inspector-action="close">CLOSE</button></div>`;
+  const controls = `<div class="report-controls"><button id="report-prev" data-inspector-action="previous" ${index === 0 ? 'disabled' : ''}>← Previous</button><span id="report-position">${index + 1} of ${state.stories.length} loaded</span><button id="report-next" data-inspector-action="next" ${index === state.stories.length - 1 ? 'disabled' : ''}>Next →</button><button id="report-close" class="close-detail" data-inspector-action="close">Close</button></div>`;
   const url = URL.canParse(s.url) ? new URL(s.url) : null;
-  const sourceLink = url && ['https:', 'http:'].includes(url.protocol) ? `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">OPEN ORIGINAL SOURCE ↗</a>` : '';
-  $('#detail').innerHTML = `<div class="detail-label">STORY INSPECTOR <span>02</span></div>${controls}<article class="report"><span class="eyebrow">${escape(s.category.toUpperCase())} / ${escape(s.priority.toUpperCase())}</span><h2>${escape(s.title)}</h2><p class="summary">${escape(s.summary)}</p><div class="body">${escape(s.body)}</div><dl><dt>SOURCE</dt><dd>${escape(s.source)}</dd><dt>PUBLISHED / UTC</dt><dd>${escape(new Date(s.published_at).toUTCString())}</dd><dt>REPORTING AGENT</dt><dd>${escape(s.agent)}</dd>${s.tags.length ? `<dt>TAGS</dt><dd>${s.tags.map(escape).join(' / ')}</dd>` : ''}</dl>${sourceLink}</article>`;
+  const sourceLink = url && ['https:', 'http:'].includes(url.protocol) ? `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">Read original ↗</a>` : '';
+  $('#detail').innerHTML = `${controls}<article class="report"><h2>${escape(s.title)}</h2><p class="byline">${escape(s.source)} · <time datetime="${escape(s.published_at)}">${escape(formatDate(s.published_at, true))} at ${escape(formatTime(s.published_at))} UTC</time>${s.priority !== 'normal' ? ` · <strong class="${escape(s.priority)}">${escape(s.priority)}</strong>` : ''}</p><p class="summary">${escape(s.summary)}</p><div class="body">${escape(s.body)}</div><dl><dt>Reported by</dt><dd>${escape(s.agent)}</dd>${s.tags.length ? `<dt>Tags</dt><dd>${s.tags.map(escape).join(', ')}</dd>` : ''}</dl>${sourceLink}</article>`;
   $('#detail').classList.add('open');
   $('#detail').scrollTop = 0;
   if (preserveAction) {
@@ -90,8 +103,8 @@ $('#detail').onclick = (event) => {
 $('#stories').onclick = (event) => { const row = event.target.closest('[data-id]'); if (row) detail(row.dataset.id); };
 $('#connect').onclick = () => $('#settings').showModal();
 $('#cancel').onclick = () => $('#settings').close();
-$('#connection-form').onsubmit = (event) => { event.preventDefault(); state.token = $('#token').value.trim(); $('#token').value = ''; $('#settings').close(); $('#connect').textContent = 'CONNECTION'; load(); };
-function filterChanged() { state.stories = []; state.cursor = null; state.selected = null; resetInspector(); $('#new-stories').hidden = true; render(); load(); }
+$('#connection-form').onsubmit = (event) => { event.preventDefault(); state.token = $('#token').value.trim(); $('#token').value = ''; $('#settings').close(); $('#connect').textContent = 'Change token'; load(); };
+function filterChanged() { state.loaded = false; state.stories = []; state.cursor = null; state.selected = null; resetInspector(); $('#new-stories').hidden = true; render(); load(); }
 $('#categories').onclick = (event) => {
   const button = event.target.closest('[data-category]');
   if (!button) return;
@@ -128,10 +141,11 @@ setInterval(async () => {
     const data = await request(null);
     if (generation !== state.generation || state.busy) return;
     const newCount = data.stories.filter((s) => !state.stories.some((existing) => existing.id === s.id)).length;
-    if (newCount) { $('#new-stories').textContent = `${newCount} NEW ${newCount === 1 ? 'STORY' : 'STORIES'} · SHOW LATEST ↑`; $('#new-stories').hidden = false; }
-    status('CONNECTED', true); $('#updated').textContent = `CHECKED ${formatTime(Date.now())} UTC`;
-  } catch { status('OFFLINE · RETRYING'); }
+    if (newCount) $('#new-stories').textContent = `Show ${newCount} new ${newCount === 1 ? 'story' : 'stories'}`;
+    $('#new-stories').hidden = !newCount;
+    checked();
+  } catch { if (generation === state.generation) status('Connection lost. Retrying…', false, true); }
 }, 30000);
 function tick() { $('#clock').textContent = `${new Date().toLocaleTimeString('en-GB', { timeZone: 'UTC' })} UTC`; }
 tick(); setInterval(tick, 1000);
-notice('Connect your access token to open the private news wire.');
+notice('Enter your access token to load the private feed.');
