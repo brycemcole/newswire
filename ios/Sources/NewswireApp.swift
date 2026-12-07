@@ -379,32 +379,27 @@ struct FeedView: View {
                             .listRowSeparator(.visible)
                     }
                     if !store.configured && store.stories.isEmpty {
-                        state("Connect Your Wire", message: "Add your server URL in Settings to start reading.", icon: "antenna.radiowaves.left.and.right") {
-                            Button("Open Settings") { settings = true }.buttonStyle(.borderedProminent)
-                        }
+                        state("Connect to Newswire", message: "Add your server address in Settings to load stories.", icon: "antenna.radiowaves.left.and.right.slash")
+                        Button("Open settings") { settings = true }
                     } else if !store.restored {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
-                    } else if store.stories.isEmpty, let error = store.error {
-                        state("Headlines Unavailable", message: error, icon: "wifi.exclamationmark") {
-                            Button("Try Again") { Task { await store.sync(.replace) } }.buttonStyle(.bordered)
+                    } else if store.stories.isEmpty && store.error == nil && (store.loading || !store.hasLoaded) {
+                        ProgressView("Loading stories…")
+                            .frame(maxWidth: .infinity).padding(.vertical, 24)
+                            .listRowBackground(Color.clear)
+                    } else if store.stories.isEmpty && !store.loading && store.error == nil && store.hasLoaded {
+                        if showsHome && store.category.isEmpty {
+                            state("No stories yet", message: "Pull to refresh.", icon: "newspaper")
+                        } else {
+                            state("No matching stories", message: "Try a different search or category.", icon: "text.magnifyingglass")
                         }
-                    } else if store.stories.isEmpty && (store.loading || !store.hasLoaded) {
-                        ProgressView("Loading headlines")
-                            .frame(maxWidth: .infinity).padding(.vertical, 48)
-                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
-                    } else if store.stories.isEmpty && store.hasLoaded {
-                        state("No Stories", message: "Nothing matches these filters. Pull to refresh or choose another category.", icon: "line.3.horizontal.decrease.circle")
-                    } else if let error = store.error {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            Text(error).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
-                            Spacer(minLength: 8)
-                            Button("Retry") { Task { await store.sync(.replace) } }.font(.footnote.weight(.semibold))
-                        }
-                        .padding(.vertical, 4)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
+                    }
+                    if let error = store.error {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                            Button("Retry") { Task { await store.sync(.replace) } }
+                        }.font(.caption).padding(.vertical, 8)
                     }
                     let olderTrigger = store.olderTriggerID
                     ForEach(store.stories) { story in
@@ -424,7 +419,7 @@ struct FeedView: View {
                     }
                     if store.cursor != nil {
                         Button { Task { await store.loadOlder() } } label: {
-                            HStack { Spacer(); Text(store.loadingOlder ? "FETCHING OLDER STORIES" : "LOAD OLDER"); Spacer() }.frame(minHeight: 44)
+                            HStack { Spacer(); Text(store.loadingOlder ? "Loading earlier stories…" : "Load earlier stories"); Spacer() }.frame(minHeight: 44)
                         }.disabled(store.loadingOlder)
                             .task(id: store.cursor) { await store.loadOlder() }
                     }
@@ -696,16 +691,11 @@ struct FeedView: View {
         marketDepth = store.path.count
     }
 
-    private func state(_ title: String, message: String, icon: String, @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
+    private func state(_ title: String, message: String, icon: String) -> some View {
         ContentUnavailableView {
             Label(title, systemImage: icon)
-        } description: {
-            Text(message)
-        } actions: {
-            actions()
-        }
+        } description: { Text(message) }
         .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 }
 struct StoryRow: View {
