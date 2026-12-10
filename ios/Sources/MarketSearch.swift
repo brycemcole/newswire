@@ -412,8 +412,18 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
 
 struct MarketSearchSheet: View, Equatable {
     private static let watchlistPreviewCount = 3
-    private static let financeSymbols: [(String, String)] = [("^KS11", "KOSPI"), ("^N225", "NIKKEI"), ("^HSI", "HANG SENG"), ("^GDAXI", "DAX"), ("^FTSE", "FTSE"),
-                                                              ("^TNX", "US 10Y"), ("DX-Y.NYB", "DOLLAR"), ("JPY=X", "USD/JPY"), ("CL=F", "WTI"), ("GC=F", "GOLD")]
+    static let financeSymbols: [(String, String)] = [("^KS11", "KOSPI"), ("^N225", "NIKKEI"), ("^HSI", "HANG SENG"), ("^GDAXI", "DAX"), ("^FTSE", "FTSE"),
+                                                     ("^TNX", "US 10Y"), ("DX-Y.NYB", "DOLLAR"), ("JPY=X", "USD/JPY"), ("CL=F", "WTI"), ("GC=F", "GOLD")]
+
+    /// Preloads Search tab data (quotes, sparks, earnings, pinned screeners, institutional feeds) so opening Search is instant and doesn't jump.
+    static func preloadOverview() async {
+        let pinned = MarketRecents.popular + MarketRecents.all + financeSymbols.map(\.0) + Watchlist.shared.symbols
+        async let quotes: Void = MarketBoard.shared.refresh(quotes: pinned, sparks: pinned)
+        async let earnings: Void = MarketBoard.shared.refreshEarningsWatch()
+        async let screeners: Void = ScreenerStore.shared.preloadPinned()
+        async let inst: Void = InstitutionalDiscoveryStore.shared.refreshIfNeeded()
+        _ = await (quotes, earnings, screeners, inst)
+    }
     @Binding var detent: DockDetent
     /// A full page in the Search tab: the system search field replaces the sheet's own.
     var page = false
@@ -732,7 +742,7 @@ struct MarketSearchSheet: View, Equatable {
     private var overview: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                if !recents.isEmpty && (searching || (page && pageSearch.presented)) { recentSection }
+                if !recents.isEmpty && searching && !page { recentSection }
                 section("Stocks") {
                     indices
                 }
@@ -769,7 +779,7 @@ struct MarketSearchSheet: View, Equatable {
                     .padding(.horizontal, 16)
                     .accessibilityIdentifier("explore-data-tools")
                 }
-                if !recents.isEmpty && !searching { recentSection }
+                if !recents.isEmpty && (page || !searching) { recentSection }
                 earnings
             }
             .padding(.top, 8)
@@ -894,12 +904,6 @@ struct MarketSearchSheet: View, Equatable {
                                 Button("Retry") { Task { await screeners.refresh(preset, force: true) } }.foregroundStyle(Color.wireAccent)
                             }
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
-                        } else if screeners.usesEstimatedVolatility(preset) {
-                            Text("Some IV estimated from last trades while options are closed")
-                                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
-                        } else if preset.isImpliedVolatility, let progress = screeners.volatilityProgress {
-                            Text("Checking options \(progress.done) of \(progress.total)")
-                                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
                         }
                     } else if state == .loading || (preset.isImpliedVolatility && screeners.volatilityProgress != nil) {
                         MoverPillRows(pills: (0..<8).map { MoverPill(symbol: "XXX\($0)", changePercent: 0.0) }, onSelect: { _ in })
@@ -1291,7 +1295,7 @@ private struct EarningsRow: View {
     }
 
     private func apiClient() -> NewswireAPI? {
-        let server = UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"
+        let server = FeedStore.resolvedServerURL()
         guard let url = NewswireAPI.validatedURL(server) else { return nil }
         return NewswireAPI(baseURL: url)
     }

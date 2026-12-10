@@ -79,7 +79,38 @@ nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
                 !part.hasPrefix("Brain taste ") && !part.hasPrefix("Brain mute ")
                     && part != "No portfolio, watch, or sector exposure"
             }
+            .map { Self.cleanSymbolText($0) }
             .joined(separator: " · ")
+    }
+
+    /// Prefer real market tickers over raw dot-delimited Plaid/401k fund identifiers.
+    var cleanMatchedSymbols: [String] {
+        let tickers = matchedSymbols.filter { Self.isCleanTicker($0) }
+        if !tickers.isEmpty { return tickers }
+        return matchedSymbols.map { Self.formatFundIdentifier($0) }
+    }
+
+    private static func isCleanTicker(_ symbol: String) -> Bool {
+        let dotCount = symbol.filter { $0 == "." }.count
+        return dotCount <= 1 && symbol.count <= 6
+    }
+
+    private static func formatFundIdentifier(_ raw: String) -> String {
+        guard !isCleanTicker(raw) else { return raw }
+        let upper = raw.uppercased()
+        if upper.contains("500") && upper.contains("SP") { return "S&P 500" }
+        if upper.contains("SMALL") && upper.contains("SP") { return "Small Cap" }
+        let tokens = raw.split(separator: ".").map(String.init).filter { $0.count > 1 && !["PL", "CL", "IND", "INDEX"].contains($0.uppercased()) }
+        return tokens.prefix(2).joined(separator: " ").capitalized
+    }
+
+    private static func cleanSymbolText(_ text: String) -> String {
+        let parts = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        return parts.map { token in
+            let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: ",;:"))
+            guard trimmed.filter({ $0 == "." }).count >= 2 else { return token }
+            return token.replacingOccurrences(of: trimmed, with: formatFundIdentifier(trimmed))
+        }.joined(separator: " ")
     }
 }
 
@@ -1263,8 +1294,8 @@ struct ProactiveAgentStripRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 HStack(spacing: 6) {
-                    if !top.matchedSymbols.isEmpty {
-                        Text(top.matchedSymbols.prefix(3).joined(separator: " · "))
+                    if !top.cleanMatchedSymbols.isEmpty {
+                        Text(top.cleanMatchedSymbols.prefix(3).joined(separator: " · "))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }

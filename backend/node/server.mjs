@@ -88,13 +88,20 @@ export async function start() {
     ...(process.env.MASSIVE_API_KEY ? { MASSIVE_API_KEY: process.env.MASSIVE_API_KEY } : {}),
     ...(process.env.FMP_API_KEY ? { FMP_API_KEY: process.env.FMP_API_KEY } : {}) };
   env.AI = { async run(model, input) {
-    const response = await fetch('https://bryce-newswire.bryce-e19.workers.dev/v1/brain/ai', {
-      method: 'POST', headers: { Authorization: `Bearer ${writer}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...input, model }), signal: AbortSignal.timeout(60000),
+    const localUrl = (process.env.NEWSWIRE_LOCAL_AI_URL ?? 'http://127.0.0.1:10100').replace(/\/+$/, '');
+    const localModel = process.env.NEWSWIRE_LOCAL_AI_MODEL ?? 'gpt-6-luna--fast';
+    const messages = Array.isArray(input?.messages)
+      ? input.messages
+      : [{ role: 'user', content: String(input?.prompt ?? '') }];
+    const response = await fetch(`${localUrl}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ model: localModel, messages, max_tokens: input?.max_tokens ?? 900 }),
+      signal: AbortSignal.timeout(60000),
     });
-    if (!response.ok) throw new Error(`Workers AI HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Local AI HTTP ${response.status}`);
     const result = await response.json();
-    return { response: result.text, usage: result.usage };
+    const text = result?.choices?.[0]?.message?.content ?? '';
+    return { response: text, usage: result?.usage };
   } };
   const state = { waitUntil: promise => { Promise.resolve(promise).catch(error => console.error('waitUntil', error)); } };
   // The Durable Object class carries the AI broker and the cron entry point, so it serves every route here.

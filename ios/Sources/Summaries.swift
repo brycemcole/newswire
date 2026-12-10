@@ -425,7 +425,7 @@ nonisolated struct ArticlePage: Sendable {
     /// Their text only comes from the rendered page.
     nonisolated static func rendersFirst(_ url: URL) -> Bool {
         guard let host = url.host()?.lowercased() else { return false }
-        return ["seekingalpha.com", "bloomberg.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+        return ["seekingalpha.com", "bloomberg.com", "news.google.com"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     func needsArticle(_ story: Story) -> Bool {
@@ -446,7 +446,7 @@ nonisolated struct ArticlePage: Sendable {
     }
 
     @concurrent nonisolated static func extracted(_ url: URL) async -> ArticlePage? {
-        guard let base = NewswireAPI.validatedURL(UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"),
+        guard let base = NewswireAPI.validatedURL(FeedStore.resolvedServerURL()),
               let article = try? await NewswireAPI(baseURL: base).extract(url), !article.paragraphs.isEmpty else { return nil }
         let image = article.image.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
         return ArticlePage(text: ArticleExtractor.clean(article.paragraphs, minimum: 30).joined(separator: "\n"), image: image, video: nil)
@@ -551,11 +551,20 @@ nonisolated struct ArticlePage: Sendable {
         var bestLength = 0
         var previous = ""
         var stable = 0
+        var resolvedURL: URL?
         for _ in 0..<30 {
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return nil }
             if Summarizer.shared.scrolling { continue }
+            let currentURL = view.url ?? url
+            let currentHost = currentURL.host()?.lowercased() ?? ""
+            if currentHost == "news.google.com" || currentHost == "consent.google.com" {
+                continue
+            }
+            if currentURL.absoluteString != url.absoluteString {
+                resolvedURL = currentURL
+            }
             guard let json = try? await view.evaluateJavaScript(extract) as? String,
-                  let found = await decode(json, relativeTo: url) else { continue }
+                  let found = await decode(json, relativeTo: currentURL) else { continue }
             guard !Task.isCancelled else { return nil }
             let text = found.page.text
             if found.quality != .invalid,
@@ -563,6 +572,13 @@ nonisolated struct ArticlePage: Sendable {
             stable = text == previous ? stable + 1 : 0
             previous = text
             if !view.isLoading, found.quality == .usable, stable >= 4 { break }
+        }
+        // If we followed a redirect (e.g. Google News -> publisher) and browser extraction was incomplete,
+        // run server-side Defuddle on the resolved publisher URL.
+        if let resolvedURL, ArticleQuality.assess(best?.text ?? "") != .usable,
+           let defuddled = await Summarizer.extracted(resolvedURL),
+           defuddled.text.count > (best?.text.count ?? 0) {
+            return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
         }
         return best
     }

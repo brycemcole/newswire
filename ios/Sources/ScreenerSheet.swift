@@ -95,9 +95,6 @@ struct ScreenerSheet: View {
         } else if let stamp = store.updatedAt[preset.id] {
             Text("Updated \(stamp.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.secondary)
         }
-        if store.usesEstimatedVolatility(preset) {
-            Text("Options are closed for some names, so their IV is estimated from the last trade.").font(.caption).foregroundStyle(.secondary)
-        }
     }
 
     @ViewBuilder

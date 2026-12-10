@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { token as writerToken } from '../monitor/publish.mjs';
 import { quotes } from '../monitor/fetch.mjs';
 
 const ORIGIN = process.env.NEWSWIRE_URL ?? 'http://127.0.0.1:8787';
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const PRIMARY_MODEL = process.env.NEWSWIRE_OUTLOOK_MODEL ?? 'openai/gpt-6.1-terra';
-const FALLBACK_MODEL = process.env.NEWSWIRE_OUTLOOK_FALLBACK_MODEL ?? 'openai/gpt-6.2-astra';
+const LOCAL_CHATGPT_URL = (process.env.NEWSWIRE_OUTLOOK_LOCAL_URL ?? process.env.NEWSWIRE_CLASSIFIER_LOCAL_URL ?? 'http://127.0.0.1:10100').replace(/\/+$/, '');
+const PRIMARY_MODEL = process.env.NEWSWIRE_OUTLOOK_MODEL ?? 'gpt-6.1-terra--fast';
+const FALLBACK_MODELS = (process.env.NEWSWIRE_OUTLOOK_FALLBACK_MODELS ?? 'gpt-6.2-astra--fast,gpt-6-luna--fast,gpt-6.1-terra')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
 const CHECK_INTERVAL_MS = Math.max(30_000, Number(process.env.NEWSWIRE_OUTLOOK_CHECK_MS ?? 120_000));
 const MIN_TRIGGER_COOLDOWN_MS = 2 * 60_000;
 const BREAKING_COOLDOWN_MS = 10 * 60_000;
@@ -45,25 +45,6 @@ async function newswireFetch(path, { method = 'GET', body, timeout = 25_000 } = 
     throw new Error(`Newswire ${method} ${path} HTTP ${response.status}: ${json?.error?.message ?? text.slice(0, 200)}`);
   }
   return json;
-}
-
-let cachedOpenRouterKey = null;
-async function getOpenRouterKey() {
-  if (cachedOpenRouterKey) return cachedOpenRouterKey;
-  if (process.env.OPENROUTER_API_KEY?.trim()) {
-    cachedOpenRouterKey = process.env.OPENROUTER_API_KEY.trim();
-    return cachedOpenRouterKey;
-  }
-  try {
-    const raw = await readFile(join(homedir(), '.opencodex', 'config.json'), 'utf8');
-    const cfg = JSON.parse(raw);
-    const key = cfg?.providers?.openrouter?.apiKey;
-    if (typeof key === 'string' && key.trim()) {
-      cachedOpenRouterKey = key.trim();
-      return cachedOpenRouterKey;
-    }
-  } catch {}
-  return null;
 }
 
 function easternPhaseLabel(now) {
@@ -220,7 +201,7 @@ function formatQuoteLine(symbol, q) {
   return `- ${symbol}: ${price} (${chg}, observed ${obs} ET)`;
 }
 
-function buildMessages({ quoteMap, benchmark, stories, previous, trigger, now }) {
+function buildMessages({ quoteMap, benchmark, stories, proactive, previous, trigger, now }) {
   const formattedNow = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/New_York',
     weekday: 'long',
@@ -232,12 +213,12 @@ function buildMessages({ quoteMap, benchmark, stories, previous, trigger, now })
   const phase = easternPhaseLabel(now);
 
   const system = [
-    'You write a fast, concise market outlook for Newswire\'s iPhone Today screen.',
-    'Explain what US stocks/futures are doing right now across the top stories and current market moves. Keep it punchy, concrete, and grounded ONLY in the quotes and stories provided.',
+    'You are Newswire\'s proactive market agent writing the top brief for the owner\'s iPhone Today screen.',
+    'Give a clear, grounded call on how US stock prices are expected to trade TODAY and how they are likely to move TOMORROW, based ONLY on the provided quotes, top stories, and portfolio signals.',
     'If a previous outlook triggered this update (e.g. crossed your down or up % threshold), explicitly acknowledge the progression (e.g. "Stocks are still sliding..." or "Stocks are clawing back...") so the reader feels the live continuity.',
     'Also choose `trigger_step_pct` (between 0.2 and 1.2, typically 0.35-0.5): how much further the benchmark needs to move up OR down from its current % change to trigger your next immediate update (otherwise you will also auto-check on market phase transitions and every 45m during market hours / 90m in extended hours).',
     'Return ONLY a single valid JSON object with these exact keys:',
-    '{"headline":"under 12 words stating what stocks are doing and why","deck":"1-2 crisp sentences (under 35 words) with the key move and catalyst","body":"100-200 words of clean markdown with ## What\'s moving it and ## What to watch, citing story numbers like [1]","tone":"bullish"|"bearish"|"mixed","symbols":["SPY","QQQ"],"trigger_step_pct":0.5,"trigger_note":"short 1-sentence note on what move will trigger the next update"}',
+    '{"headline":"under 12 words stating the today/tomorrow price call and catalyst","deck":"1-2 crisp sentences (under 40 words) covering today\'s expected path and what could move prices tomorrow","body":"140-260 words of clean markdown with ## Today, ## Tomorrow, and ## What to watch (citing story numbers like [1] and tying in relevant portfolio signals if provided)","tone":"bullish"|"bearish"|"mixed","symbols":["SPY","QQQ"],"trigger_step_pct":0.5,"trigger_note":"short 1-sentence note on what move will trigger the next update"}',
     'Never invent numbers, prices, dates, or stories not in the input. State when quotes are from the prior close or weekend futures rather than live regular trading.',
   ].join('\n');
 
@@ -249,6 +230,25 @@ function buildMessages({ quoteMap, benchmark, stories, previous, trigger, now })
     'Current quotes:',
     ...WATCH_SYMBOLS.map(s => formatQuoteLine(s, quoteMap.get(s))),
   ];
+
+  if (proactive) {
+    const signals = (proactive.gate?.items ?? []).filter(i => i.should_ping).slice(0, 4);
+    const atRisk = (proactive.theses ?? []).filter(t => t.status === 'at_risk').slice(0, 4);
+    const rotations = (proactive.rotation?.signals ?? []).filter(r => r.price_unreacted).slice(0, 3);
+    if (signals.length || atRisk.length || rotations.length) {
+      lines.push('', 'Proactive portfolio context:');
+      for (const s of signals) {
+        const syms = (s.matched_symbols ?? []).filter(sym => /^[A-Z]{1,5}$/.test(sym)).slice(0, 3).join(', ');
+        lines.push(`- Portfolio signal${syms ? ` (${syms})` : ''}: ${s.title}`);
+      }
+      for (const t of atRisk) {
+        lines.push(`- Thesis at risk (${t.symbol}): ${t.what_breaks}`);
+      }
+      for (const r of rotations) {
+        lines.push(`- Unreacted sector rotation (${r.sector_etf} ${r.direction}): ${r.summary}`);
+      }
+    }
+  }
 
   if (previous) {
     lines.push(
@@ -270,6 +270,8 @@ function buildMessages({ quoteMap, benchmark, stories, previous, trigger, now })
     const tickers = Array.isArray(s.tickers) && s.tickers.length ? ` [${s.tickers.slice(0, 4).join(', ')}]` : '';
     lines.push(`[${idx + 1}] ${s.title} (${s.source}${when ? `, ${when} ET` : ''})${tickers}`);
   });
+
+  lines.push('', 'Return your response as a JSON object.');
 
   return [
     { role: 'system', content: system },
@@ -294,50 +296,66 @@ function extractJsonObject(raw) {
   }
 }
 
-async function callOpenRouter(model, messages) {
-  const apiKey = await getOpenRouterKey();
-  if (!apiKey) throw new Error('OpenRouter API key not found');
-  const res = await fetch(OPENROUTER_URL, {
+async function callLocalChatGPT(model, messages) {
+  const res = await fetch(`${LOCAL_CHATGPT_URL}/v1/chat/completions`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://bryce-newswire.bryce-e19.workers.dev',
-      'X-Title': 'Newswire Market Outlook',
+      Accept: 'application/json',
     },
     body: JSON.stringify({
       model,
       messages,
       temperature: 0.3,
-      max_tokens: 900,
+      max_tokens: 1100,
       response_format: { type: 'json_object' },
     }),
-    signal: AbortSignal.timeout(25_000),
+    signal: AbortSignal.timeout(45_000),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`OpenRouter ${model} HTTP ${res.status}: ${text.slice(0, 200)}`);
+  if (!res.ok) throw new Error(`ChatGPT (${model}) HTTP ${res.status}: ${text.slice(0, 200)}`);
   const data = JSON.parse(text);
   const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error(`OpenRouter ${model} returned empty content`);
-  return { content, model: data?.model ?? model, provider: 'OpenRouter' };
+  if (!content) throw new Error(`ChatGPT (${model}) returned empty content`);
+  return { content, model: data?.model ?? model, provider: 'ChatGPT' };
 }
 
-async function callWorkersAI(messages) {
-  const res = await newswireFetch('/v1/brain/ai', {
+async function callDirectChatGPT(model, messages, accessToken) {
+  if (!accessToken) throw new Error('No ChatGPT access token provided');
+  const res = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
-    body: { messages, max_tokens: 900 },
-    timeout: 25_000,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      model: model || 'gpt-5.4-mini',
+      instructions: messages[0]?.content ?? '',
+      input: [{ role: 'user', content: messages[1]?.content ?? '' }],
+      store: false,
+    }),
+    signal: AbortSignal.timeout(45_000),
   });
-  if (!res?.text) throw new Error('Workers AI returned empty content');
-  return { content: res.text, model: res.model ?? 'llama-3.3-70b', provider: 'Workers AI' };
+  const text = await res.text();
+  if (!res.ok) throw new Error(`ChatGPT direct HTTP ${res.status}: ${text.slice(0, 200)}`);
+  const data = JSON.parse(text);
+  const content = (data?.output ?? [])
+    .filter(item => item?.type === 'message')
+    .flatMap(item => item.content ?? [])
+    .filter(part => part?.type === 'output_text')
+    .map(part => part.text ?? '')
+    .join('');
+  if (!content) throw new Error('ChatGPT direct returned empty content');
+  return { content, model: data?.model ?? model ?? 'chatgpt', provider: 'ChatGPT' };
 }
 
-async function generateWithFallback(messages) {
-  const attempts = [
-    () => callOpenRouter(PRIMARY_MODEL, messages),
-    () => callOpenRouter(FALLBACK_MODEL, messages),
-    () => callWorkersAI(messages),
-  ];
+async function generateWithFallback(messages, { requestedModel = null, accessToken = null } = {}) {
+  const models = [...new Set([PRIMARY_MODEL, ...FALLBACK_MODELS])];
+  const attempts = models.map(m => () => callLocalChatGPT(m, messages));
+  if (accessToken) {
+    attempts.push(() => callDirectChatGPT(requestedModel, messages, accessToken));
+  }
   let lastErr;
   for (const run of attempts) {
     try {
@@ -346,12 +364,12 @@ async function generateWithFallback(messages) {
       lastErr = err;
     }
   }
-  throw lastErr ?? new Error('All outlook model providers failed');
+  throw lastErr ?? new Error('All ChatGPT outlook models failed');
 }
 
-export async function generateFastOutlook({ previous, trigger, quoteMap, benchmark, stories, schedule, now = new Date() }) {
-  const messages = buildMessages({ quoteMap, benchmark, stories, previous, trigger, now });
-  const completion = await generateWithFallback(messages);
+export async function generateFastOutlook({ previous, trigger, quoteMap, benchmark, stories, proactive = null, schedule, requestedModel = null, accessToken = null, now = new Date() }) {
+  const messages = buildMessages({ quoteMap, benchmark, stories, proactive, previous, trigger, now });
+  const completion = await generateWithFallback(messages, { requestedModel, accessToken });
   const parsed = extractJsonObject(completion.content);
 
   const headline = String(parsed.headline ?? '').trim();
@@ -392,7 +410,7 @@ export async function generateFastOutlook({ previous, trigger, quoteMap, benchma
     tone,
     symbols,
     sources,
-    provider: completion.provider === 'OpenRouter' ? 'Terra' : completion.provider,
+    provider: completion.provider || 'ChatGPT',
     model: shortModel,
     generated_at: now.toISOString(),
     valid_until: computeValidUntil(schedule, now),
@@ -408,15 +426,16 @@ export async function generateFastOutlook({ previous, trigger, quoteMap, benchma
   };
 }
 
-async function runCheck({ jobId = null, force = false } = {}) {
+async function runCheck({ jobId = null, force = false, requestedModel = null, accessToken = null } = {}) {
   const started = Date.now();
   const now = new Date();
   try {
-    const [status, quoteRes, schedule, storiesPage] = await Promise.all([
+    const [status, quoteRes, schedule, storiesPage, proactive] = await Promise.all([
       newswireFetch('/v1/market-outlook'),
       quotes(WATCH_SYMBOLS),
       newswireFetch('/v1/market-session').catch(() => null),
       newswireFetch('/v1/stories?limit=15').catch(() => ({ stories: [] })),
+      newswireFetch('/v1/proactive/overview').catch(() => null),
     ]);
 
     const previous = status?.outlook ?? null;
@@ -444,7 +463,10 @@ async function runCheck({ jobId = null, force = false } = {}) {
       quoteMap: quoteRes.values,
       benchmark,
       stories,
+      proactive,
       schedule,
+      requestedModel,
+      accessToken,
       now,
     });
 
@@ -496,7 +518,7 @@ async function main() {
       const { job } = await newswireFetch('/v1/market-outlook/worker/claim', { method: 'POST', body: {}, timeout: 30_000 });
       if (job) {
         lastAutoCheck = Date.now();
-        await runCheck({ jobId: job.id, force: true }).catch(() => {});
+        await runCheck({ jobId: job.id, force: true, requestedModel: job.model ?? null, accessToken: job.access_token ?? null }).catch(() => {});
       }
     } catch (err) {
       console.error('Fast outlook worker loop error:', err instanceof Error ? err.message : String(err));

@@ -347,7 +347,7 @@ extension NewswireAPI {
         let started = startedAt ?? clock()
         let pulse = await fetchPulse()
         let chat = makeChat()
-        chat.customFormat = Self.format
+        chat.customInstructions = Self.format
         self.chat = chat
         let model = await modelName(chat)
         chat.send(Self.prompt(pulse: pulse, now: started), symbol: "", name: "Markets", price: nil)
@@ -555,24 +555,43 @@ extension NewswireAPI {
 
 struct MarketOutlookRoute: Hashable {}
 
-/// The outlook as a feed row, shaped like a news story.
+/// Unified top-of-Today section combining the proactive market call (today & tomorrow) with portfolio signals.
 struct MarketOutlookRow: View {
     @State private var store = MarketOutlookStore.shared
+    @State private var proactive = ProactiveAgentStore.shared
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        Group {
-            if let outlook = store.outlook {
-                TimelineView(.everyMinute) { context in
-                    content(outlook, now: context.date)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                FeedStore.shared.path.append(MarketOutlookRoute())
+            } label: {
+                Group {
+                    if let outlook = store.outlook {
+                        TimelineView(.everyMinute) { context in
+                            content(outlook, now: context.date)
+                        }
+                    } else {
+                        placeholder
+                    }
                 }
-            } else {
-                placeholder
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            if let top = proactive.topSignal {
+                Divider()
+                    .opacity(0.45)
+                Button {
+                    FeedStore.shared.path.append(ProactiveAgentRoute())
+                } label: {
+                    proactiveSignalRow(top)
+                }
+                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(.rect)
-        .accessibilityElement(children: .combine)
         #if DEBUG
         .onAppear {
             if CommandLine.arguments.contains("-openOutlook"), FeedStore.shared.path.isEmpty {
@@ -582,6 +601,8 @@ struct MarketOutlookRow: View {
         #endif
         .task(id: phase == .active) {
             guard phase == .active else { return }
+            async let loadProactive: Void = proactive.ensureLoaded()
+            _ = await loadProactive
             while !Task.isCancelled {
                 store.ensure()
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -595,9 +616,14 @@ struct MarketOutlookRow: View {
             Text(outlook.headline)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
             if !outlook.deck.isEmpty {
-                Text(outlook.deck).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                Text(outlook.deck)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
             }
             status(outlook, now: now)
         }
@@ -605,42 +631,107 @@ struct MarketOutlookRow: View {
 
     private func byline(_ outlook: MarketOutlook, now: Date) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "chart.line.uptrend.xyaxis").font(.caption).foregroundStyle(Color.wireAccent).accessibilityHidden(true)
-            Text("Outlook").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.caption)
+                .foregroundStyle(proactive.atRiskThesisCount > 0 ? Color.orange : Color.wireAccent)
+                .accessibilityHidden(true)
+            Text("Proactive")
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(.secondary)
             Text("·").foregroundStyle(.tertiary)
-            Text(outlook.provider).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-            Text("·").foregroundStyle(.tertiary)
-            Text(outlook.generatedAt.wireAge).font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+            Text(outlook.generatedAt.wireAge)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            if proactive.atRiskThesisCount > 0 {
+                Text("·").foregroundStyle(.tertiary)
+                Text("\(proactive.atRiskThesisCount) at risk")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .monospacedDigit()
+            } else if proactive.signalCount > 0 {
+                Text("·").foregroundStyle(.tertiary)
+                Text("\(proactive.signalCount) \(proactive.signalCount == 1 ? "signal" : "signals")")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
+    }
+
+    private func proactiveSignalRow(_ top: ProactiveGateItem) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(top.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                let symbols = top.cleanMatchedSymbols.prefix(3).joined(separator: " · ")
+                let reason = top.displayReason
+                if !symbols.isEmpty || !reason.isEmpty {
+                    HStack(spacing: 6) {
+                        if !symbols.isEmpty {
+                            Text(symbols)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        if !reason.isEmpty {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
     }
 
     @ViewBuilder private func status(_ outlook: MarketOutlook, now: Date) -> some View {
         if store.generating {
             Label(store.activity ?? "Updating…", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         } else if let error = store.error {
-            Label("Update failed · \(error)", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).lineLimit(1)
+            Label(Self.friendlyError(error), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).lineLimit(1)
         } else if !outlook.current(at: now) {
-            Label("Written before \(outlook.validUntil.formatted(date: .omitted, time: .shortened)); no longer current", systemImage: "clock")
+            Label("Written before \(outlook.validUntil.formatted(date: .omitted, time: .shortened)); updating soon", systemImage: "clock")
                 .font(.caption).foregroundStyle(.orange).lineLimit(1)
         }
+    }
+
+    private static func friendlyError(_ error: String) -> String {
+        if error.contains("(429)") || error.localizedCaseInsensitiveContains("rate limit") {
+            return "Update paused (rate limit) · will retry shortly"
+        }
+        return "Update failed · \(error)"
     }
 
     private var placeholder: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "chart.line.uptrend.xyaxis").font(.caption).foregroundStyle(Color.wireAccent)
-                Text("Outlook").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
+                Image(systemName: "shield.lefthalf.filled").font(.caption).foregroundStyle(Color.wireAccent)
+                Text("Proactive").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
             }
             if store.generating {
-                Text("Writing the market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Writing today's market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                 Text(store.activity ?? "Reading the market…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if let error = store.error {
                 Text("Outlook unavailable").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
-                Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                Text(Self.friendlyError(error)).font(.caption).foregroundStyle(.orange).lineLimit(2)
             } else if !store.canGenerate {
                 Text("Connect your Newswire server in Settings to load the market outlook.").font(.subheadline).foregroundStyle(.secondary)
             } else {
-                Text("Writing the market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Writing today's market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
             }
         }
     }
@@ -823,6 +914,30 @@ struct MarketOutlookDetail: View {
                 MarkdownText(outlook.body, sources: outlook.sources, keepsOrder: true)
                     .environment(\.openURL, OpenURLAction { open($0, sources: outlook.sources) })
                 if !outlook.sources.isEmpty { sources(outlook.sources) }
+                Button {
+                    FeedStore.shared.path.append(ProactiveAgentRoute())
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .foregroundStyle(ProactiveAgentStore.shared.atRiskThesisCount > 0 ? Color.orange : Color.wireAccent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Portfolio Signals & Theses")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(ProactiveAgentStore.shared.compactSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(12)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
                 Text("Written by AI from Newswire data, stories and web sources. It can be wrong; it is not investment advice.")
                     .font(.caption).foregroundStyle(.tertiary)
             }

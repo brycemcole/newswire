@@ -331,13 +331,18 @@ extension MarketClient {
         return ScreenerRanking.apply(preset, to: rows)
     }
 
-    func usesEstimatedVolatility(_ preset: ScreenerPreset) -> Bool {
-        preset.isImpliedVolatility && rows(preset).contains { impliedVolatilities[$0.symbol]?.estimated == true }
-    }
-
     private func stale(_ preset: ScreenerPreset) -> Bool {
         let ttl: TimeInterval = MarketClock.isExtendedTrading(clock()) ? 60 : 15 * 60
         return updatedAt[preset.id].map { clock().timeIntervalSince($0) > ttl } ?? true
+    }
+
+    func preloadPinned() async {
+        let presets = pinnedPresets
+        await withTaskGroup(of: Void.self) { group in
+            for preset in presets {
+                group.addTask { await self.refresh(preset) }
+            }
+        }
     }
 
     func refresh(_ preset: ScreenerPreset, force: Bool = false) async {

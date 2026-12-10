@@ -367,16 +367,6 @@ struct FeedView: View {
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 5, trailing: 16))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
-                        MarketOutlookRow()
-                            .background { NavigationLink(value: MarketOutlookRoute()) { EmptyView() }.opacity(0) }
-                            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.visible)
-                        ProactiveAgentStripRow()
-                            .background { NavigationLink(value: ProactiveAgentRoute()) { EmptyView() }.opacity(0) }
-                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 12))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.visible)
                     }
                     if !store.configured && store.stories.isEmpty {
                         state("Connect to Newswire", message: "Add your server address in Settings to load stories.", icon: "antenna.radiowaves.left.and.right.slash")
@@ -481,6 +471,9 @@ struct FeedView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
+                            Button { store.path.append(MarketOutlookRoute()) } label: { Label("Market Outlook", systemImage: "chart.line.uptrend.xyaxis") }
+                            Button { store.path.append(ProactiveAgentRoute()) } label: { Label("Proactive Agent", systemImage: "shield.lefthalf.filled") }
+                            Divider()
                             Button { AppNavigator.shared.select(.portfolio) } label: { Label("Portfolio", systemImage: "briefcase") }
                             Button { settings = true } label: { Label("Settings", systemImage: "gearshape") }
                             Button { showingSaved = true } label: { Label("Saved Stories", systemImage: "bookmark") }
@@ -955,8 +948,14 @@ struct StoryDetail: View {
                         Label("Loading article", systemImage: "doc.text").font(.subheadline).foregroundStyle(.secondary)
                             .symbolEffect(.pulse, options: .repeating)
                     } else {
-                        Button { attempt += 1 } label: { Label("Load article", systemImage: "arrow.clockwise") }
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).buttonStyle(.plain)
+                        HStack(spacing: 12) {
+                            Button { InAppWeb.open(story.url) } label: { Label("Open in Safari", systemImage: "safari") }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.wireAccent)
+                            Button { attempt += 1 } label: { Label("Try again", systemImage: "arrow.clockwise") }
+                                .buttonStyle(.bordered)
+                        }
+                        .font(.subheadline.weight(.semibold))
                     }
                 } else {
                     StoryBodyView(html: story.body.isEmpty ? story.summary : story.body, quotes: quotes)
