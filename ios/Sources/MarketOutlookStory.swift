@@ -96,6 +96,7 @@ extension NewswireAPI {
     /// While the market is open, prices move enough that a morning outlook is stale by lunch.
     private static let openSessionAge: TimeInterval = 2 * 3600
     private static let retryDelay: TimeInterval = 10 * 60
+    private static let maxRetryDelay: TimeInterval = 2 * 3600
 
     private(set) var outlook: MarketOutlook?
     private(set) var generating = false
@@ -107,6 +108,11 @@ extension NewswireAPI {
     private(set) var error: String?
     var canGenerate: Bool { isAvailable() }
     @ObservationIgnored private var lastFailure: Date?
+    @ObservationIgnored private var failureStreak = 0
+    /// Waits 10 minutes after the first failure, then doubles up to 2 hours, so a rate-limited server is not hit every minute.
+    private var currentRetryDelay: TimeInterval {
+        min(Self.maxRetryDelay, Self.retryDelay * pow(2, Double(max(0, failureStreak - 1))))
+    }
     @ObservationIgnored private var chat: StockChat?
     @ObservationIgnored private var generationTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -181,7 +187,7 @@ extension NewswireAPI {
             return
         }
         guard needsRefresh(at: now), isAvailable() else { return }
-        if let lastFailure, now.timeIntervalSince(lastFailure) < Self.retryDelay { return }
+        if let lastFailure, now.timeIntervalSince(lastFailure) < currentRetryDelay { return }
         startGeneration()
     }
 
@@ -226,6 +232,7 @@ extension NewswireAPI {
         if let current = outlook, current.generatedAt > remote.generatedAt { return }
         outlook = remote
         lastFailure = nil
+        failureStreak = 0
         if let data = try? JSONEncoder().encode(remote) { defaults.set(data, forKey: storageKey) }
     }
 
@@ -255,11 +262,12 @@ extension NewswireAPI {
                 error = message
                 if lastFailure == nil || job.updatedAt > lastFailure! {
                     lastFailure = job.updatedAt
+                    failureStreak += 1
                 }
             }
         }
         guard !generating, needsRefresh(at: now) else { return }
-        if let lastFailure, now.timeIntervalSince(lastFailure) < Self.retryDelay { return }
+        if let lastFailure, now.timeIntervalSince(lastFailure) < currentRetryDelay { return }
         startGeneration(force: false)
     }
 
@@ -316,6 +324,7 @@ extension NewswireAPI {
                 // No active job remains; the Mac finished and persisted the outlook.
                 error = nil
                 lastFailure = nil
+                failureStreak = 0
                 return
             } catch is CancellationError {
                 return
@@ -382,12 +391,14 @@ extension NewswireAPI {
                                     generatedAt: started, validUntil: validUntil, pulseAsOf: pulse?.asOf)
         self.outlook = outlook
         lastFailure = nil
+        failureStreak = 0
         if let data = try? JSONEncoder().encode(outlook) { defaults.set(data, forKey: storageKey) }
     }
 
     private func fail(_ message: String) {
         error = message
         lastFailure = clock()
+        failureStreak += 1
     }
 
     private static func defaultChat() -> StockChat {
@@ -617,11 +628,11 @@ struct MarketOutlookRow: View {
     @ViewBuilder private func status(_ outlook: MarketOutlook, now: Date) -> some View {
         if store.generating {
             Label(store.activity ?? "Updating…", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        } else if let error = store.error {
-            Label("Update failed · \(error)", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).lineLimit(1)
         } else if !outlook.current(at: now) {
-            Label("Written before \(outlook.validUntil.formatted(date: .omitted, time: .shortened)); no longer current", systemImage: "clock")
-                .font(.caption).foregroundStyle(.orange).lineLimit(1)
+            // A failed refresh stays out of sight: the story keeps showing, and this line says how old it is.
+            Label(store.error == nil ? "Written \(outlook.generatedAt.wireAge) ago; no longer current" : "Couldn't refresh · written \(outlook.generatedAt.wireAge) ago",
+                  systemImage: "clock")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
@@ -634,9 +645,9 @@ struct MarketOutlookRow: View {
             if store.generating {
                 Text("Writing the market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                 Text(store.activity ?? "Reading the market…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            } else if let error = store.error {
-                Text("Outlook unavailable").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
-                Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
+            } else if store.error != nil {
+                Text("Outlook isn't ready yet").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Will try again shortly.").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if !store.canGenerate {
                 Text("Connect your Newswire server in Settings to load the market outlook.").font(.subheadline).foregroundStyle(.secondary)
             } else {

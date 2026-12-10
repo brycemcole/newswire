@@ -120,6 +120,8 @@ nonisolated enum WireError: LocalizedError {
         case .configuration: "Enter an HTTPS server URL in Settings."
         case .response: "The server returned an unreadable response."
         case .sessionAlertsUnavailable: "Saved on this device. The server needs the market-alert update before it can deliver these alerts."
+        case .status(429): "The server is busy right now. Try again in a few minutes."
+        case .status(let code) where code >= 500: "The server had a problem. Try again in a few minutes."
         case .status(let code): "Server request failed (\(code)). Try again."
         }
     }

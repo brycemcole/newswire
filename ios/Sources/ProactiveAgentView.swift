@@ -74,12 +74,37 @@ nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
 
     /// Keep the actual holding, watch, supplier or sector relationship in the UI, not the scorer's bonuses.
     var displayReason: String {
-        reason.components(separatedBy: " · ")
+        PlanFund.readable(in: reason).components(separatedBy: " · ")
             .filter { part in
                 !part.hasPrefix("Brain taste ") && !part.hasPrefix("Brain mute ")
                     && part != "No portfolio, watch, or sector exposure"
             }
             .joined(separator: " · ")
+    }
+}
+
+extension ProactiveGateItem {
+    /// Real tickers only. Plan-fund codes are not tickers and are named in the reason instead.
+    var displaySymbols: [String] { matchedSymbols.filter { !PlanFund.isCode($0) } }
+}
+
+/// 401(k) plan funds come through the portfolio import as internal codes such as SP.500.INDEX.PL.CL.D.
+nonisolated enum PlanFund {
+    private static let names = [
+        "SP.500.INDEX.PL.CL.D": "S&P 500 Index Fund",
+        "SP.INTL.INDEX.D": "International Index Fund",
+        "SP.SMALL.CP.IND.CL.D": "Small Cap Index Fund",
+    ]
+    private static let pattern = "[A-Z0-9]+(?:\\.[A-Z0-9]+){2,}"
+
+    static func isCode(_ symbol: String) -> Bool { symbol.range(of: "^\(pattern)$", options: .regularExpression) != nil }
+    static func name(_ code: String) -> String { names[code] ?? "Plan fund" }
+    static func readable(in text: String) -> String {
+        var result = text
+        while let range = result.range(of: pattern, options: .regularExpression) {
+            result.replaceSubrange(range, with: name(String(result[range])))
+        }
+        return result
     }
 }
 
@@ -1263,8 +1288,8 @@ struct ProactiveAgentStripRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 HStack(spacing: 6) {
-                    if !top.matchedSymbols.isEmpty {
-                        Text(top.matchedSymbols.prefix(3).joined(separator: " · "))
+                    if !top.displaySymbols.isEmpty {
+                        Text(top.displaySymbols.prefix(3).joined(separator: " · "))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }

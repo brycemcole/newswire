@@ -330,3 +330,14 @@ test('6. Position sizing suppresses dust holdings ($4 AAOI), boosts core holding
     assert.notEqual(pick.symbol, 'NVDA');
   });
 });
+
+test('plan fund codes read as names, never raw codes', async () => {
+  const { readableSymbol, isPlanFundCode } = await bundleMod('src/proactive/engine.ts');
+  assert.equal(readableSymbol('SP.500.INDEX.PL.CL.D'), 'S&P 500 Index Fund');
+  assert.equal(readableSymbol('SP.SMALL.CP.IND.CL.D'), 'Small Cap Index Fund');
+  assert.equal(readableSymbol('SP.INTL.INDEX.D'), 'International Index Fund');
+  assert.equal(readableSymbol('XX.UNKNOWN.FUND.Z'), 'Plan fund');
+  assert.equal(readableSymbol('NVDA'), 'NVDA');
+  assert.equal(readableSymbol('BRK.B'), 'BRK.B');
+  assert.equal(isPlanFundCode('BRK.B'), false);
+});
