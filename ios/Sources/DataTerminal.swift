@@ -125,7 +125,7 @@ struct FollowedInstitution: Codable, Identifiable, Hashable {
         if let data = try? JSONEncoder().encode(institutions) { UserDefaults.standard.set(data, forKey: key) }
         let snapshot = institutions
         Task {
-            let server = UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"
+            let server = FeedStore.resolvedServerURL()
             guard let url = NewswireAPI.validatedURL(server) else { return }
             try? await NewswireAPI(baseURL: url).syncFollowedInstitutions(snapshot)
         }

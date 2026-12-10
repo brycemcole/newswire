@@ -18,7 +18,20 @@ import UIKit
     var loadingOlder = false
     var error: String?
     var lastUpdated: Date?
-    var serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"
+    nonisolated static let defaultServerURL = "https://newswire-origin.brmkhe.com"
+    nonisolated private static let legacyWorkersHost = "bryce-newswire.bryce-e19.workers.dev"
+
+    nonisolated static func resolvedServerURL() -> String {
+        let saved = UserDefaults.standard.string(forKey: "serverURL")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let saved, !saved.isEmpty else { return defaultServerURL }
+        if URL(string: saved)?.host()?.lowercased() == legacyWorkersHost {
+            UserDefaults.standard.set(defaultServerURL, forKey: "serverURL")
+            return defaultServerURL
+        }
+        return saved
+    }
+
+    var serverURL = FeedStore.resolvedServerURL()
     var category = ""
     var query = ""
     var filters: [WireFilter] = []

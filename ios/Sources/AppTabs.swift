@@ -46,12 +46,15 @@ struct AppTabs: View {
         .environment(navigator)
         .environment(\.marketSearchTab, true)
         .task {
-            // Load today's portfolio graph and option prices at launch so the Portfolio tab opens on real values.
+            // Preload Portfolio and Search tab data at launch so switching tabs opens immediately without layout jumps.
+            async let searchWarmup: Void = MarketSearchSheet.preloadOverview()
             let snapshot = PortfolioStore.shared.snapshot
-            guard !snapshot.positions.isEmpty else { return }
-            async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
-            await PortfolioPerformance.shared.refresh(snapshot)
-            await options
+            if !snapshot.positions.isEmpty {
+                async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
+                await PortfolioPerformance.shared.refresh(snapshot)
+                await options
+            }
+            await searchWarmup
         }
     }
 

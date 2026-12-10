@@ -91,7 +91,7 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
             UserDefaults.standard.set("Waiting for Apple device registration", forKey: "pushRegistrationStatus")
             return
         }
-        let server = UserDefaults.standard.string(forKey: "serverURL") ?? "https://bryce-newswire.bryce-e19.workers.dev"
+        let server = FeedStore.resolvedServerURL()
         guard let url = NewswireAPI.validatedURL(server) else {
             UserDefaults.standard.set("Sync failed: Configure a valid HTTPS server URL in Settings.", forKey: "pushServerStatus")
             return

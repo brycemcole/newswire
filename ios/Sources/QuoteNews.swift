@@ -206,7 +206,17 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
         self.symbol = symbol
     }
 
-    static var intelligence: Bool { AIRouter.isAvailable(.moveExplanations) }
+    static var intelligence: Bool {
+        AIRouter.isAvailable(.moveExplanations) || (AIRouter.deepSeekEnabled(.moveExplanations) && ChatGPTAccount.shared.ready)
+    }
+
+    var digestSources: [TickerStory] {
+        guard let stories, !stories.isEmpty else { return [] }
+        let recent = stories.filter { Date.now.timeIntervalSince($0.date) < 60 * 60 * 48 }
+        let pool = recent.isEmpty ? Array(stories.prefix(6)) : recent
+        let tagged = pool.filter(\.tagged)
+        return Array((tagged.isEmpty ? pool : tagged).prefix(3))
+    }
 
     static func threshold(instrument: String?) -> Double {
         instrument == nil || instrument == "EQUITY" ? 0.04 : 0.02
@@ -259,14 +269,22 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
             phase = .writing
             for prompt in prompts {
                 let instructions = """
-                You explain why a stock or market asset moved today for a news wire, using only the supplied headlines and excerpts. \
-                Write two or three short, plain sentences. Lead with the most likely catalyst and name the source when useful. \
-                If the material does not clearly explain the move, say no specific catalyst was reported and mention only supported context. \
-                Never invent figures, events, or analyst calls. No preamble, markdown, or investment advice.
+                You write a concise daily stock digest (like Robinhood Cortex) explaining why a stock or market asset moved today and which stories today may have caused it, using ONLY the supplied headlines and excerpts. \
+                Write 2 to 4 short, clear sentences in plain prose. Lead with the move and the primary catalyst, naming the specific stories or publishers behind it. \
+                If today's news does not clearly explain the move, say so plainly and summarize the most relevant context from today's stories without guessing. \
+                Never invent figures, events, or analyst calls. No preamble, markdown, bullet markers, or investment advice.
                 """
                 do {
-                    brief = try await AIRouter.generate(.moveExplanations, instructions: instructions, prompt: prompt, temperature: 0.2, maxTokens: 180) { [weak self] text in
-                        if !Task.isCancelled { self?.brief = text }
+                    if AIRouter.deepSeekEnabled(.moveExplanations), ChatGPTAccount.shared.ready,
+                       let text = try? await ChatGPTResponses.text(instructions: instructions, prompt: prompt, onPartial: { text in
+                           if !Task.isCancelled { self.brief = text }
+                       }), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        brief = text
+                    } else {
+                        try Task.checkCancellation()
+                        brief = try await AIRouter.generate(.moveExplanations, instructions: instructions, prompt: prompt, temperature: 0.2, maxTokens: 220) { text in
+                            if !Task.isCancelled { self.brief = text }
+                        }
                     }
                     guard !Task.isCancelled else { return }
                     brief = brief.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -288,6 +306,109 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
     }
 }
 
+/// Single daily stock digest (independent of chart range) explaining today's move and the stories behind it.
+struct StockDigestCard: View {
+    let name: String
+    let move: Double?
+    let price: String?
+    var model: QuoteNewsModel
+    @State private var reading: Story?
+
+    private var hasNews: Bool { !(model.stories ?? []).isEmpty }
+
+    var body: some View {
+        Group {
+            if QuoteNewsModel.intelligence && (model.phase != .idle || hasNews) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(Color.wireAccent)
+                            .accessibilityHidden(true)
+                        Text(model.phase == .reading ? "Reading today's stories…" : "Digest")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        if model.phase == .reading || model.phase == .writing {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Spacer(minLength: 0)
+                        if (model.phase == .done || model.phase == .failed), let move, let price {
+                            Button { model.explain(name: name, move: move, price: price, force: true) } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Refresh digest")
+                        }
+                    }
+
+                    if model.phase == .failed {
+                        Text("Couldn't build today's digest.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if !model.brief.isEmpty {
+                        Text(model.brief)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Summarizing why \(model.symbol) moved today…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    let sources = model.digestSources
+                    if !sources.isEmpty, model.phase == .done || !model.brief.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(sources) { story in
+                                    Button { reading = story.readerStory } label: {
+                                        HStack(spacing: 5) {
+                                            Text(story.publisher)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                            Text("·")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                            Text(story.title)
+                                                .font(.caption2)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: 220, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.primary.opacity(0.05), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.phase)
+        .task(id: "\(hasNews)|\(move != nil)|\(price != nil)") {
+            model.restore()
+            guard hasNews, let move, let price, model.phase == .idle else { return }
+            model.explain(name: name, move: move, price: price)
+        }
+        .fullScreenCover(item: $reading) { story in
+            NavigationStack {
+                StoryDetail(story: story)
+                    .navigationDestination(for: Story.self) { StoryDetail(story: $0) }
+                    .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Close", systemImage: "xmark") { reading = nil } } }
+            }
+            .environment(\.feedStore, FeedStore.shared)
+        }
+    }
+}
+
 struct QuoteNewsSection: View {
     let name: String
     let instrument: String?
@@ -305,24 +426,17 @@ struct QuoteNewsSection: View {
         _model = State(initialValue: model ?? QuoteNewsModel(symbol: symbol))
     }
 
-    private var big: Bool {
-        guard let move else { return false }
-        return abs(move) >= QuoteNewsModel.threshold(instrument: instrument)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if model.stories == nil {
                 QuoteSection("News") {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(big ? "Finding out why it's moving…" : "Finding stories…").font(.subheadline).foregroundStyle(.secondary)
+                        Text("Finding stories…").font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             } else if let stories = model.stories, !stories.isEmpty {
                 QuoteSection("News") {
-                    if model.phase != .idle { briefCard }
-                    else if QuoteNewsModel.intelligence, let move, let price, !big { askButton(move: move, price: price) }
                     VStack(spacing: 0) {
                         ForEach(Array(stories.prefix(expanded ? 14 : 5).enumerated()), id: \.element.id) { index, story in
                             if index > 0 { Divider() }
@@ -341,14 +455,9 @@ struct QuoteNewsSection: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: model.stories?.count)
-        .animation(.easeOut(duration: 0.2), value: model.phase)
         .task(id: name) {
             model.restore()
             await model.load(name: name)
-        }
-        .task(id: "\(model.stories?.isEmpty == false)|\(big)") {
-            guard big, let move, let price else { return }
-            model.explain(name: name, move: move, price: price)
         }
         .fullScreenCover(item: $reading) { story in
             NavigationStack {
@@ -358,61 +467,6 @@ struct QuoteNewsSection: View {
             }
             .environment(\.feedStore, FeedStore.shared)
         }
-    }
-
-    private func askButton(move: Double, price: String) -> some View {
-        Button { model.explain(name: name, move: move, price: price) } label: {
-            Label("Why is it moving?", systemImage: "apple.intelligence")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14)
-                .frame(minHeight: 36)
-                .contentShape(.capsule)
-                .glassEffect(.regular.interactive(), in: .capsule)
-        }
-        .buttonStyle(PressSpringStyle())
-    }
-
-    private var briefCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "apple.intelligence").symbolEffect(.pulse, isActive: model.phase == .reading || model.phase == .writing)
-                Text(model.phase == .reading ? "Reading the news…" : "Why it's moving")
-                Spacer(minLength: 0)
-                if model.phase == .done || model.phase == .failed, let move, let price {
-                    Button { model.explain(name: name, move: move, price: price, force: true) } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Regenerate summary")
-                }
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Color.wireAccent)
-            if model.phase == .failed {
-                Text("Apple Intelligence couldn't summarize this move.").font(.subheadline).foregroundStyle(.secondary)
-            } else if !model.brief.isEmpty {
-                Text(model.brief)
-                    .font(.subheadline)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .animation(.easeOut(duration: 0.15), value: model.brief)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach([1.0, 0.85, 0.55], id: \.self) { width in
-                        Capsule().fill(.secondary.opacity(0.18)).frame(maxWidth: .infinity).frame(height: 10)
-                            .scaleEffect(x: width, anchor: .leading)
-                    }
-                }
-                .phaseAnimator([0.5, 1.0]) { view, opacity in view.opacity(opacity) } animation: { _ in .easeInOut(duration: 0.8) }
-            }
-            if model.phase == .done {
-                Text("Generated on device from recent headlines. May be incomplete.")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.wireAccent.opacity(0.08), in: .rect(cornerRadius: 16))
     }
 
     private func row(_ story: TickerStory) -> some View {

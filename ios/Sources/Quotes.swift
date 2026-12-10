@@ -111,10 +111,10 @@ extension NewswireAPI {
         return peekSymbols(for: story)
     }
 
-    func peekSymbols(for story: Story) -> [String] {
+    func peekSymbols(for story: Story, limit: Int = 6) -> [String] {
         var seen = Set<String>()
         let confirmed = headline(story).filter { quoteBook[$0] != nil }
-        return (story.tickers + (resolvedBook[story.id] ?? []) + confirmed).filter { seen.insert($0).inserted }.prefix(6).map { $0 }
+        return (story.tickers + (resolvedBook[story.id] ?? []) + confirmed).filter { seen.insert($0).inserted }.prefix(limit).map { $0 }
     }
 
     func peekQuotes(_ symbols: [String]) -> [String: Quote] {
@@ -140,12 +140,18 @@ extension NewswireAPI {
         guard let api, !article.isEmpty, scanned[story.id] != article.count else { return }
         scanned[story.id] = article.count
         let text = "\(story.title)\n\(StoryHTML.plainText(story.summary))\n\(article)"
-        let known = Set(symbols(for: story))
+        let known = Set(peekSymbols(for: story, limit: 16))
         let explicit = TickerScanner.symbols(in: text).filter { !known.contains($0) }
         var found: [String] = []
-        if !explicit.isEmpty, let quotes = try? await api.quotes(symbols: Array(explicit.prefix(12))) {
-            store(quotes)
-            found += explicit.filter { symbol in quotes.contains { $0.symbol == symbol } }
+        if !explicit.isEmpty {
+            let capped = Array(explicit.prefix(24))
+            for start in stride(from: 0, to: capped.count, by: 12) {
+                let batch = Array(capped[start..<min(start + 12, capped.count)])
+                if let quotes = try? await api.quotes(symbols: batch) {
+                    store(quotes)
+                    found += batch.filter { symbol in quotes.contains { $0.symbol == symbol } }
+                }
+            }
         }
         if story.tickers.isEmpty, let named = try? await api.quotes(text: String(text.prefix(1500))) {
             store(named)
@@ -157,7 +163,9 @@ extension NewswireAPI {
     }
 
     func quotes(for story: Story) -> [Quote] {
-        symbols(for: story).compactMap { quoteBook[$0] }
+        access(keyPath: \.quotes)
+        access(keyPath: \.resolved)
+        return peekSymbols(for: story, limit: 16).compactMap { quoteBook[$0] }
     }
 
     private func stale(_ symbol: String) -> Bool {
@@ -197,9 +205,12 @@ extension NewswireAPI {
     }
 
     func refresh(_ story: Story) async {
-        let symbols = symbols(for: story)
+        let symbols = peekSymbols(for: story, limit: 16)
         guard symbols.contains(where: { quoteBook[$0]?.isLive ?? true }) else { return }
-        await fetch(symbols.filter { stale($0) })
+        let needed = symbols.filter { stale($0) }
+        for start in stride(from: 0, to: needed.count, by: 12) {
+            await fetch(Array(needed[start..<min(start + 12, needed.count)]))
+        }
     }
 
     private func fetch(_ symbols: [String]) async {
@@ -262,25 +273,32 @@ private extension Quote {
 }
 
 /// Finds tickers that stories spell out in the standard formats: exchange-prefixed ("NASDAQ: MU", "NYSE:NU"),
-/// cashtags ("$TSLA"), Reuters codes ("(MU.O)") and a parenthesized symbol after a company name ("Nu Holdings (NU)").
+/// cashtags ("$TSLA"), Reuters codes ("(MU.O)"), index symbols ("(^DJI)"), and parenthesized ticker lists ("Alphabet (GOOG, GOOGL)").
 nonisolated enum TickerScanner {
     private static let ignored: Set<String> = ["CEO", "CFO", "COO", "CTO", "IPO", "GDP", "CPI", "PPI", "PCE", "ETF", "SEC", "FDA", "FTC", "DOJ", "FCC", "EPA", "IRS", "FED", "ECB", "BOJ", "IMF", "OPEC", "AI", "EU", "UK", "US", "USA", "UN", "EV", "EVS", "LLC", "LP", "PLC", "NYSE", "EPS", "YOY", "QOQ", "ESG", "API", "M&A", "TV", "PC", "OK", "AM", "PM", "ET", "PT", "EST", "EDT", "Q1", "Q2", "Q3", "Q4", "FY", "USD", "EUR", "GBP", "JPY", "CNY", "NATO", "WHO", "NFL", "NBA", "CNBC", "CNN", "BBC", "WSJ", "FT", "AP", "AFP", "EBITDA", "ARR", "IT", "HR", "R&D", "GPU", "CPU", "LNG", "OTC"]
     nonisolated(unsafe) private static let exchange = /\b(?:NYSE(?:\s?American|\s?Arca)?|NASDAQ|Nasdaq|AMEX|NYSEAMERICAN|NYSEARCA|OTCQX|OTCQB|OTC|TSX|TSXV|CBOE|BATS)\s*:\s*([A-Z]{1,5}(?:\.[A-Z])?)\b/
     nonisolated(unsafe) private static let cashtag = /(?:^|[\s(])\$([A-Z]{1,5})\b/
     nonisolated(unsafe) private static let reuters = /\(([A-Z]{1,5})\.(?:O|N|OQ|K|A|P)\)/
-    nonisolated(unsafe) private static let parenthesized = /(?:[A-Z][\w.&'’-]*|Inc\.?|Corp\.?|Co\.?|Ltd\.?|plc)\s+\(\s*([A-Z]{2,5})\s*\)/
+    nonisolated(unsafe) private static let caretIndex = /\(\s*(\^[A-Z]{2,6})\s*\)/
+    nonisolated(unsafe) private static let parenthesizedList = /(?:[A-Z0-9][\w.&'’-]*|Inc\.?|Corp\.?|Co\.?|Ltd\.?|plc)\s+\(\s*((?:\^[A-Z]{2,6}|[A-Z]{1,5}(?:\.[A-Z])?)(?:\s*,\s*(?:\^[A-Z]{2,6}|[A-Z]{1,5}(?:\.[A-Z])?))*)\s*\)/
 
     static func symbols(in text: String) -> [String] {
         var found: [String] = []
         func add(_ symbol: Substring) {
-            let value = String(symbol)
+            let value = String(symbol).trimmingCharacters(in: .whitespaces)
+            guard value.count >= 2 || value.hasPrefix("^") else { return }
             if !ignored.contains(value), !found.contains(value) { found.append(value) }
         }
         for match in text.matches(of: exchange) { add(match.1) }
         for match in text.matches(of: cashtag) { add(match.1) }
         for match in text.matches(of: reuters) { add(match.1) }
-        for match in text.matches(of: parenthesized) { add(match.1) }
-        return Array(found.prefix(8))
+        for match in text.matches(of: caretIndex) { add(match.1) }
+        for match in text.matches(of: parenthesizedList) {
+            for part in match.1.split(separator: ",") {
+                add(part)
+            }
+        }
+        return Array(found.prefix(16))
     }
 }
 
@@ -395,17 +413,49 @@ enum QuoteInline {
         return nil
     }
 
+    private nonisolated static func parenthesizedRange(of symbol: String, in text: String) -> Range<String.Index>? {
+        var start = text.startIndex
+        while let found = text.range(of: symbol, options: [.caseInsensitive], range: start..<text.endIndex) {
+            let before = found.lowerBound == text.startIndex ? nil : text[text.index(before: found.lowerBound)]
+            let after = found.upperBound == text.endIndex ? nil : text[found.upperBound]
+            let validLeft = before == "(" || before == " " || before == ","
+            let validRight = after == ")" || after == "," || after == " "
+            if validLeft && validRight {
+                // Confirm this occurrence is actually enclosed in parentheses.
+                let prefix = text[..<found.lowerBound]
+                if let openParen = prefix.lastIndex(of: "("),
+                   !prefix[openParen...].contains(")"),
+                   let closeParen = text[found.upperBound...].firstIndex(of: ")"),
+                   !text[found.upperBound..<closeParen].contains("(") {
+                    return found
+                }
+            }
+            start = found.upperBound
+        }
+        return nil
+    }
+
     static func annotate(_ base: AttributedString, quotes: [Quote]) -> AttributedString {
         var text = base
         for quote in quotes {
             let plain = String(text.characters)
+            let changeText = "\(QuoteFormat.arrow(quote.changePercent))\(QuoteFormat.percent(abs(quote.changePercent)).trimmingCharacters(in: CharacterSet(charactersIn: "+")))"
+            if let parenMatch = parenthesizedRange(of: quote.symbol, in: plain) {
+                let offset = plain.distance(from: plain.startIndex, to: parenMatch.upperBound)
+                let index = text.characters.index(text.startIndex, offsetBy: offset)
+                var tag = AttributedString("\u{00A0}\(changeText)")
+                tag.font = .system(.subheadline, design: .monospaced).weight(.semibold)
+                tag.foregroundColor = QuoteFormat.color(quote.changePercent)
+                text.insert(tag, at: index)
+                continue
+            }
             guard let found = quote.needles.lazy.compactMap({ range(of: $0, in: plain) }).first else { continue }
             var end = found.upperBound
             let rest = plain[end...]
             if let suffix = rest.firstMatch(of: /^,?\s(?:Inc|Corp|Co|Ltd|Plc|Corporation|Holdings)\.?/) { end = suffix.range.upperBound }
             let offset = plain.distance(from: plain.startIndex, to: end)
             let index = text.characters.index(text.startIndex, offsetBy: offset)
-            var tag = AttributedString("\u{00A0}\(quote.symbol)\u{00A0}\(QuoteFormat.arrow(quote.changePercent))\(QuoteFormat.percent(abs(quote.changePercent)).trimmingCharacters(in: CharacterSet(charactersIn: "+")))")
+            var tag = AttributedString("\u{00A0}\(quote.symbol)\u{00A0}\(changeText)")
             tag.font = .system(.subheadline, design: .monospaced).weight(.semibold)
             tag.foregroundColor = QuoteFormat.color(quote.changePercent)
             text.insert(AttributedString(" "), at: index)
