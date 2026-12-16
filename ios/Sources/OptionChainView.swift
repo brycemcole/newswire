@@ -11,6 +11,11 @@ struct OptionChainView: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(symbol: String) {
+        self.symbol = symbol
+        _page = State(initialValue: OptionChain.peekPage(symbol: symbol, expiration: nil))
+    }
+
     private static let utc = TimeZone(identifier: "UTC")!
 
     private var contracts: [OptionContract] { (calls ? page?.calls : page?.puts) ?? [] }
@@ -80,6 +85,9 @@ struct OptionChainView: View {
         .sensoryFeedback(.selection, trigger: expiration)
         .task(id: "\(expiration?.timeIntervalSince1970 ?? 0)|\(phase == .active)") {
             guard phase == .active else { return }
+            if page == nil, let cached = await OptionChain.cachedPage(symbol: symbol, expiration: expiration) {
+                page = cached
+            }
             while !Task.isCancelled {
                 do {
                     let fresh = try await OptionChain.page(symbol: symbol, expiration: expiration)

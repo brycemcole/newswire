@@ -177,9 +177,14 @@ struct LiveDayChange: Equatable {
     /// How far live prices have moved the holdings from the values the brokerage last reported. Brokerages report options
     /// (and often stocks) at the previous close, so their balance doesn't yet include these moves.
     static func adjustment(_ rows: [PositionMoversCard.Row], positions: [Position]) -> Double {
-        rows.reduce(0) { sum, row in
-            let synced = positions.filter { $0.option == nil ? HomeSymbols.normalize($0.symbol) == row.id : $0.id == row.id }
-            guard let live = row.value, synced.allSatisfy({ $0.value != nil }), !synced.isEmpty else { return sum }
+        var byKey: [String: [Position]] = [:]
+        byKey.reserveCapacity(positions.count)
+        for position in positions {
+            let key = position.option == nil ? HomeSymbols.normalize(position.symbol) : position.id
+            byKey[key, default: []].append(position)
+        }
+        return rows.reduce(0) { sum, row in
+            guard let live = row.value, let synced = byKey[row.id], !synced.isEmpty, synced.allSatisfy({ $0.value != nil }) else { return sum }
             let delta = live - synced.compactMap(\.value).reduce(0, +)
             return delta.isFinite ? sum + delta : sum
         }

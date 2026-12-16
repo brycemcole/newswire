@@ -27,20 +27,21 @@ struct WireRow: View {
     let story: Story
     var rank: Int? = nil
     var showDay: Bool = false
+    var isYoursOverride: Bool? = nil
     @Environment(\.feedStore) private var feedStore
-    @State private var savedStories = SavedStories.shared
     @State private var headlineText: String
 
-    init(story: Story, rank: Int? = nil, showDay: Bool = false) {
+    init(story: Story, rank: Int? = nil, showDay: Bool = false, isYours: Bool? = nil) {
         self.story = story
         self.rank = rank
         self.showDay = showDay
+        self.isYoursOverride = isYours
         _headlineText = State(initialValue: WireHeadlineRewriter.shared.headline(for: story))
     }
 
     private var isSeen: Bool { ReadState.shared.contains(story) }
     private var unreadPriority: String { isSeen ? "normal" : story.priority }
-    private var isYours: Bool { HomeSymbols.isYours(story) }
+    private var isYours: Bool { isYoursOverride ?? HomeSymbols.isYours(story) }
 
     private var railColor: Color {
         if unreadPriority == "breaking" { return .red }
@@ -67,10 +68,11 @@ struct WireRow: View {
         .accessibilityElement(children: .combine)
         .contextMenu {
             Button {
-                savedStories.toggle(story, articleText: Summarizer.shared.texts[story.url.absoluteString])
+                SavedStories.shared.toggle(story, articleText: Summarizer.shared.texts[story.url.absoluteString])
             } label: {
-                Label(savedStories.contains(story) ? "Remove Saved Story" : "Save Story",
-                      systemImage: savedStories.contains(story) ? "bookmark.slash" : "bookmark")
+                let isSaved = SavedStories.shared.contains(story)
+                Label(isSaved ? "Remove Saved Story" : "Save Story",
+                      systemImage: isSaved ? "bookmark.slash" : "bookmark")
             }
             Button { feedStore?.apply(.source(story.source)) } label: { Label("More from \(story.source)", systemImage: "newspaper") }
             if story.isBrain {

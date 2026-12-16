@@ -2,7 +2,7 @@ import Foundation
 import FoundationModels
 import SwiftUI
 
-nonisolated struct TickerStory: Identifiable, Hashable, Sendable {
+nonisolated struct TickerStory: Codable, Identifiable, Hashable, Sendable {
     let title: String
     let publisher: String
     let url: URL
@@ -204,6 +204,9 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
 
     init(symbol: String) {
         self.symbol = symbol
+        if let hit = Self.loaded.first(where: { $0.key.hasPrefix(symbol + "|") }) {
+            self.stories = hit.value.stories
+        }
     }
 
     static var intelligence: Bool {
@@ -223,11 +226,26 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
     }
 
     func load(name: String) async {
-        if let cached = Self.loaded[symbol + "|" + name], Date.now.timeIntervalSince(cached.at) < 300 { stories = cached.stories; return }
+        let key = symbol + "|" + name
+        if let cached = Self.loaded[key], Date.now.timeIntervalSince(cached.at) < 300 { stories = cached.stories; return }
+        if stories == nil {
+            let disk = await Task.detached(priority: .utility) {
+                DiskCache.load(namespace: "quote-news", key: key, as: [TickerStory].self)
+            }.value
+            if let disk, stories == nil {
+                stories = disk.value
+                Self.loaded[key] = (disk.fetchedAt, disk.value)
+                if Date.now.timeIntervalSince(disk.fetchedAt) < 300 { return }
+            }
+        }
         let found = await TickerNews.stories(symbol: symbol, name: name)
         guard !Task.isCancelled else { return }
-        Self.loaded[symbol + "|" + name] = (.now, found)
+        let now = Date.now
+        Self.loaded[key] = (now, found)
         stories = found
+        Task.detached(priority: .utility) {
+            DiskCache.save(namespace: "quote-news", key: key, value: found, at: now)
+        }
     }
 
     private var cacheKey: String {

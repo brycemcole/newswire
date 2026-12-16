@@ -69,7 +69,16 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     var streaming = false
     private var tick: MarketTick?
 
-    init(symbol: String) { self.symbol = symbol }
+    init(symbol: String) {
+        self.symbol = symbol
+        self.live = MarketClient.peekChart(symbol, range: .day)
+        self.summary = MarketClient.peekSummary(symbol)
+        for range in ChartRange.allCases where range != .day {
+            if let hit = MarketClient.peekChart(symbol, range: range) {
+                self.charts[range] = hit
+            }
+        }
+    }
 
     var chart: MarketChart? {
         guard range != .day else { return live }
@@ -79,6 +88,9 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     }
 
     func refreshLive() async {
+        if live == nil, let cached = await MarketClient.cachedChart(symbol, range: .day) {
+            live = tick.flatMap { cached.chart.applying($0) } ?? cached.chart
+        }
         do {
             let chart = try await MarketClient.chart(symbol, range: .day)
             live = tick.flatMap { chart.applying($0) } ?? chart
@@ -114,12 +126,31 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     func refreshRange() async {
         let range = range
         guard range != .day else { return }
+        if charts[range] == nil, let cached = await MarketClient.cachedChart(symbol, range: range) {
+            charts[range] = range == .week ? tick.flatMap { cached.chart.applying($0, interval: 900) } ?? cached.chart : cached.chart
+        }
         do {
             let chart = try await MarketClient.chart(symbol, range: range)
             charts[range] = range == .week ? tick.flatMap { chart.applying($0, interval: 900) } ?? chart : chart
         } catch is CancellationError {
         } catch {
             if charts[range] == nil { self.error = error.localizedDescription }
+        }
+    }
+
+    /// Opportunistically warms 1W and 1M charts in the background so switching ranges feels instant.
+    func prefetchAdjacentRanges() async {
+        for next in [ChartRange.week, ChartRange.month] {
+            guard !Task.isCancelled else { return }
+            if charts[next] != nil { continue }
+            if let cached = await MarketClient.cachedChart(symbol, range: next) {
+                charts[next] = cached.chart
+                let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 180 : 30 * 60
+                if Date.now.timeIntervalSince(cached.fetchedAt) < ttl { continue }
+            }
+            if let fresh = try? await MarketClient.chart(symbol, range: next), !Task.isCancelled {
+                charts[next] = fresh
+            }
         }
     }
 
@@ -278,6 +309,7 @@ struct QuoteDetail: View {
         }
         #endif
         .task { await model.refreshSummary() }
+        .task(priority: .utility) { await model.prefetchAdjacentRanges() }
         .task(id: phase == .active) {
             guard phase == .active else { return }
             while !Task.isCancelled {

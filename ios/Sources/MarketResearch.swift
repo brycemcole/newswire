@@ -298,7 +298,7 @@ nonisolated struct MarketResearchResponse: Decodable, Sendable {
 }
 
 extension NewswireAPI {
-    @concurrent func marketResearch(symbol: String) async throws -> MarketResearchResponse {
+    @concurrent func marketResearchRaw(symbol: String) async throws -> Data {
         var components = URLComponents(url: baseURL.appending(path: "v1/research"), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "symbol", value: symbol)]
         guard let url = components?.url else { throw WireError.configuration }
@@ -306,7 +306,60 @@ extension NewswireAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
-        return try Self.decoder().decode(MarketResearchResponse.self, from: data)
+        return data
+    }
+
+    @concurrent func marketResearch(symbol: String) async throws -> MarketResearchResponse {
+        let data = try await marketResearchRaw(symbol: symbol)
+        let parsed = try Self.decoder().decode(MarketResearchResponse.self, from: data)
+        let now = Date.now
+        MarketResearchCache.store(parsed, raw: data, symbol: symbol, at: now)
+        return parsed
+    }
+}
+
+nonisolated enum MarketResearchCache {
+    private final class Box: @unchecked Sendable {
+        let response: MarketResearchResponse
+        let fetchedAt: Date
+        init(response: MarketResearchResponse, fetchedAt: Date) { self.response = response; self.fetchedAt = fetchedAt }
+    }
+
+    nonisolated(unsafe) private static let memory = NSCache<NSString, Box>()
+
+    static func peek(symbol: String) -> (response: MarketResearchResponse, fetchedAt: Date)? {
+        guard let hit = memory.object(forKey: symbol.uppercased() as NSString) else { return nil }
+        return (hit.response, hit.fetchedAt)
+    }
+
+    static func load(symbol: String) async -> (response: MarketResearchResponse, fetchedAt: Date)? {
+        if let hit = peek(symbol: symbol) { return hit }
+        return await Task.detached(priority: .utility) {
+            guard let loaded = DiskCache.load(namespace: "market-research", key: symbol.uppercased(), as: MarketResearchResponse.self, decoder: NewswireAPI.decoder()) else { return nil }
+            memory.setObject(Box(response: loaded.value, fetchedAt: loaded.fetchedAt), forKey: symbol.uppercased() as NSString)
+            return (loaded.value, loaded.fetchedAt)
+        }.value
+    }
+
+    static func store(_ response: MarketResearchResponse, raw: Data, symbol: String, at date: Date = .now) {
+        let key = symbol.uppercased()
+        memory.setObject(Box(response: response, fetchedAt: date), forKey: key as NSString)
+        Task.detached(priority: .utility) {
+            DiskCache.save(namespace: "market-research", key: key, payload: raw, at: date)
+        }
+    }
+
+    static func warm(symbols: [String] = ["SPY", "QQQ"]) async {
+        guard let baseURL = NewswireAPI.validatedURL(FeedStore.resolvedServerURL()) else { return }
+        let api = NewswireAPI(baseURL: baseURL)
+        await withTaskGroup(of: Void.self) { group in
+            for sym in symbols {
+                group.addTask {
+                    if let cached = await load(symbol: sym), Date.now.timeIntervalSince(cached.fetchedAt) < 300 { return }
+                    _ = try? await api.marketResearch(symbol: sym)
+                }
+            }
+        }
     }
 }
 
@@ -359,6 +412,15 @@ struct MarketResearchView: View {
     @State private var failureMessage = "Saved forecasts couldn't be loaded. Try again."
     @State private var loadedAt: Date?
     @State private var loadedSymbol: String?
+
+    init() {
+        let initial = UserDefaults.standard.string(forKey: "researchSymbol") ?? "SPY"
+        if let cached = MarketResearchCache.peek(symbol: initial) {
+            _response = State(initialValue: cached.response)
+            _loadedAt = State(initialValue: cached.fetchedAt)
+            _loadedSymbol = State(initialValue: cached.response.symbol)
+        }
+    }
 
     private var fixture: String? {
         #if DEBUG
@@ -857,6 +919,18 @@ struct MarketResearchView: View {
             }
         }
         #endif
+        if response?.symbol != symbol {
+            if let cached = MarketResearchCache.peek(symbol: symbol) {
+                response = cached.response
+                loadedAt = cached.fetchedAt
+                loadedSymbol = cached.response.symbol
+            } else if let cached = await MarketResearchCache.load(symbol: symbol) {
+                guard !Task.isCancelled else { return }
+                response = cached.response
+                loadedAt = cached.fetchedAt
+                loadedSymbol = cached.response.symbol
+            }
+        }
         if !force, loadedSymbol == symbol, let loadedAt, loadedAt.timeIntervalSinceNow > -60 { return }
         guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { failureMessage = WireError.configuration.localizedDescription; failed = true; return }
         isLoading = true

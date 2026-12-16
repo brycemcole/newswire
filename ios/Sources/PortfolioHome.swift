@@ -19,12 +19,12 @@ struct PortfolioHome: View {
 
     // MARK: Real data
 
-    private var selectedPositions: [Position] {
+    private func selectedPositions(in accounts: [PortfolioAccount]) -> [Position] {
         guard let account else { return store.snapshot.positions }
         return accounts.first { $0.id == account }?.positions ?? []
     }
 
-    private var overviewSnapshot: PortfolioSnapshot {
+    private func overviewSnapshot(in accounts: [PortfolioAccount]) -> PortfolioSnapshot {
         guard let account, let entry = accounts.first(where: { $0.id == account }) else { return store.snapshot }
         let balances = store.snapshot.accountBalances?.filter { $0.itemID == account.item && $0.accountID == account.name }
         let residual = entry.reportedValue.map { $0 - entry.positions.compactMap(\.value).reduce(0, +) }
@@ -35,12 +35,10 @@ struct PortfolioHome: View {
         return scoped
     }
 
-    private var realLines: [HoldingLine] {
-        let positions = selectedPositions
-        _ = store.snapshot.updated
-        let rows = PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now)
+    private func lines(from rows: [PositionMoversCard.Row], positions: [Position]) -> [HoldingLine] {
+        let optionIDs = Set(positions.filter { $0.option != nil }.map(\.id))
         return rows.map { row in
-            let isOption = positions.first { $0.id == row.id }?.option != nil
+            let isOption = optionIDs.contains(row.id)
             let valueText = row.value.map(HomeFormat.whole)
             let detail = row.detail.components(separatedBy: " · ").filter { $0 != valueText && $0 != valueText.map({ "≈" + $0 }) }.joined(separator: " · ")
             return HoldingLine(id: row.id, symbol: row.symbol, title: row.title, detail: detail, value: row.value,
@@ -50,10 +48,10 @@ struct PortfolioHome: View {
         }
     }
 
-    /// The same per-row figures the Stocks & ETFs and Options headers total.
-    private var liveToday: LiveDayChange? {
-        _ = store.snapshot.updated
-        return LiveDayChange.current(overviewSnapshot, quotes: board.quotes, options: held.quotes)
+    private func liveToday(snapshot: PortfolioSnapshot, rows: [PositionMoversCard.Row]) -> LiveDayChange? {
+        guard let total = LiveDayChange.total(rows) else { return nil }
+        return LiveDayChange(change: total.change, value: snapshot.totalValue + LiveDayChange.adjustment(rows, positions: snapshot.positions),
+                             estimated: total.estimated, partial: total.partial)
     }
 
     private func liveAdjustment(_ positions: [Position]) -> Double {
@@ -63,19 +61,38 @@ struct PortfolioHome: View {
     // MARK: Body
 
     var body: some View {
+        let currentAccounts = accounts
+        let sample = currentAccounts.isEmpty && store.snapshot.cash == 0
+        let positions = selectedPositions(in: currentAccounts)
+        let scopeSnapshot = overviewSnapshot(in: currentAccounts)
+        let computedRows: [PositionMoversCard.Row] = sample ? [] : {
+            _ = store.snapshot.updated
+            return PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now)
+        }()
+        let allLiveAdjustment: Double = sample ? 0 : (account == nil
+            ? LiveDayChange.adjustment(computedRows, positions: store.snapshot.positions)
+            : liveAdjustment(store.snapshot.positions))
+        let today = sample ? nil : liveToday(snapshot: scopeSnapshot, rows: computedRows)
+        let lines = sample ? SamplePortfolio.lines(account: sampleAccount) : self.lines(from: computedRows, positions: positions)
+        let stockLines = lines.filter { !$0.isOption }
+        let optionLines = lines.filter(\.isOption)
+
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if isSample { sampleBanner }
-                    header
-                    accountStrip
-                    cashRow
-                    let lines = isSample ? SamplePortfolio.lines(account: sampleAccount) : realLines
-                    section("Stocks & ETFs", lines.filter { !$0.isOption })
-                    section("Options", lines.filter(\.isOption))
-                    if lines.isEmpty && !isSample {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if sample { sampleBanner.padding(.bottom, 22) }
+                    header(sample: sample, accounts: currentAccounts, snapshot: scopeSnapshot, liveToday: today)
+                        .padding(.bottom, 22)
+                    accountStrip(sample: sample, accounts: currentAccounts, allAdjustment: allLiveAdjustment)
+                        .padding(.bottom, 22)
+                    cashRow(sample: sample, scope: account == nil ? store.snapshot : scopeSnapshot)
+                        .padding(.bottom, 22)
+                    section("Stocks & ETFs", stockLines)
+                    section("Options", optionLines)
+                    if lines.isEmpty && !sample {
                         ContentUnavailableView("No open positions", systemImage: "chart.pie",
                                                description: Text("Cash and sale proceeds remain included in your account value."))
+                            .padding(.bottom, 22)
                     }
                     NavigationLink {
                         ProactiveAgentView()
@@ -102,6 +119,7 @@ struct PortfolioHome: View {
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
                     }
                     .buttonStyle(.plain)
+                    .padding(.bottom, 22)
                     Button { showingSettings = true } label: {
                         Label("Brokerages, funding and sync", systemImage: "gearshape").font(.subheadline)
                     }
@@ -112,7 +130,7 @@ struct PortfolioHome: View {
                 .padding(.bottom, 24)
             }
             .scrollEdgeEffectStyle(.soft, for: .all)
-            .refreshable { if !isSample { await store.sync() } }
+            .refreshable { if !sample { await store.sync() } }
             .navigationTitle("Portfolio")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: MarketSymbol.self) { QuoteDetail(symbol: $0.id) }
@@ -123,35 +141,35 @@ struct PortfolioHome: View {
                 }
             }
             .sheet(isPresented: $showingSettings) { PortfolioView() }
-            .asksAbout(AskContext(screen: askScreen))
+            .asksAbout(AskContext(screen: askScreen(sample: sample, positions: positions)))
             .task {
                 if store.items.isEmpty && store.snapshot.positions.isEmpty {
                     store.reloadFromKeychain()
                 }
                 let snapshot = store.snapshot
-                if !accounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
+                if !currentAccounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
                 await ProactiveAgentStore.shared.ensureLoaded()
             }
-            .task(id: "\(selectedPositions.map(\.id))-\(scenePhase == .active)-\(isSample)") { await refreshQuotes() }
+            .task(id: "\(positions.map(\.id))-\(scenePhase == .active)-\(sample)") { await refreshQuotes() }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
 
-    private var askScreen: String {
-        if isSample { return "The Portfolio tab showing sample data because no brokerage is linked on this install." }
-        let positions = selectedPositions.filter { $0.value != nil }.sorted { ($0.value ?? 0) > ($1.value ?? 0) }
-        let total = positions.compactMap(\.value).reduce(0, +)
-        let top = positions.prefix(12).map { "\($0.symbol) \(Money.text($0.value ?? 0))" }.joined(separator: ", ")
-        return "The Portfolio screen: \(positions.count) positions worth \(Money.text(total)). Largest: \(top)."
+    private func askScreen(sample: Bool, positions: [Position]) -> String {
+        if sample { return "The Portfolio tab showing sample data because no brokerage is linked on this install." }
+        let valued = positions.filter { $0.value != nil }.sorted { ($0.value ?? 0) > ($1.value ?? 0) }
+        let total = valued.compactMap(\.value).reduce(0, +)
+        let top = valued.prefix(12).map { "\($0.symbol) \(Money.text($0.value ?? 0))" }.joined(separator: ", ")
+        return "The Portfolio screen: \(valued.count) positions worth \(Money.text(total)). Largest: \(top)."
     }
 
     // MARK: Header and chart
 
-    @ViewBuilder private var header: some View {
-        if isSample {
+    @ViewBuilder private func header(sample: Bool, accounts: [PortfolioAccount], snapshot: PortfolioSnapshot, liveToday: LiveDayChange?) -> some View {
+        if sample {
             sampleHeader
         } else {
-            PortfolioOverview(snapshot: overviewSnapshot, title: account == nil ? "All accounts" : accounts.first { $0.id == account }?.institution ?? "Account",
+            PortfolioOverview(snapshot: snapshot, title: account == nil ? "All accounts" : accounts.first { $0.id == account }?.institution ?? "Account",
                               accounts: account.flatMap { id in accounts.first { $0.id == id }.map { [$0] } } ?? accounts,
                               liveToday: liveToday, allAccounts: account == nil)
                 .id(account)
@@ -209,11 +227,11 @@ struct PortfolioHome: View {
 
     // MARK: Accounts
 
-    private var accountStrip: some View {
+    private func accountStrip(sample: Bool, accounts: [PortfolioAccount], allAdjustment: Double) -> some View {
         ScrollViewReader { proxy in
         ScrollView(.horizontal) {
-            HStack(spacing: 10) {
-                if isSample {
+            LazyHStack(spacing: 10) {
+                if sample {
                     accountCard(title: "All accounts", subtitle: "\(SamplePortfolio.accountNames.count) accounts", value: SamplePortfolio.total(account: nil), selected: sampleAccount == nil) { sampleAccount = nil }
                         .id("all")
                     ForEach(SamplePortfolio.accountNames.indices, id: \.self) { index in
@@ -221,7 +239,7 @@ struct PortfolioHome: View {
                             .id("sample-\(index)")
                     }
                 } else {
-                    accountCard(title: "All accounts", subtitle: "\(accounts.count) account\(accounts.count == 1 ? "" : "s")", value: store.snapshot.totalValue + liveAdjustment(store.snapshot.positions), selected: account == nil) { account = nil }
+                    accountCard(title: "All accounts", subtitle: "\(accounts.count) account\(accounts.count == 1 ? "" : "s")", value: store.snapshot.totalValue + allAdjustment, selected: account == nil) { account = nil }
                         .id("all")
                     ForEach(accounts) { entry in
                         let value = entry.reportedValue ?? entry.positions.compactMap(\.value).reduce(0, +)
@@ -254,10 +272,9 @@ struct PortfolioHome: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var cashRow: some View {
-        let scope = account == nil ? store.snapshot : overviewSnapshot
-        let loan = isSample ? nil : scope.marginLoan
-        let cash: Double = isSample ? SamplePortfolio.cash(account: sampleAccount) : scope.cash - (loan ?? 0)
+    private func cashRow(sample: Bool, scope: PortfolioSnapshot) -> some View {
+        let loan = sample ? nil : scope.marginLoan
+        let cash: Double = sample ? SamplePortfolio.cash(account: sampleAccount) : scope.cash - (loan ?? 0)
         return VStack(spacing: 10) {
             HStack {
                 Text("Cash").font(.subheadline.weight(.semibold))
@@ -284,24 +301,25 @@ struct PortfolioHome: View {
 
     @ViewBuilder private func section(_ title: String, _ lines: [HoldingLine]) -> some View {
         if !lines.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(title).font(.title3.weight(.bold))
-                    Text("\(lines.count)").font(.subheadline).foregroundStyle(.secondary)
-                    Spacer()
-                    if lines.contains(where: { $0.dayDollars != nil || $0.estimatedMove != nil }) {
-                        // Contracts that haven't traded today count their estimated move since the last trade, marked ≈.
-                        let total = lines.compactMap { $0.dayDollars ?? $0.estimatedMove }.reduce(0, +)
-                        let approximate = lines.contains { ($0.estimated && $0.dayDollars != nil) || ($0.dayDollars == nil && $0.estimatedMove != nil) }
-                        Text("\(approximate ? "≈" : "")\(HomeFormat.dollars(total)) today").font(.footnote.weight(.semibold)).monospacedDigit().foregroundStyle(HomeFormat.tint(total))
-                    }
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.title3.weight(.bold))
+                Text("\(lines.count)").font(.subheadline).foregroundStyle(.secondary)
+                Spacer()
+                if lines.contains(where: { $0.dayDollars != nil || $0.estimatedMove != nil }) {
+                    // Contracts that haven't traded today count their estimated move since the last trade, marked ≈.
+                    let total = lines.compactMap { $0.dayDollars ?? $0.estimatedMove }.reduce(0, +)
+                    let approximate = lines.contains { ($0.estimated && $0.dayDollars != nil) || ($0.dayDollars == nil && $0.estimatedMove != nil) }
+                    Text("\(approximate ? "≈" : "")\(HomeFormat.dollars(total)) today").font(.footnote.weight(.semibold)).monospacedDigit().foregroundStyle(HomeFormat.tint(total))
                 }
-                .padding(.bottom, 8)
-                ForEach(lines) { line in
+            }
+            .padding(.bottom, 8)
+            ForEach(lines) { line in
+                VStack(spacing: 0) {
                     row(line)
                     if line.id != lines.last?.id { Divider() }
                 }
             }
+            Color.clear.frame(height: 22)
         }
     }
 

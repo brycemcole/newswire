@@ -205,7 +205,7 @@ nonisolated struct PulseOutlookNote: Equatable, Sendable {
 }
 
 extension NewswireAPI {
-    @concurrent func marketPulse(symbol: String, historyHours: Int = 12) async throws -> MarketPulse {
+    @concurrent func marketPulseRaw(symbol: String, historyHours: Int = 12) async throws -> Data {
         var components = URLComponents(url: baseURL.appending(path: "v1/market-pulse"), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "symbol", value: symbol), URLQueryItem(name: "history", value: String(historyHours))]
         guard let url = components?.url else { throw WireError.configuration }
@@ -213,12 +213,22 @@ extension NewswireAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
-        return try Self.decoder().decode(MarketPulse.self, from: data)
+        return data
+    }
+
+    @concurrent func marketPulse(symbol: String, historyHours: Int = 12) async throws -> MarketPulse {
+        let data = try await marketPulseRaw(symbol: symbol, historyHours: historyHours)
+        let pulse = try Self.decoder().decode(MarketPulse.self, from: data)
+        let now = Date.now
+        Task.detached(priority: .utility) {
+            DiskCache.save(namespace: "market-pulse", key: symbol.uppercased(), payload: data, at: now)
+        }
+        return pulse
     }
 }
 
 @Observable final class PulseStore {
-    static let shared = PulseStore()
+    static let shared = PulseStore(persistsToDisk: true)
     static let symbols = ["SPY", "QQQ", "XLE", "DAL"]
     static let names = ["SPY": "S&P 500", "QQQ": "Tech", "XLE": "Energy", "DAL": "Airlines"]
 
@@ -230,16 +240,34 @@ extension NewswireAPI {
     private(set) var failedSymbols: Set<String> = []
     @ObservationIgnored private let fetch: (String) async throws -> MarketPulse
     @ObservationIgnored private let clock: () -> Date
+    @ObservationIgnored private let persistsToDisk: Bool
 
     init(
         fetch: @escaping (String) async throws -> MarketPulse = { symbol in
             guard let url = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { throw WireError.configuration }
             return try await NewswireAPI(baseURL: url).marketPulse(symbol: symbol)
         },
-        clock: @escaping () -> Date = { .now }
+        clock: @escaping () -> Date = { .now },
+        persistsToDisk: Bool = false
     ) {
         self.fetch = fetch
         self.clock = clock
+        self.persistsToDisk = persistsToDisk
+        if persistsToDisk {
+            Task { [weak self] in
+                await self?.restoreFromDisk(symbol: self?.symbol ?? "SPY")
+            }
+        }
+    }
+
+    private func restoreFromDisk(symbol sym: String) async {
+        guard persistsToDisk, snapshots[sym] == nil else { return }
+        let loaded = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "market-pulse", key: sym.uppercased(), as: MarketPulse.self, decoder: NewswireAPI.decoder())
+        }.value
+        guard let loaded, snapshots[sym] == nil else { return }
+        snapshots[sym] = loaded.value
+        loadedAt[sym] = loaded.fetchedAt
     }
 
     var current: MarketPulse? { snapshots[symbol] }
@@ -258,6 +286,7 @@ extension NewswireAPI {
         }
         if CommandLine.arguments.contains("-pulseSample") { loadSample(symbol); return }
         #endif
+        await restoreFromDisk(symbol: symbol)
         let now = clock()
         if !force, let at = loadedAt[symbol], now.timeIntervalSince(at) < 55 { return }
         do {

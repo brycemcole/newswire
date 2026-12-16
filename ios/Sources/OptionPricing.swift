@@ -165,6 +165,35 @@ nonisolated struct OptionSymbol: Hashable, Sendable {
 }
 
 nonisolated enum OptionChain {
+    private final class PageBox: @unchecked Sendable {
+        let page: OptionChainPage
+        let fetchedAt: Date
+        init(page: OptionChainPage, fetchedAt: Date) { self.page = page; self.fetchedAt = fetchedAt }
+    }
+
+    nonisolated(unsafe) private static let pageMemory: NSCache<NSString, PageBox> = {
+        let cache = NSCache<NSString, PageBox>()
+        cache.countLimit = 40
+        return cache
+    }()
+
+    private static func pageKey(symbol: String, expiration: Date?) -> String {
+        "\(symbol.uppercased())-\(expiration.map { String(Int($0.timeIntervalSince1970)) } ?? "front")"
+    }
+
+    static func peekPage(symbol: String, expiration: Date?) -> OptionChainPage? {
+        pageMemory.object(forKey: pageKey(symbol: symbol, expiration: expiration) as NSString)?.page
+    }
+
+    @concurrent static func cachedPage(symbol: String, expiration: Date?) async -> OptionChainPage? {
+        let key = pageKey(symbol: symbol, expiration: expiration)
+        if let hit = pageMemory.object(forKey: key as NSString) { return hit.page }
+        guard let entry = DiskCache.load(namespace: "option-chain", key: key),
+              let parsed = OptionChainPage.parse(entry.payload) else { return nil }
+        pageMemory.setObject(PageBox(page: parsed, fetchedAt: entry.fetchedAt), forKey: key as NSString)
+        return parsed
+    }
+
     @concurrent static func page(symbol: String, expiration: Date?) async throws -> OptionChainPage {
         for attempt in 0..<2 {
             let crumb = try await YahooAuth.shared.crumb(refresh: attempt > 0)
@@ -177,6 +206,12 @@ nonisolated enum OptionChain {
             if code == 401 || code == 403 { continue }
             guard (200..<300).contains(code) else { throw code == 404 ? MarketError.notFound(symbol) : MarketError.status(code) }
             guard let page = OptionChainPage.parse(data) else { throw MarketError.notFound(symbol) }
+            let key = pageKey(symbol: symbol, expiration: expiration)
+            let now = Date.now
+            pageMemory.setObject(PageBox(page: page, fetchedAt: now), forKey: key as NSString)
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "option-chain", key: key, payload: data, at: now)
+            }
             return page
         }
         throw MarketError.status(401)

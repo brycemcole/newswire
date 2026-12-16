@@ -7,8 +7,8 @@ enum AppTab: Hashable { case today, portfolio, ask, search }
 @Observable final class AppNavigator {
     static let shared = AppNavigator()
     var tab = AppTab.today
-    private(set) var screens: [AppTab: AskContext] = [:]
-    private(set) var lastBrowsed = AppTab.today
+    @ObservationIgnored private(set) var screens: [AppTab: AskContext] = [:]
+    @ObservationIgnored private(set) var lastBrowsed = AppTab.today
     private(set) var askReselections = 0
 
     /// The context Ask opens with: whatever was on screen in the tab the reader left.
@@ -27,10 +27,14 @@ enum AppTab: Hashable { case today, portfolio, ask, search }
 }
 
 private struct EmbeddedAskTab: View {
-    @State private var navigator = AppNavigator.shared
+    @State private var context = AppNavigator.shared.askContext
 
     var body: some View {
-        AskSheet(context: navigator.askContext, embedded: true)
+        AskSheet(context: context, embedded: true)
+            .onAppear {
+                let latest = AppNavigator.shared.askContext
+                if latest != context { context = latest }
+            }
     }
 }
 
@@ -56,15 +60,11 @@ struct AppTabs: View {
         .environment(navigator)
         .environment(\.marketSearchTab, true)
         .task {
-            // Preload Portfolio and Search tab data at launch so switching tabs opens immediately without layout jumps.
-            async let searchWarmup: Void = MarketSearchSheet.preloadOverview()
-            let snapshot = PortfolioStore.shared.snapshot
-            if !snapshot.positions.isEmpty {
-                async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
-                await PortfolioPerformance.shared.refresh(snapshot)
-                await options
-            }
-            await searchWarmup
+            // Preload ChatHistory off the main thread plus Portfolio, Search, Quant, Pulse, Research, Macro, Proactive,
+            // and top ticker charts at launch so switching tabs or tapping tickers opens immediately without lag.
+            async let chats: Void = ChatHistory.shared.preload()
+            async let appData: Void = FeedStore.warmAppData(quoteLimit: 4)
+            _ = await (chats, appData)
         }
     }
 
