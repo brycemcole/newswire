@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { withFileLock } from './evidence-store.mjs';
 
 const proactiveTriggerFile = join(homedir(), '.config', 'newswire', 'proactive-trigger.json');
 const PROACTIVE_DEBOUNCE_MS = 45_000;
@@ -80,24 +81,56 @@ async function fetchStories(since, maxPages) {
   throw new Error(`recent stories exceeded ${maxPages * 100}; dedupe history incomplete`);
 }
 
+async function writeMirror(payload) {
+  await mkdir(join(homedir(), '.config', 'newswire'), { recursive: true, mode: 0o700 });
+  const temporary = `${mirrorFile}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  await writeFile(temporary, JSON.stringify(payload), { mode: 0o600 });
+  try { await rename(temporary, mirrorFile); }
+  catch (error) { await unlink(temporary).catch(() => {}); throw error; }
+}
+
+// Immediately record a newly published story into the local mirror so back-to-back runs
+// (e.g., Tier-1 fast wire followed by Tier-2 broad sweep) see it without waiting on D1.
+export async function recordPublished(story) {
+  if (!story?.id && !story?.url) return;
+  const entry = {
+    id: story.id ?? story.external_id ?? story.url,
+    title: story.title,
+    summary: story.summary ?? '',
+    source: story.source,
+    url: story.url,
+    published_at: story.published_at ?? new Date().toISOString(),
+    received_at: story.received_at ?? new Date().toISOString(),
+    tags: story.tags ?? [],
+  };
+  await withFileLock(mirrorFile, async () => {
+    const mirror = JSON.parse(await readFile(mirrorFile, 'utf8').catch(() => 'null')) ?? {};
+    const stories = new Map((mirror.stories ?? []).map(item => [item.id, item]));
+    stories.set(entry.id, entry);
+    await writeMirror({ ...mirror, stories: [...stories.values()] });
+  });
+}
+
 // The wire is mirrored on this host so the minute-by-minute dedupe pass reads local data. Each run asks D1 only for the last
 // two hours of stories; a full resync every hour picks up retractions and late backfills.
 export async function recent(hours, maxPages = 20) {
   const now = Date.now(), wanted = now - hours * 3600000;
   const mirror = JSON.parse(await readFile(mirrorFile, 'utf8').catch(() => 'null')) ?? {};
-  const stories = new Map((mirror.stories ?? []).map(story => [story.id, story]));
   const incremental = Number.isFinite(mirror.fullAt) && Number.isFinite(mirror.coveredFrom) && mirror.coveredFrom <= wanted && now - mirror.fullAt < FULL_SYNC_MS && now >= mirror.fullAt;
-  let state;
-  if (incremental) {
-    for (const story of await fetchStories(Math.max(wanted, now - OVERLAP_MS), maxPages)) stories.set(story.id, story);
-    state = { ...mirror, stories: [...stories.values()] };
-  } else {
-    const full = await fetchStories(wanted, maxPages);
-    state = { fullAt: now, coveredFrom: wanted, stories: full };
-  }
-  const keep = state.stories.filter(story => Date.parse(story.published_at) >= wanted);
-  await mkdir(join(homedir(), '.config', 'newswire'), { recursive: true, mode: 0o700 });
-  await writeFile(`${mirrorFile}.tmp`, JSON.stringify({ ...state, stories: keep }), { mode: 0o600 });
-  await rename(`${mirrorFile}.tmp`, mirrorFile);
-  return keep.sort((a, b) => (a.published_at < b.published_at ? 1 : -1));
+  const fetched = incremental
+    ? await fetchStories(Math.max(wanted, now - OVERLAP_MS), maxPages)
+    : await fetchStories(wanted, maxPages);
+  return withFileLock(mirrorFile, async () => {
+    const current = JSON.parse(await readFile(mirrorFile, 'utf8').catch(() => 'null')) ?? {};
+    const stories = new Map((incremental ? current.stories ?? [] : []).map(story => [story.id, story]));
+    for (const story of fetched) stories.set(story.id, story);
+    // Preserve any locally-recorded stories from the last 5 minutes that D1 may not have returned yet.
+    for (const story of current.stories ?? []) {
+      if (!stories.has(story.id) && Date.parse(story.received_at ?? '') >= now - 5 * 60000) stories.set(story.id, story);
+    }
+    const state = incremental ? { ...current, stories: [...stories.values()] } : { fullAt: now, coveredFrom: wanted, stories: [...stories.values()] };
+    const keep = state.stories.filter(story => Date.parse(story.published_at) >= wanted);
+    await writeMirror({ ...state, stories: keep });
+    return keep.sort((a, b) => (a.published_at < b.published_at ? 1 : -1));
+  });
 }

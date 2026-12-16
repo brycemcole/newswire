@@ -18,7 +18,7 @@ export async function run() {
         url,
         published_at: new Date(time).toISOString(),
         category: 'world',
-        priority: mag >= 7 ? 'breaking' : 'urgent',
+        priority: 'normal',
         tickers: [],
         tags: ['deterministic', 'earthquake'],
       });

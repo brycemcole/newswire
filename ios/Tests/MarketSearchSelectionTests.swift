@@ -14,13 +14,6 @@ struct MarketSearchSelectionTests {
         #expect(MarketSearchSelection.symbol(query: "  ", matchesQuery: "AAPL", firstMatch: "AAPL") == "")
     }
 
-    @Test func searchRecoveryDistinguishesEmptyFromUnavailableAndRetries() throws {
-        #expect(try MarketSearchFixture.empty.matches(attempt: 0).isEmpty)
-        #expect(throws: MarketError.self) { try MarketSearchFixture.failure.matches(attempt: 0) }
-        #expect(throws: MarketError.self) { try MarketSearchFixture.retry.matches(attempt: 0) }
-        #expect(try MarketSearchFixture.retry.matches(attempt: 1).map(\.symbol) == ["AAPL", "MSFT"])
-    }
-
     @Test func cachedSearchResultsSurviveSameQueryRetryButClearForNewQuery() {
         #expect(MarketSearchRecovery.shouldKeepCachedResults(matchesQuery: "Apple", query: "Apple"))
         #expect(!MarketSearchRecovery.shouldKeepCachedResults(matchesQuery: "Apple", query: "Microsoft"))

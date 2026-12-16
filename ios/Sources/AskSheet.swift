@@ -107,7 +107,7 @@ struct AskSheet: View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 28) {
+                    LazyVStack(alignment: .leading, spacing: 28) {
                         if chat.messages.isEmpty { emptyState }
                         ForEach(chat.messages) { message in
                             if message.user { questionBubble(message.text) } else { answer(message) }

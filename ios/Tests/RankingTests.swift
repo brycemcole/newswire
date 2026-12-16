@@ -110,7 +110,7 @@ struct RankingTests {
             story("fresh", "Astronomers discover distant planetary system", hoursAgo: 0),
         ]
         #expect(StoryRanking.rank(stories, seen: [], symbols: [], now: now).first?.id == "fresh")
-        let tied = [story("b", "Different headline entirely", hoursAgo: 0), story("a", "Another unrelated dispatch", hoursAgo: 0)]
+        let tied = [story("b", "Different headline entirely", hoursAgo: 0, source: "AP"), story("a", "Another unrelated dispatch", hoursAgo: 0, source: "Reuters")]
         #expect(StoryRanking.rank(tied, seen: [], symbols: [], now: now).map(\.id) == ["a", "b"])
     }
 

@@ -45,25 +45,29 @@ test('held, low-confidence and failed reviews send nothing', async () => {
   assert.equal(broken.failures.length, 1);
 });
 
-test('alert cadence allows one push an hour', () => {
-  const at = new Date(now - 30 * 60000).toISOString();
+test('alert cadence is breaking-only with a 5-minute anti-burst guard', () => {
+  const recentPush = new Date(now - 2 * 60000).toISOString();
+  const afterGap = new Date(now - 6 * 60000).toISOString();
   assert.equal(alertCadenceOpen(undefined, now), true);
-  assert.equal(alertCadenceOpen({ at, importance: 8 }, now), false);
-  assert.equal(alertCadenceOpen({ at: new Date(now - 61 * 60000).toISOString(), importance: 8 }, now), true);
+  assert.equal(alertCadenceOpen(undefined, now, 8), false);
+  assert.equal(alertCadenceOpen({ at: recentPush, importance: 10 }, now, 10), false);
+  assert.equal(alertCadenceOpen({ at: afterGap, importance: 10 }, now, 10), true);
 });
 
-test('a push must match the importance of the last one sent that day, and the most important story wins', () => {
-  const urgent = { id: 'u', priority: 'urgent' };
-  const breaking = { id: 'b', priority: 'breaking' };
-  const normal = { id: 'n', priority: 'normal' };
+test('instant pushes require breaking priority and suppress duplicate event pushes', () => {
+  const urgent = { id: 'u', priority: 'urgent', title: 'ExxonMobil provides 2027 guidance' };
+  const breaking = { id: 'b', priority: 'breaking', title: 'Warren Buffett dies at 96' };
+  const followUp = { id: 'b2', priority: 'breaking', title: 'Berkshire Hathaway says Warren Buffett has died at 96' };
+  const distinct = { id: 'b3', priority: 'breaking', title: 'Federal Reserve cuts rates by 50 basis points in emergency move' };
+  const normal = { id: 'n', priority: 'normal', title: 'Routine update' };
   assert.deepEqual([importance(breaking), importance(urgent), importance(normal)], [10, 8, 0]);
   assert.equal(pickAlert([normal], undefined, now), null);
+  assert.equal(pickAlert([urgent], undefined, now), null);
   assert.equal(pickAlert([urgent, breaking], undefined, now), breaking);
-  // Nothing is sent inside the hour, whatever the importance.
-  assert.equal(pickAlert([breaking], { at: new Date(now - 10 * 60000).toISOString(), importance: 8 }, now), null);
-  // After a breaking push, an urgent story waits for the day's window to pass.
-  const earlier = { at: new Date(now - 2 * 3600000).toISOString(), importance: 10 };
-  assert.equal(pickAlert([urgent], earlier, now), null);
-  assert.equal(pickAlert([urgent, breaking], earlier, now), breaking);
-  assert.equal(pickAlert([urgent], { at: new Date(now - 25 * 3600000).toISOString(), importance: 10 }, now), urgent);
+  // Anti-burst guard holds back-to-back breaking pushes within 5 minutes.
+  assert.equal(pickAlert([distinct], { at: new Date(now - 2 * 60000).toISOString(), importance: 10, title: breaking.title }, now), null);
+  // Distinct breaking event fires after 5 minutes, while a follow-up on the same event is suppressed.
+  const tenMinAgo = { at: new Date(now - 10 * 60000).toISOString(), importance: 10, title: breaking.title };
+  assert.equal(pickAlert([followUp], tenMinAgo, now), null);
+  assert.equal(pickAlert([distinct], tenMinAgo, now), distinct);
 });

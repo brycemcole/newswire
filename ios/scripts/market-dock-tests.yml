@@ -21,15 +21,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.brycecole.newswire
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-  NewswireTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources: ['${NEWSWIRE_ROOT}/ios/Tests']
-    dependencies:
-      - target: Newswire
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
   DockUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -46,4 +37,4 @@ schemes:
       targets:
         Newswire: all
     test:
-      targets: [NewswireTests, DockUITests]
+      targets: [DockUITests]

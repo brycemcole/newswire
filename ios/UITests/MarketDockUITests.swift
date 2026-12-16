@@ -1,35 +1,34 @@
 import XCTest
 
-@MainActor final class MarketDockUITests: XCTestCase {
-    private var app: XCUIApplication!
+nonisolated final class MarketDockUITests: XCTestCase {
+    @MainActor private lazy var app = XCUIApplication()
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
     }
 
-    private func launch(_ extra: [String] = []) {
+    @MainActor private func launch(_ extra: [String] = []) {
         app.launchArguments = ["-storyURL", "https://example.com/dock-fixture", "[TEST] Dock dismissal"] + extra
         app.launch()
         XCTAssertTrue(app.staticTexts["[TEST] Dock dismissal"].waitForExistence(timeout: 15))
     }
 
-    private var handle: XCUIElement { app.buttons["market-dock-handle"] }
+    @MainActor private var handle: XCUIElement { app.buttons["market-dock-handle"] }
 
-    private func expectDetent(_ value: String) {
+    @MainActor private func expectDetent(_ value: String) {
         let predicate = NSPredicate { element, _ in (element as? XCUIElement)?.value as? String == value }
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: handle)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
     }
 
-    private func capture(_ name: String) {
+    @MainActor private func capture(_ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
-    private func beginSearch(_ query: String) {
+    @MainActor private func beginSearch(_ query: String) {
         let field = app.textFields["Search markets"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
@@ -39,11 +38,11 @@ import XCTest
         field.typeText(query)
     }
 
-    private func ticker(_ symbol: String) -> XCUIElement {
+    @MainActor private func ticker(_ symbol: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(symbol),")).firstMatch
     }
 
-    func testStoryDockSearchQuoteBackPreservesArticleAndRepeatedSelectionWorks() {
+    @MainActor func testStoryDockSearchQuoteBackPreservesArticleAndRepeatedSelectionWorks() {
         launch(["-marketSearch", "-marketSearchFixture", "retry"])
         XCTAssertTrue(app.staticTexts["[TEST] Dock dismissal"].waitForExistence(timeout: 5))
         beginSearch("Apple")
@@ -71,8 +70,12 @@ import XCTest
         capture("repeated-ticker-selection")
     }
 
-    func testSearchRetryRecoversFromFixtureFailure() {
-        launch(["-marketSearch", "-searchQuery", "Apple", "-marketSearchFixture", "retry"])
+    @MainActor func testSearchTabRetriesUnavailableResults() {
+        app.launchArguments = ["-searchQuery", "AA", "-marketSearchFixture", "retry"]
+        app.launch()
+        let search = app.tabBars.buttons["Search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
         let retry = app.buttons["Try again"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
         capture("search-failure-retry")
@@ -81,7 +84,7 @@ import XCTest
         capture("search-retry-success")
     }
 
-    func testSettingsDoneAndConnectionCancelSave() {
+    @MainActor func testSettingsDoneAndConnectionCancelSave() {
         launch()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.buttons["Settings"].tap()
@@ -112,7 +115,7 @@ import XCTest
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
     }
 
-    func testBackgroundBackButtonCollapsesAndStillNavigates() {
+    @MainActor func testBackgroundBackButtonCollapsesAndStillNavigates() {
         launch()
         handle.tap()
         expectDetent("Expanded")
@@ -128,7 +131,7 @@ import XCTest
         capture("settings-opens-on-first-tap")
     }
 
-    func testDockInteriorDoesNotCollapseButBackgroundScrollDoes() {
+    @MainActor func testDockInteriorDoesNotCollapseButBackgroundScrollDoes() {
         launch()
         handle.tap()
         expectDetent("Expanded")
@@ -138,11 +141,13 @@ import XCTest
         expectDetent("Collapsed")
         capture("dock-dismissed-after-background-scroll")
     }
-    func testSavedWireAndBrainStoriesPersistAndCanBeRemoved() {
+    @MainActor func testSavedWireAndBrainStoriesPersistAndCanBeRemoved() throws {
         app.launchArguments = ["-savedStoriesPreview"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Saved Stories Preview"].waitForExistence(timeout: 10))
-        while app.buttons["Remove saved story"].firstMatch.exists { app.buttons["Remove saved story"].firstMatch.tap() }
+        for _ in 0..<2 where app.buttons["Remove saved story"].firstMatch.exists {
+            app.buttons["Remove saved story"].firstMatch.tap()
+        }
         app.buttons["Save story"].firstMatch.tap()
         app.buttons["Save story"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Saved (2)"].waitForExistence(timeout: 5))
@@ -150,19 +155,23 @@ import XCTest
         app.terminate()
         app.launch()
         XCTAssertTrue(app.staticTexts["Saved (2)"].waitForExistence(timeout: 10))
-        let ordinary = app.staticTexts.matching(identifier: "Fixture: Federal Reserve holds rates").allElementsBoundByIndex.last!
+        let ordinary = try XCTUnwrap(app.buttons.containing(.staticText, identifier: "Fixture: Federal Reserve holds rates").allElementsBoundByIndex.last)
         ordinary.tap()
         XCTAssertTrue(app.buttons["Remove saved story"].waitForExistence(timeout: 5))
         capture("saved-ordinary-offline-reader")
         app.buttons["Remove saved story"].tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(app.staticTexts["Saved (1)"].waitForExistence(timeout: 5))
-        app.staticTexts.matching(identifier: "Fixture: Brain market signal").allElementsBoundByIndex.last!.tap()
+        let brain = try XCTUnwrap(app.buttons.containing(.staticText, identifier: "Fixture: Brain market signal").allElementsBoundByIndex.last)
+        brain.tap()
         XCTAssertTrue(app.buttons["Remove saved story"].waitForExistence(timeout: 5))
         capture("saved-brain-reader")
+        app.buttons["Remove saved story"].tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.staticTexts["Saved (0)"].waitForExistence(timeout: 5))
     }
 
-    func testAskRetryAndJumpToLatestAreDiscoverable() {
+    @MainActor func testAskRetryAndJumpToLatestAreDiscoverable() {
         app.launchArguments = ["-askMarkets", "-askFailure"]
         app.launch()
         XCTAssertTrue(app.buttons["Retry answer"].waitForExistence(timeout: 15))
@@ -177,14 +186,14 @@ import XCTest
         capture("ask-latest-answer")
     }
 
-    func testExploreGroupsAndSearch() {
+    @MainActor func testExploreGroupsAndSearch() {
         app.launchArguments = ["-exploreDataTools"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Data Tools"].waitForExistence(timeout: 15))
         capture("explore-grouped-tools")
     }
 
-    func testDockOpensDataToolsAndToolsOpenFromThere() {
+    @MainActor func testDockOpensDataToolsAndToolsOpenFromThere() {
         app.launchArguments = ["-marketSearch"]
         app.launch()
         let explore = app.buttons["explore-data-tools"]

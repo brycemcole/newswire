@@ -103,7 +103,8 @@ def upload_with_worker_bridge(snapshot_dir: pathlib.Path, snapshot_id: str, buck
 
     token_path = pathlib.Path(os.path.expanduser("~/.config/newswire/writer-token"))
     writer_token = os.environ.get("NEWSWIRE_WRITER_TOKEN") or (token_path.read_text().strip() if token_path.exists() else "")
-    worker_url = (os.environ.get("NEWSWIRE_URL") or "https://bryce-newswire.bryce-e19.workers.dev").rstrip("/")
+    # Not NEWSWIRE_URL: on the Mini that points at the local server, which has no R2 binding.
+    worker_url = (os.environ.get("NEWSWIRE_R2_BRIDGE_URL") or "https://bryce-newswire.bryce-e19.workers.dev").rstrip("/")
     if not writer_token:
         return {"uploaded": False, "reason": "No writer-token found for Worker R2 bridge", "bucket": bucket}
 

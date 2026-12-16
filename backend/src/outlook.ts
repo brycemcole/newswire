@@ -139,8 +139,13 @@ export function validateOutlook(raw: unknown): StoredMarketOutlook {
 export class OutlookBroker {
   private job: InternalJob | null = null;
   private workerSeen = 0;
-  private notify?: () => void;
+  private waiters = new Set<() => void>();
   private tableReady = false;
+
+  private wakeOne() {
+    const next = this.waiters.values().next().value;
+    if (next) next();
+  }
 
   private async ensureTable(db: D1Database) {
     if (this.tableReady) return;
@@ -232,7 +237,7 @@ export class OutlookBroker {
       portfolio_context: trimString(body.portfolio_context, 24_000),
       access_token: trimString(body.access_token, 8_192),
     };
-    this.notify?.();
+    this.wakeOne();
     return this.status(db);
   }
 
@@ -243,12 +248,11 @@ export class OutlookBroker {
       await new Promise<void>(resolve => {
         const wake = () => {
           clearTimeout(timer);
-          if (this.notify === wake) this.notify = undefined;
+          this.waiters.delete(wake);
           resolve();
         };
         const timer = setTimeout(wake, waitMs);
-        this.notify?.();
-        this.notify = wake;
+        this.waiters.add(wake);
       });
     }
     this.workerSeen = Date.now();

@@ -26,21 +26,7 @@ export async function devices(bearer) {
   return (await response.json()).devices;
 }
 
-// Visible pushes are opt-in by category. Only the categories listed here (or in NEWSWIRE_PUSH_CATEGORIES,
-// comma-separated) may reach a device; anything unlabelled or operational (smoke, drift, circuit breaker, ...)
-// is suppressed and logged instead, so a new notification type is off until someone enables it on purpose.
-export const defaultPushCategories = ['news', 'price'];
-
-export function pushAllowed(category, env = process.env) {
-  const enabled = (env.NEWSWIRE_PUSH_CATEGORIES ?? defaultPushCategories.join(',')).split(',').map(value => value.trim()).filter(Boolean);
-  return enabled.includes(category);
-}
-
-export function send(client, jwt, device, payload, type = 'alert', category = 'unclassified') {
-  if (type === 'alert' && !pushAllowed(category)) {
-    console.warn(`push suppressed (category "${category}" is not enabled): ${JSON.stringify(payload.aps?.alert ?? '').slice(0, 200)}`);
-    return Promise.resolve({ status: 200, reason: 'suppressed' });
-  }
+export function send(client, jwt, device, payload, type = 'alert') {
   return new Promise(resolve => {
     const request = client.request({
       ':method': 'POST',
@@ -80,6 +66,16 @@ export function topicFor(tags = []) {
   return topics.find(([, match]) => match.some(tag => tags.includes(tag)))?.[0] ?? 'headlines';
 }
 
+// An alert says "this just happened". Only a story whose source time is known and recent may interrupt;
+// a late-discovered or backlogged story still publishes to the feed, but never buzzes as if it were new.
+export const alertMaxAgeMs = Number(process.env.ALERT_MAX_AGE_MINUTES ?? 60) * 60000;
+const clockSkewMs = 5 * 60000;
+
+export function freshForAlert(story, now = Date.now(), maxAgeMs = alertMaxAgeMs) {
+  const at = Date.parse(story?.published_at ?? '');
+  return Number.isFinite(at) && at <= now + clockSkewMs && now - at <= maxAgeMs;
+}
+
 function muted(device, story) {
   try { return JSON.parse(device.muted_topics ?? '[]').includes(topicFor(story.tags)); } catch { return false; }
 }
@@ -100,7 +96,7 @@ export async function notify(stories) {
       const payload = { aps: { alert: story.alert ?? { body: story.title }, sound: 'default', 'interruption-level': 'time-sensitive', 'content-available': 1, 'thread-id': story.feed ?? 'wire' }, id: story.id, url: story.url, feed: story.feed ?? 'wire' };
       for (const device of group) {
         if (muted(device, story)) continue;
-        const result = await send(client, jwt, device, payload, 'alert', 'news');
+        const result = await send(client, jwt, device, payload);
         if (result.status === 200) continue;
         if (result.reason === 'BadEnvironmentKeyInToken') { unusable = true; break; }
         if (result.status === 410 || result.reason === 'BadDeviceToken' || result.reason === 'Unregistered') {

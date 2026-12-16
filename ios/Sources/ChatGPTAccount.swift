@@ -342,6 +342,7 @@ nonisolated final class ChatGPTCallbackServer: @unchecked Sendable {
 
     private static func start(port: UInt16) async throws -> ChatGPTCallbackServer {
         let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: parameters)
         let (urls, continuation) = AsyncThrowingStream<URL, Error>.makeStream()
@@ -353,7 +354,7 @@ nonisolated final class ChatGPTCallbackServer: @unchecked Sendable {
             listener.stateUpdateHandler = { state in
                 let result: Result<Void, Error>? = switch state {
                 case .ready: .success(())
-                case .failed(let error): .failure(error)
+                case .failed(let error), .waiting(let error): .failure(error)
                 case .cancelled: .failure(CancellationError())
                 default: nil
                 }

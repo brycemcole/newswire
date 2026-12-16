@@ -89,17 +89,23 @@ struct ScreenerTests {
     }
 
     @Test func storeKeepsCachedRowsWhenRefreshFails() async throws {
-        var calls = 0
-        let store = ScreenerStore(fetch: { _ in
-            calls += 1
-            if calls > 1 { throw MarketError.status(503) }
-            return [try self.row("AAA")]
-        }, clock: { .now.addingTimeInterval(Double(calls) * 120) })
+        var replies: [Result<[ScreenerRow], Error>] = [
+            .success([try row("AAA")]), .failure(MarketError.status(503)), .success([try row("BBB")]),
+        ]
+        let firstFetch = Date(timeIntervalSince1970: 1_790_000_000)
+        var now = firstFetch
+        let store = ScreenerStore(fetch: { _ in try replies.removeFirst().get() }, clock: { now })
         let gainers = try preset("gainers")
-        await store.refresh(gainers)
-        #expect(store.state(gainers) == .loaded)
         await store.refresh(gainers, force: true)
-        #expect(store.state(gainers) == .unavailable)
+        #expect(store.state(gainers) == .loaded)
+        #expect(store.updatedAt[gainers.id] == firstFetch)
+        now = firstFetch.addingTimeInterval(3600)
+        await store.refresh(gainers, force: true)
         #expect(store.rows(gainers).map(\.symbol) == ["AAA"])
+        #expect(store.updatedAt[gainers.id] == firstFetch)
+        await store.refresh(gainers, force: true)
+        #expect(store.state(gainers) == .loaded)
+        #expect(store.rows(gainers).map(\.symbol) == ["BBB"])
+        #expect(store.updatedAt[gainers.id] == now)
     }
 }

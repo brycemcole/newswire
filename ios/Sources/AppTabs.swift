@@ -15,12 +15,22 @@ enum AppTab: Hashable { case today, portfolio, ask, search }
     var askContext: AskContext { screens[lastBrowsed] ?? .markets }
 
     func setScreen(_ context: AskContext, for tab: AppTab) {
+        guard screens[tab] != context else { return }
         screens[tab] = context
     }
 
     func select(_ next: AppTab) {
         if tab != .ask { lastBrowsed = tab } else if next == .ask { askReselections += 1 }
+        guard tab != next else { return }
         tab = next
+    }
+}
+
+private struct EmbeddedAskTab: View {
+    @State private var navigator = AppNavigator.shared
+
+    var body: some View {
+        AskSheet(context: navigator.askContext, embedded: true)
     }
 }
 
@@ -37,7 +47,7 @@ struct AppTabs: View {
                 PortfolioHome().environment(\.askTab, .portfolio)
             } label: { outlined("Portfolio", "chart.pie") }
             Tab(value: AppTab.ask) {
-                AskSheet(context: navigator.askContext, embedded: true)
+                EmbeddedAskTab()
             } label: { outlined("Ask", "text.bubble") }
             Tab(value: AppTab.search, role: .search) {
                 MarketSearchTab().environment(\.askTab, .search)

@@ -7,9 +7,7 @@
     },
     {
       "appearance": "dark",
-      "value": {
-        "solid": "srgb:0.10980,0.10980,0.11765,1.00000"
-      }
+      "value": "system-dark"
     }
   ],
   "groups": [

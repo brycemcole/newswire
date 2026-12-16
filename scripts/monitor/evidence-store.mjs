@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { link, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, parse } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -29,20 +29,38 @@ export async function withFileLock(file, action, { timeoutMs = 30000 } = {}) {
 }
 
 const rootFor = file => `${file}.evidence`;
+const discardTemporary = path => unlink(path).catch(() => {});
+
+async function stageJSON(path, value) {
+  const content = JSON.stringify(value) + '\n';
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  const handle = await open(temporary, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(content); }
+    finally { await handle.close(); }
+  } catch (error) {
+    await discardTemporary(temporary);
+    throw error;
+  }
+  return temporary;
+}
+
 const writeImmutable = async (path, value) => {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  await writeFile(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
+  const temporary = await stageJSON(path, value);
   try { await link(temporary, path); }
-  catch (error) { if (error.code !== 'EEXIST') { await unlink(temporary).catch(() => {}); throw error; } }
-  await unlink(temporary).catch(() => {});
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  finally { await discardTemporary(temporary); }
 };
-const writeLatest = async (path, value) => {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  await writeFile(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
-  await rename(temporary, path);
-};
+
+export async function writeJSONAtomically(path, value) {
+  const temporary = await stageJSON(path, value);
+  try { await rename(temporary, path); }
+  catch (error) {
+    await discardTemporary(temporary);
+    throw error;
+  }
+}
 
 export async function appendEvidence(file, records) {
   if (!records.length) return;
@@ -54,7 +72,7 @@ export async function appendEvidence(file, records) {
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     const clock = BigInt(Date.now()) * 1000000n;
     let sequence = clock > previous ? clock : previous + 1n;
-    await writeLatest(counterPath, { last: String(sequence + BigInt(records.length) - 1n) });
+    await writeJSONAtomically(counterPath, { last: String(sequence + BigInt(records.length) - 1n) });
     for (const record of records) {
       const key = record.type === 'impact_classification' ? `classification/${record.classifier_version}/${record.id}`
         : record.type === 'impact_delivery' ? `delivery/${record.id}` : 'events';
@@ -67,7 +85,7 @@ export async function appendEvidence(file, records) {
       await link(body, ordered).catch(error => { if (error.code !== 'EEXIST') throw error; });
       sequence += 1n;
       if (record.type === 'impact_classification' || record.type === 'impact_delivery') {
-        await writeLatest(join(root, 'latest', key + '.json'), { record: basename(body), value: record });
+        await writeJSONAtomically(join(root, 'latest', key + '.json'), { record: basename(body), value: record });
       }
     }
   });
@@ -93,7 +111,7 @@ export async function appendHeadlineVersions(file, records) {
       const version = { ...record, first_seen_at };
       const versionPath = join(root, 'records', 'headline', story, `${record.content_hash}.json`);
       await writeImmutable(versionPath, version);
-      await writeLatest(latestPath, { content_hash: record.content_hash, record: record.content_hash });
+      await writeJSONAtomically(latestPath, { content_hash: record.content_hash, record: record.content_hash });
     }
   });
 }
@@ -135,7 +153,8 @@ export async function readEvidence(file, { type, classifierVersion, ids, history
     return result;
   }
   const events = join(root, 'records', 'events');
-  for (const name of await readdir(events).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error))) result.push(JSON.parse(await readFile(join(events, name), 'utf8')));
+  const names = await readdir(events).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error));
+  for (const name of names.filter(name => name.endsWith('.json'))) result.push(JSON.parse(await readFile(join(events, name), 'utf8')));
   return result;
 }
 
@@ -172,8 +191,6 @@ export async function migrateLegacyEvidence(file, evidenceFile, toRecord) {
     }
     await writeFile(logMarker, JSON.stringify({ source_bytes: logStat?.size ?? 0, migrated_at: new Date().toISOString() }) + '\n', { flag: 'wx', mode: 0o600 });
   }
-  const temporary = `${marker}.${process.pid}.tmp`;
-  await writeFile(temporary, JSON.stringify({ migrated_at: new Date().toISOString(), count: records.length, source_bytes: (await stat(file).catch(() => ({ size: 0 }))).size }) + '\n', { flag: 'wx', mode: 0o600 });
-  await rename(temporary, marker);
+  await writeJSONAtomically(marker, { migrated_at: new Date().toISOString(), count: records.length, source_bytes: (await stat(file).catch(() => ({ size: 0 }))).size });
   return true;
 }

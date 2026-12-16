@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { connect } from 'node:http2';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -54,7 +54,7 @@ async function alert(title, body) {
     const group = targets.filter(device => device.environment === environment);
     if (!group.length) continue;
     const client = connect(host);
-    await Promise.all(group.map(device => send(client, jwt, device, { aps: { alert: { title, body }, sound: 'default' } }, 'alert', 'ops')));
+    await Promise.all(group.map(device => send(client, jwt, device, { aps: { alert: { title, body }, sound: 'default' } })));
     client.close();
   }
 }
@@ -62,6 +62,39 @@ async function alert(title, body) {
 // Outlook and Research routes read thousands of D1 rows per request. Every run checks the feed and one of those routes in
 // rotation, so each is still verified every 30 minutes without spending the free D1 read allowance.
 export const heavyChecks = checks.slice(2);
+
+// Require two consecutive failures of a check before alerting so a single transient timeout does not flap.
+export function evaluateAlerts(previous = {}, results = [], knownChecks = checks, now = new Date().toISOString()) {
+  const latest = { ...(previous.checks ?? {}) };
+  for (const result of results) {
+    const priorStreak = latest[result.name]?.streak ?? 0;
+    latest[result.name] = {
+      ok: result.ok,
+      error: result.error,
+      at: now,
+      streak: result.ok ? 0 : priorStreak + 1,
+    };
+  }
+  const known = new Set(knownChecks.map(check => check.name));
+  const failing = Object.entries(latest).filter(([name, result]) => known.has(name) && !result.ok).map(([name]) => name);
+  const alerted = Object.entries(latest).filter(([name, result]) => known.has(name) && !result.ok && (result.streak ?? 1) >= 2).map(([name]) => name);
+  const beforeAlerted = previous.alerted ?? previous.failing ?? [];
+  let notification = null;
+  if (alerted.join('|') !== beforeAlerted.join('|')) {
+    if (alerted.length) {
+      notification = {
+        title: 'Newswire is failing',
+        body: alerted.map(name => `${name}: ${latest[name].error}`).join('\n').slice(0, 400),
+      };
+    } else if (beforeAlerted.length) {
+      notification = {
+        title: 'Newswire recovered',
+        body: 'All app requests are working again.',
+      };
+    }
+  }
+  return { failing, alerted, checks: latest, notification };
+}
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const noAlert = process.argv.includes('--no-alert');
@@ -72,20 +105,22 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const results = await run(fetch, selected);
   const failed = results.filter(result => !result.ok);
   console.log(JSON.stringify({ at: new Date().toISOString(), failed: failed.length, results }));
-  if (!noAlert) {
-    const latest = { ...(previous.checks ?? {}) };
-    for (const result of results) latest[result.name] = { ok: result.ok, error: result.error, at: new Date().toISOString() };
-    const known = new Set(checks.map(check => check.name));
-    const failing = Object.entries(latest).filter(([name, result]) => known.has(name) && !result.ok).map(([name]) => name);
-    const before = previous.failing ?? [];
-    // Alert on a change of state only, so an ongoing outage sends one push rather than one every five minutes.
-    if (failing.join('|') !== before.join('|')) {
-      if (failing.length) await alert('Newswire is failing', failing.map(name => `${name}: ${latest[name].error}`).join('\n').slice(0, 400)).catch(error => console.error(`alert failed: ${error.message}`));
-      else await alert('Newswire recovered', 'All app requests are working again.').catch(error => console.error(`alert failed: ${error.message}`));
-    }
-    await mkdir(join(homedir(), '.config', 'newswire'), { recursive: true, mode: 0o700 });
-    await writeFile(`${stateFile}.tmp`, JSON.stringify({ failing, checks: latest, turn: full ? turn : turn + 1, at: new Date().toISOString() }), { mode: 0o600 });
-    await rename(`${stateFile}.tmp`, stateFile);
+  const now = new Date().toISOString();
+  const next = evaluateAlerts(previous, results, checks, now);
+  // Persist state before sending APNs alerts so a disk/ENOSPC failure cannot resend the same alert every five minutes.
+  await mkdir(join(homedir(), '.config', 'newswire'), { recursive: true, mode: 0o700 });
+  const temporary = `${stateFile}.tmp`;
+  await writeFile(temporary, JSON.stringify({
+    failing: next.failing,
+    alerted: noAlert ? [] : next.alerted,
+    checks: next.checks,
+    turn: full ? turn : turn + 1,
+    at: now,
+  }), { mode: 0o600 });
+  try { await rename(temporary, stateFile); }
+  catch (error) { await unlink(temporary).catch(() => {}); throw error; }
+  if (!noAlert && next.notification) {
+    await alert(next.notification.title, next.notification.body).catch(error => console.error(`alert failed: ${error.message}`));
   }
   if (failed.length) process.exitCode = 1;
 }

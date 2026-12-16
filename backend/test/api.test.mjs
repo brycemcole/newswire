@@ -128,8 +128,7 @@ test('strict validation and bounded requests do not insert', async () => {
   assert.equal((await post({ ...base, body: 'x'.repeat(140000) })).status, 413);
   assert.equal((await request(`/v1/ingest?body=${'x'.repeat(8000)}`, 'writer')).status, 413);
   for (const query of ['limit=0', 'limit=101', 'limit=1&limit=2', 'cursor=bad', 'category=no', 'priority=no', 'q=', 'token=writer']) assert.equal((await request(`/v1/stories?${query}`)).status, 400);
-  const db = await mf.getD1Database('DB');
-  assert.equal((await db.prepare('SELECT count(*) AS n FROM stories').first()).n, 0);
+  assert.deepEqual((await (await request('/v1/stories')).json()).stories, []);
 });
 
 test('atomic concurrent dedup on both unique keys and normalized URLs', async () => {
@@ -146,8 +145,9 @@ test('atomic concurrent dedup on both unique keys and normalized URLs', async ()
   assert.equal(urls.filter(r => r.status === 201).length, 1);
   const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => post({ ...base, external_id: 'shared-id', url: `https://example.com/distinct-${i}` })));
   assert.equal(ids.filter(r => r.status === 201).length, 1);
-  const db = await mf.getD1Database('DB');
-  assert.equal((await db.prepare('SELECT count(*) AS n FROM stories').first()).n, 3);
+  const feed = await (await request('/v1/stories')).json();
+  assert.equal(feed.stories.length, 3);
+  assert.equal(new Set(feed.stories.map(story => story.id)).size, 3);
 });
 
 test('GET ingestion, detail, filters, literal SQL search, routes and headers', async () => {
@@ -241,6 +241,9 @@ test('data layer: tool catalog, wire full-text search, retraction filter and MCP
   assert.equal(found.sections[0].rows.length, 1);
   assert.equal(found.sections[0].rows[0].story, created.story.id);
   assert.match(found.text, /Powell signals patience/);
+  const quoted = await (await request('/v1/data/wire/search?q=' + encodeURIComponent('Powell "rate" OR cuts!'))).json();
+  assert.deepEqual(quoted.sections[0].rows.map(row => row.story), [created.story.id]);
+  assert.equal((await request('/v1/data/wire/search?q=a%20%3F')).status, 400);
   assert.match(found.as_of, /^\d{4}-/);
   assert.equal((await (await request('/v1/data/wire/search?q=inflat')).json()).sections[0].rows.length, 1);
   assert.equal((await request('/v1/data/wire/search')).status, 400);

@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { readFile, rm } from 'node:fs/promises';
-import { day, marketSession, money, signed } from '../../scripts/monitor/fetch.mjs';
+import { after, test } from 'node:test';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { day, marketSession } from '../../scripts/monitor/fetch.mjs';
 
-const statePath = new URL('./monitor-state.tmp.json', import.meta.url).pathname;
+const directory = await mkdtemp(join(tmpdir(), 'newswire-monitor-'));
+const statePath = join(directory, 'state.json');
+after(() => rm(directory, { recursive: true, force: true }));
 process.env.NEWSWIRE_MONITOR_STATE = statePath;
-const { load, save } = await import('../../scripts/monitor/state.mjs');
-
-test('signed and money format for headlines', () => {
-  assert.equal(signed(1.234, 2), '+1.23');
-  assert.equal(signed(-1.235, 1), '-1.2');
-  assert.equal(money(7718.6), '7,719');
-  assert.equal(money(14.53), '14.53');
-});
+const { load, save, mergeSave } = await import('../../scripts/monitor/state.mjs');
 
 test('market session buckets follow New York hours', () => {
   const at = iso => marketSession(Date.parse(iso));
@@ -36,9 +33,15 @@ test('state round-trips and drops entries older than three weeks', async () => {
   await save({ keep: { at: recent, rule: 'markets' }, drop: { at: stale, rule: 'markets' } });
   const loaded = await load();
   assert.deepEqual(Object.keys(loaded), ['keep']);
-  const mode = (await readFile(statePath, 'utf8')).length > 0;
-  assert.ok(mode);
-  await rm(statePath, { force: true });
+  await Promise.all([
+    mergeSave({ first: { at: recent, rule: 'markets' } }),
+    mergeSave({ second: { at: recent, rule: 'rates' } }),
+  ]);
+  assert.deepEqual(await load(), {
+    keep: { at: recent, rule: 'markets' },
+    first: { at: recent, rule: 'markets' },
+    second: { at: recent, rule: 'rates' },
+  });
 });
 
 test('missing state file loads as empty', async () => {
@@ -61,27 +64,46 @@ test('digest summarize counts only fresh published events and skips digests', as
   assert.deepEqual(summarize({}, now), { total: 0, counts: [], latest: null });
 });
 
-test('House filing dates parse in either day-first or month-first order', async () => {
-  const source = await readFile(new URL('../../scripts/monitor/rules/congress.mjs', import.meta.url), 'utf8');
-  const body = /function parseFilingDate\(value\) \{([\s\S]*?)\n\}/.exec(source)[1];
-  const parseFilingDate = new Function('value', body);
-  assert.equal(new Date(parseFilingDate('8/21/2026')).toISOString().slice(0, 10), '2026-08-21');
-  assert.equal(new Date(parseFilingDate('21/8/2026')).toISOString().slice(0, 10), '2026-08-21');
-  assert.equal(new Date(parseFilingDate('7/6/2026')).toISOString().slice(0, 10), '2026-07-06');
-  assert.ok(Number.isNaN(parseFilingDate('not-a-date')));
+test('House monitor emits fresh disclosures with the original filing date and document link', async t => {
+  const { run } = await import('../../scripts/monitor/rules/congress.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-08-22T12:00:00Z') });
+  const zip = await readFile(new URL('./fixtures/house-disclosures.zip', import.meta.url));
+  let healthy = false;
+  t.mock.method(globalThis, 'fetch', async () => healthy ? new Response(zip) : new Response(null, { status: 503 }));
+  const interrupted = await run();
+  assert.deepEqual(interrupted.events, []);
+  assert.match(interrupted.failures.join(' '), /503/);
+  healthy = true;
+  const { events, failures } = await run();
+  assert.deepEqual(failures, []);
+  assert.deepEqual(events.map(event => [event.url.split('/').at(-1), event.published_at]), [
+    ['iso-us.pdf', '2026-08-21T12:00:00.000Z'],
+    ['iso-eu.pdf', '2026-08-21T12:00:00.000Z'],
+  ]);
 });
 
-test('Form 4 transaction totals sum by code and price', async () => {
-  const source = await readFile(new URL('../../scripts/monitor/rules/insiders.mjs', import.meta.url), 'utf8');
-  const helpers = /function field[\s\S]*?\n\}\n\nfunction role/.exec(source)[0].replace(/\nfunction role$/, '');
-  const totalsFn = /function transactions\(xml\) \{[\s\S]*?\n\}/.exec(source)[0];
-  const codes = "const codes = { P: { notable: true }, S: { notable: true }, A: { notable: false } };";
-  const build = shares => `<nonDerivativeTransaction><transactionCoding><transactionCode>S</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>${shares}</value></transactionShares><transactionPricePerShare><value>10</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>`;
-  const run = new Function(`${codes}\n${helpers}\n${totalsFn}\nreturn transactions;`)();
-  const totals = run(build(100) + build(50) + '<nonDerivativeHolding><transactionShares><value>999</value></transactionShares></nonDerivativeHolding>');
-  assert.equal(totals.get('S').shares, 150);
-  assert.equal(totals.get('S').value, 1500);
-  assert.equal(totals.size, 1);
+test('Form 4 monitor publishes the combined sale and excludes grants and holdings', async t => {
+  const { run } = await import('../../scripts/monitor/rules/insiders.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-08-22T12:00:00Z') });
+  const transaction = (code, shares) => `<nonDerivativeTransaction><transactionCode>${code}</transactionCode>
+    <transactionShares><value>${shares}</value></transactionShares>
+    <transactionPricePerShare><value>20</value></transactionPricePerShare></nonDerivativeTransaction>`;
+  const xml = '<rptOwnerName>Alex Lee</rptOwnerName>' + transaction('S', 60000) + transaction('S', 50000)
+    + transaction('A', 300000) + '<nonDerivativeHolding><transactionShares>999999</transactionShares></nonDerivativeHolding>';
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/form4.xml')) return new Response(xml);
+    const recent = url.endsWith('CIK0000320193.json') ? {
+      form: ['4'], filingDate: ['2026-08-21'], accessionNumber: ['fixture-1'], primaryDocument: ['form4.xml'],
+    } : { form: [] };
+    return Response.json({ filings: { recent } });
+  });
+  const { events, failures } = await run();
+  assert.deepEqual(failures, []);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].title, 'Apple insider Alex Lee sells $2,200,000 of stock');
+  assert.match(events[0].summary, /110,000 shares/);
+  assert.deepEqual(events[0].tickers, ['AAPL']);
+  assert.equal(events[0].published_at, '2026-08-21T12:00:00.000Z');
 });
 
 test('shipping flags chokepoint transit shifts against the prior 30 days', async () => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { build } from 'esbuild';
-import { canonicalUrl, dedupeCandidates, exactDuplicate, nearIdentical } from '../../scripts/monitor/headline-dedupe.mjs';
+import { canonicalUrl, dedupeCandidates, duplicateMatches, exactDuplicate, nearIdentical } from '../../scripts/monitor/headline-dedupe.mjs';
 import { prefiltered } from '../../scripts/monitor/rules/headlines.mjs';
 
 const { calculatePulse } = await import(`data:text/javascript,${encodeURIComponent((await build({ entryPoints: ['src/market-pulse.ts'], bundle: true, format: 'esm', write: false })).outputFiles[0].text)}`);
@@ -63,4 +63,23 @@ test('independent outlets corroborate an unconfirmed report up to, never beyond,
   assert.ok(three.score >= confirmed);
   assert.equal(calculatePulse(Array.from({ length: 12 }, (_, i) => story(`s${i}`, `Outlet ${i}`)), cutoff).score, confirmed);
   assert.equal(three.factors.find(f => f.evidence.length).evidence[0].independent_sources, 3);
+});
+
+test('financial boilerplate words do not match unrelated earnings or dividend stories', () => {
+  const published = [
+    item('s1', 'Ooma Non-GAAP EPS of $0.36 beats by $0.02, revenue of $86.1M beats'),
+    item('s2', 'PCM Fund declares $0.0642 quarterly dividend per share'),
+  ];
+  assert.equal(duplicateMatches(item('c1', 'Trip.com Non-GAAP EPS of $1.32 beats by $0.09, revenue of $2.9B beats'), published).length, 0);
+  assert.equal(duplicateMatches(item('c2', 'Mastercard raises quarterly dividend by 14.9% to $1.00/share'), published).length, 0);
+});
+
+test('reworded headlines sharing one entity and summary overlap still trigger semantic dedupe', () => {
+  const published = [
+    item('p1', 'Powell signals pause on borrowing costs', { summary: 'Federal Reserve Chair Jerome Powell indicated policymakers will hold interest rates steady at the next meeting.' }),
+  ];
+  const candidate = item('c1', 'Jerome Powell holds firm as central bank weighs next move', { summary: 'The Federal Reserve is expected to hold interest rates steady.' });
+  const matches = duplicateMatches(candidate, published);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].story.key, 'p1');
 });

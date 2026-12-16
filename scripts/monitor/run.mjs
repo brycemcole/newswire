@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
-import { notify, wake } from './apns.mjs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { freshForAlert, notify, wake } from './apns.mjs';
 import { syncCalendar } from './calendar.mjs';
-import { publish, recent } from './publish.mjs';
-import { alertCadenceOpen, importance, pickAlert, reviewAlerts } from './alert-review.mjs';
+import { withFileLock } from './evidence-store.mjs';
+import { publish, recent, recordPublished } from './publish.mjs';
+import { alertCadenceOpen, importance, minimumImportance, pickAlert, reviewAlerts, sameAlertEvent } from './alert-review.mjs';
 import { classifierIdentity, classifierUsage } from './jev.mjs';
 import { classifyImpacts } from './impacts.mjs';
-import { load, save, statePath } from './state.mjs';
+import { load, mergeSave, statePath } from './state.mjs';
 import * as crypto from './rules/crypto.mjs';
 import * as congress from './rules/congress.mjs';
 import * as contracts from './rules/contracts.mjs';
@@ -34,6 +37,9 @@ const cooldown = { markets: 6, volatility: 12, rates: 12, equities: 12, crypto: 
 const dryRun = process.argv.includes('--dry-run');
 const seed = process.argv.includes('--seed');
 const only = process.argv.find(argument => argument.startsWith('--only='))?.slice(7).split(',');
+const exclude = process.argv.find(argument => argument.startsWith('--exclude='))?.slice(10).split(',');
+const tier = process.argv.find(argument => argument.startsWith('--tier='))?.slice(7);
+const noImpacts = process.argv.includes('--no-impacts');
 const limit = Number(process.argv.find(argument => argument.startsWith('--limit='))?.slice(8) ?? 8);
 const lookbackArg = process.argv.find(argument => argument.startsWith('--backfill-hours='));
 const lookbackHours = lookbackArg === undefined ? undefined : Number(lookbackArg.slice(17));
@@ -45,81 +51,97 @@ function externalId(key) {
 }
 
 const calendarSync = dryRun || seed || only ? Promise.resolve([]) : syncCalendar().catch(error => ["calendar: " + error.message]);
-const selected = only ? rules.filter(rule => only.includes(rule.id)) : rules;
-const settled = await Promise.allSettled(selected.map(rule => rule.id === 'headlines' ? rule.run({ lookbackHours }) : rule.run()));
-const state = await load();
-const failures = [];
-const candidates = [];
+const selected = (only ? rules.filter(rule => only.includes(rule.id)) : rules).filter(rule => !exclude?.includes(rule.id));
+const lockHeadlines = !dryRun && !seed && selected.some(rule => rule.id === 'headlines');
+const headlinesLock = join(homedir(), '.config', 'newswire', 'headlines-publish.lock');
+const withOptionalLock = action => (lockHeadlines ? withFileLock(headlinesLock, action, { timeoutMs: 90000 }) : action());
 
-settled.forEach((entry, index) => {
-  const rule = selected[index];
-  if (entry.status === 'rejected') {
-    failures.push(`${rule.id}: ${entry.reason?.message ?? entry.reason}`);
-    return;
+const { failures, candidates, fresh, published, alerts, proposed, review, stale } = await withOptionalLock(async () => {
+  const settled = await Promise.allSettled(selected.map(rule => rule.id === 'headlines' ? rule.run({ lookbackHours, tier }) : rule.run()));
+  const state = await load();
+  const failures = [];
+  const candidates = [];
+
+  settled.forEach((entry, index) => {
+    const rule = selected[index];
+    if (entry.status === 'rejected') {
+      failures.push(`${rule.id}: ${entry.reason?.message ?? entry.reason}`);
+      return;
+    }
+    failures.push(...(entry.value.failures ?? []));
+    for (const event of entry.value.events ?? []) candidates.push({ ...event, rule: rule.id });
+  });
+
+  const now = Date.now();
+  const fresh = candidates.filter(event => {
+    const previous = state[event.key];
+    if (!previous) return true;
+    const hours = cooldown[event.rule];
+    return hours ? now - Date.parse(previous.at) >= hours * 3600000 : false;
+  });
+
+  const rank = { breaking: 0, urgent: 1, normal: 2 };
+  fresh.sort((a, b) => rank[a.priority] - rank[b.priority]);
+  const batch = fresh.slice(0, limit);
+
+  const published = [];
+  const stateUpdates = {};
+  for (const event of seed ? [] : batch) {
+    const story = {
+      external_id: externalId(event.key),
+      title: event.title.slice(0, 300),
+      summary: event.summary.slice(0, 2000),
+      body: (event.body ?? '').slice(0, 20000),
+      source: event.source.slice(0, 100),
+      url: event.url,
+      image_url: event.image_url ?? '',
+      published_at: event.published_at ?? new Date().toISOString(),
+      category: event.category,
+      priority: event.priority,
+      tickers: event.tickers ?? [],
+      tags: [...new Set(event.tags ?? [])].slice(0, 20),
+      agent: 'newswire-monitor',
+    };
+    if (dryRun) {
+      published.push({ ...event, story, result: 'dry-run' });
+      continue;
+    }
+    try {
+      const result = await publish(story);
+      const savedStory = { ...story, id: result.id };
+      stateUpdates[event.key] = state[event.key] = { at: new Date().toISOString(), rule: event.rule };
+      published.push({ ...event, story: savedStory, result: result.duplicate ? 'duplicate' : 'new' });
+      if (!result.duplicate) await recordPublished(savedStory).catch(error => failures.push(`mirror ${event.key}: ${error.message}`));
+    } catch (error) {
+      failures.push(`publish ${event.key}: ${error.message}`);
+    }
   }
-  failures.push(...(entry.value.failures ?? []));
-  for (const event of entry.value.events ?? []) candidates.push({ ...event, rule: rule.id });
+
+  const latestState = dryRun ? state : await load();
+  const lastAlert = latestState['alert:last'] ?? state['alert:last'];
+  // "new" only means the wire had not stored it; a story first seen today can describe yesterday.
+  const stale = !noNotify ? published.filter(entry => entry.result === 'new' && importance(entry.story) >= minimumImportance && !freshForAlert(entry.story)).map(entry => entry.story) : [];
+  const proposed = !noNotify ? published.filter(entry => {
+    const score = importance(entry.story);
+    return entry.result === 'new' && score >= minimumImportance && freshForAlert(entry.story) && alertCadenceOpen(lastAlert, Date.now(), score) && !sameAlertEvent(entry.story, lastAlert);
+  }).map(entry => entry.story) : [];
+  const review = proposed.length ? await reviewAlerts(proposed, await recent(6).catch(() => [])) : { approved: [], held: [], failures: [] };
+  failures.push(...review.failures);
+  const chosen = pickAlert(review.approved.filter(story => freshForAlert(story)), lastAlert);
+  const alerts = chosen ? [chosen] : [];
+  failures.push(...await notify(alerts).catch(error => [`notify: ${error.message}`]));
+  if (chosen && !dryRun) stateUpdates['alert:last'] = state['alert:last'] = { at: new Date().toISOString(), importance: importance(chosen), title: chosen.title };
+  if (!noNotify && !alerts.length && published.some(entry => entry.result === 'new')) failures.push(...await wake().catch(error => [`wake: ${error.message}`]));
+
+  if (seed) for (const event of candidates) if (!state[event.key]) stateUpdates[event.key] = state[event.key] = { at: new Date().toISOString(), rule: event.rule };
+  if (!dryRun) await mergeSave(stateUpdates);
+  return { failures, candidates, fresh, published, alerts, proposed, review, stale };
 });
-
-const now = Date.now();
-const fresh = candidates.filter(event => {
-  const previous = state[event.key];
-  if (!previous) return true;
-  const hours = cooldown[event.rule];
-  return hours ? now - Date.parse(previous.at) >= hours * 3600000 : false;
-});
-
-const rank = { breaking: 0, urgent: 1, normal: 2 };
-fresh.sort((a, b) => rank[a.priority] - rank[b.priority]);
-const batch = fresh.slice(0, limit);
-
-const published = [];
-for (const event of seed ? [] : batch) {
-  const story = {
-    external_id: externalId(event.key),
-    title: event.title.slice(0, 300),
-    summary: event.summary.slice(0, 2000),
-    body: (event.body ?? '').slice(0, 20000),
-    source: event.source.slice(0, 100),
-    url: event.url,
-    image_url: event.image_url ?? '',
-    published_at: event.published_at ?? new Date().toISOString(),
-    category: event.category,
-    priority: event.priority,
-    tickers: event.tickers ?? [],
-    tags: [...new Set(event.tags ?? [])].slice(0, 20),
-    agent: 'newswire-monitor',
-  };
-  if (dryRun) {
-    published.push({ ...event, story, result: 'dry-run' });
-    continue;
-  }
-  try {
-    const result = await publish(story);
-    state[event.key] = { at: new Date().toISOString(), rule: event.rule };
-    published.push({ ...event, story: { ...story, id: result.id }, result: result.duplicate ? 'duplicate' : 'new' });
-  } catch (error) {
-    failures.push(`publish ${event.key}: ${error.message}`);
-  }
-}
-
-const cadenceOpen = !noNotify && alertCadenceOpen(state['alert:last']);
-const proposed = cadenceOpen ? published.filter(entry => entry.result === 'new' && importance(entry.story) >= 8).map(entry => entry.story) : [];
-const review = proposed.length ? await reviewAlerts(proposed, await recent(6).catch(() => [])) : { approved: [], held: [], failures: [] };
-failures.push(...review.failures);
-const chosen = pickAlert(review.approved, state['alert:last']);
-const alerts = chosen ? [chosen] : [];
-failures.push(...await notify(alerts).catch(error => [`notify: ${error.message}`]));
-if (chosen && !dryRun) state['alert:last'] = { at: new Date().toISOString(), importance: importance(chosen) };
-if (!noNotify && !alerts.length && published.some(entry => entry.result === 'new')) failures.push(...await wake().catch(error => [`wake: ${error.message}`]));
-
-if (seed) for (const event of candidates) state[event.key] ??= { at: new Date().toISOString(), rule: event.rule };
-if (!dryRun) await save(state);
 
 failures.push(...await calendarSync);
 
 // Market-impact reads run after publishing so they never delay a story.
-const impacts = dryRun || seed || lookbackArg !== undefined || (only && !only.includes('headlines')) ? null
+const impacts = dryRun || seed || noImpacts || lookbackArg !== undefined || (only && !only.includes('headlines')) ? null
   : await classifyImpacts().catch(error => ({ failures: [`impacts: ${error.message}`] }));
 failures.push(...(impacts?.failures ?? []));
 
@@ -131,7 +153,7 @@ const report = {
   impacts: impacts && { calls: impacts.calls, moving: impacts.moving, posted: impacts.posted, backlog: impacts.backlog },
   backfill_hours: lookbackHours ?? null,
   notifications: noNotify ? 'suppressed' : 'normal',
-  alerts: { proposed: proposed.length, sent: alerts.length, held: review.held.map(({ story, draft }) => ({ title: story.title, draft })) },
+  alerts: { proposed: proposed.length, sent: alerts.length, held: review.held.map(({ story, draft }) => ({ title: story.title, draft })), too_old: stale.map(story => ({ title: story.title, source_published_at: story.published_at })) },
   candidates: candidates.length,
   fresh: fresh.length,
   published: published.filter(entry => entry.result === 'new').length,

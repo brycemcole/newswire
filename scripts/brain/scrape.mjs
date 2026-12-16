@@ -1,8 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { token } from '../monitor/publish.mjs';
-import { notify, wake } from '../monitor/apns.mjs';
+import { freshForAlert, notify, wake } from '../monitor/apns.mjs';
 import { complete } from '../ai/completion.mjs';
 import { model as freeModel } from '../ai/deepseek.mjs';
 
@@ -93,10 +93,10 @@ async function local(messages, maxTokens) {
 
 const ai = async (model, system, user, maxTokens) => {
   const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
-  if (model === freeModel) return parseJSON((await complete({ model, messages, max_tokens: maxTokens })).choices[0].message.content);
   if (localAI) {
-    try { return parseJSON(await local(messages, maxTokens)); } catch (error) { console.warn(`brain: ${error.message}; falling back to Workers AI`); }
+    try { return parseJSON(await local(messages, maxTokens)); } catch (error) { console.warn(`brain: ${error.message}; falling back to default AI`); }
   }
+  if (model === freeModel) return parseJSON((await complete({ model, messages, max_tokens: maxTokens })).choices[0].message.content);
   return parseJSON((await api('/v1/brain/ai', { model, messages, max_tokens: maxTokens }, 180000)).text);
 };
 
@@ -127,7 +127,7 @@ async function hackerNews() {
   return hits.filter(hit => hit.title && (hit.points ?? 0) >= 150).map(hit => {
     const discussion = `https://news.ycombinator.com/item?id=${hit.objectID}`;
     const url = hit.url || discussion;
-    return { key: `hn:${hit.objectID}`, kind: 'link', title: hit.title, abstract: '', url, source: new URL(url).hostname.replace(/^www\./, ''), discussion, boost: Math.min(1.5, hit.points / 500), note: `${hit.points} points on Hacker News` };
+    return { key: `hn:${hit.objectID}`, kind: 'link', title: hit.title, abstract: '', url, source: new URL(url).hostname.replace(/^www\./, ''), discussion, boost: Math.min(1.5, hit.points / 500), note: `${hit.points} points on Hacker News`, published_at: hit.created_at };
   });
 }
 
@@ -161,7 +161,7 @@ export function parseFeed(xml, { key, source, kind = 'news', limit = 20, maxAgeH
     const dateText = feedValue(entry, 'pubDate') || feedValue(entry, 'published') || feedValue(entry, 'updated');
     const published = Date.parse(dateText);
     if (!title || !/^https?:\/\//.test(url) || (Number.isFinite(published) && published < cutoff)) return [];
-    return [{ key: `${key}:${url}`, kind, title, abstract: description, url, source, boost: Math.max(0, 0.35 - index * 0.02), note: dateText ? `Published ${dateText}` : `From ${source}` }];
+    return [{ key: `${key}:${url}`, kind, title, abstract: description, url, source, boost: Math.max(0, 0.35 - index * 0.02), note: dateText ? `Published ${dateText}` : `From ${source}`, ...(Number.isFinite(published) ? { published_at: new Date(published).toISOString() } : {}) }];
   }).slice(0, limit);
 }
 
@@ -413,7 +413,8 @@ async function saveState(state) {
   await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
   const temporary = `${stateFile}.${process.pid}.tmp`;
   await writeFile(temporary, `${JSON.stringify({ seen, pending, written }, null, 1)}\n`, { mode: 0o600 });
-  await rename(temporary, stateFile);
+  try { await rename(temporary, stateFile); }
+  catch (error) { await unlink(temporary).catch(() => {}); throw error; }
 }
 
 async function main() {
@@ -443,7 +444,7 @@ async function main() {
   for (const item of chosen) {
     try {
       const post = await write(item);
-      if (post) { posts.push(post); state.written.push(now); }
+      if (post) { posts.push({ ...post, item }); state.written.push(now); }
       state.pending = state.pending.filter(pending => pending.key !== item.key);
     } catch (error) {
       item.attempts = (item.attempts ?? 0) + 1;
@@ -453,13 +454,16 @@ async function main() {
   let result = { inserted: 0, duplicates: 0 };
   if (dryRun) for (const post of posts) console.log(JSON.stringify({ title: post.title, priority: post.priority, category: post.category, url: post.source_url, content: post.content }, null, 1));
   else {
-    const routine = posts.filter(post => post.priority < 8);
+    const routine = posts.filter(post => post.priority < 8).map(({ item, ...post }) => post);
     if (routine.length) result = await api('/v1/brain/posts', { posts: routine });
     const alerts = [];
-    for (const post of posts.filter(post => post.priority >= 8)) {
+    for (const { item, ...post } of posts.filter(post => post.priority >= 8)) {
       const single = await api('/v1/brain/posts', { posts: [post] });
       result = { inserted: result.inserted + single.inserted, duplicates: result.duplicates + single.duplicates };
-      if (single.inserted) alerts.push({ title: post.title, source: post.source || 'Brain', url: post.source_url, priority: post.priority >= 10 ? 'breaking' : 'urgent', feed: 'brain' });
+      // Queued items can wait hours; push only when both the source date (if the feed gave one) and first sighting are recent.
+      const recent = freshForAlert({ published_at: item.published_at ?? item.at }) && freshForAlert({ published_at: item.at });
+      if (single.inserted && !recent) console.log(`brain: kept ${post.title} in the feed without an alert; source ${item.published_at ?? 'undated'}, first seen ${item.at}`);
+      if (single.inserted && recent) alerts.push({ title: post.title, source: post.source || 'Brain', url: post.source_url, priority: post.priority >= 10 ? 'breaking' : 'urgent', feed: 'brain' });
     }
     failures.push(...await notify(alerts).catch(error => [`notify: ${error.message}`]));
     if (!alerts.length && result.inserted) failures.push(...await wake().catch(error => [`wake: ${error.message}`]));

@@ -1,15 +1,32 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { breadth, composeBody, parsePercent, themeFor, themes } from './expert.mjs';
+import { breadth, composeBody, snapshot, themeFor, themes } from './expert.mjs';
 
 const now = Date.parse('2026-10-22T20:00:00Z');
 const row = (symbol, day, month, ytd, extra = {}) => ({ symbol, name: symbol, price: '100.00', day, month, ytd, quoted_at: '2026-10-22T19:59:00.000Z', stale: false, ...extra });
 
-test('parsePercent reads signed tool percentages and rejects other text', () => {
-  assert.equal(parsePercent('−7.5%'), -7.5);
-  assert.equal(parsePercent('+137%'), 137);
-  assert.equal(parsePercent('n/a'), null);
+test('research snapshots preserve signed returns, a missing baseline and the quote observation time', async t => {
+  const original = process.env.NEWSWIRE_WRITER_TOKEN;
+  process.env.NEWSWIRE_WRITER_TOKEN = 'fixture-only';
+  t.after(() => {
+    if (original === undefined) delete process.env.NEWSWIRE_WRITER_TOKEN;
+    else process.env.NEWSWIRE_WRITER_TOKEN = original;
+  });
+  const observed = '2026-10-22T19:59:00.000Z';
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/quote')) return Response.json({ sections: [{ rows: [
+      { symbol: 'AMD', label: 'AMD', value: '100.00', change: 0, date: observed },
+    ] }] });
+    assert.equal(url.pathname, '/v1/data/tool/stock_history');
+    const value = url.searchParams.get('symbol') === 'AMD'
+      ? (url.searchParams.get('period') === '1mo' ? '−7.5%' : '+137%') : 'n/a';
+    return Response.json({ sections: [{ rows: [{ label: 'Period price return', value }] }] });
+  });
+  const [amd, missing] = await snapshot(['AMD', 'X'], { now });
+  assert.deepEqual([amd.day, amd.month, amd.ytd, amd.quoted_at, amd.stale], [0, -7.5, 137, observed, false]);
+  assert.deepEqual([missing.day, missing.month, missing.ytd, missing.quoted_at, missing.stale], [null, null, null, null, true]);
 });
 
 test('breadth counts only current quotes but keeps every name in period medians', () => {
