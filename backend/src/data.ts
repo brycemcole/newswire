@@ -597,6 +597,27 @@ const portWatch = async () => {
   return (data.features ?? []).map(f => f.attributes);
 };
 
+const memoryCache = new Map<string, { expires: number; value?: unknown; promise?: Promise<unknown> }>();
+async function cachedMemoryAndEdge<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const entry = memoryCache.get(key);
+  if (entry?.value !== undefined && entry.expires > now) return entry.value as T;
+  if (entry?.promise) return entry.promise as Promise<T>;
+  const promise = cached<T>(key, ttl, load).then(value => {
+    if (memoryCache.size >= 32) {
+      const oldest = memoryCache.keys().next().value;
+      if (oldest) memoryCache.delete(oldest);
+    }
+    memoryCache.set(key, { expires: Date.now() + ttl * 1000, value });
+    return value;
+  }, err => {
+    memoryCache.delete(key);
+    throw err;
+  });
+  memoryCache.set(key, { expires: now + ttl * 1000, promise });
+  return promise;
+}
+
 // Tools
 
 export const economicSeriesIDs = [...new Set([...specs.keys(), ...measures.map(([, m]) => m.series)])];
@@ -1563,6 +1584,271 @@ const tools: Tool[] = [
           changeSection('Reduced positions', groups.reduced, reduced.length, 'REDUCED'), exitedSection(), { title: 'Recent filings', rows: filingRows },
           { title: 'Historical quarters', rows: historyRows },
         ] };
+    },
+  },
+  {
+    name: 'institutional_activity', path: 'sec/institutional-activity', description: 'Aggregated quarter-over-quarter SEC Form 13F buys and sells across active institutional managers (or a supplied list of manager CIKs). Shows which stocks were initiated, added, reduced or exited, by whom, and reported dollar size. 13F filings are delayed quarter-end snapshots, not same-day trades.',
+    params: {
+      side: { type: 'string', description: 'Direction: buying or selling', enum: ['buying', 'selling'] },
+      managers: { type: 'string', description: 'Optional comma-separated SEC CIKs (up to 15). Defaults to 10 notable active 13F managers.' },
+    },
+    async run(args) {
+      const side = pick(args.side, 'side', ['buying', 'selling'], 'buying');
+      const defaultManagers: { cik: string; short: string; name: string }[] = [
+        { cik: '0001067983', short: 'Berkshire', name: 'Berkshire Hathaway' },
+        { cik: '0001536411', short: 'Duquesne', name: 'Duquesne Family Office' },
+        { cik: '0001135730', short: 'Coatue', name: 'Coatue Management' },
+        { cik: '0001656456', short: 'Appaloosa', name: 'Appaloosa' },
+        { cik: '0001167483', short: 'Tiger Global', name: 'Tiger Global' },
+        { cik: '0001040273', short: 'Third Point', name: 'Third Point' },
+        { cik: '0001103804', short: 'Viking Global', name: 'Viking Global' },
+        { cik: '0001061165', short: 'Lone Pine', name: 'Lone Pine Capital' },
+        { cik: '0001061768', short: 'Baupost', name: 'Baupost Group' },
+        { cik: '0001336528', short: 'Pershing Sq.', name: 'Pershing Square' },
+      ];
+      const knownByCik = new Map(defaultManagers.map(m => [m.cik, m]));
+      const rawManagers = text(args.managers, 'managers', 240);
+      const requestedCiks = rawManagers
+        ? [...new Set(rawManagers.split(',').map(s => s.trim()).filter(s => /^\d{1,10}$/.test(s)).map(s => s.padStart(10, '0')))].slice(0, 15)
+        : defaultManagers.map(m => m.cik);
+      if (!requestedCiks.length) throw new DataError(400, 'Provide valid numeric SEC CIKs');
+
+      const cleanManagerName = (raw: string, cik: string): { short: string; full: string } => {
+        const known = knownByCik.get(cik);
+        if (known) return { short: known.short, full: known.name };
+        const cleaned = raw
+          .replace(/\/[A-Z]{2}\/?$/i, '')
+          .replace(/\b(?:L\.?P\.?|LLC|INC\.?|CORP\.?|LTD\.?|CO\.?)\b/gi, '')
+          .replace(/[,\s]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const titled = cleaned === cleaned.toUpperCase()
+          ? cleaned.toLowerCase().replace(/\b\w/g, ch => ch.toUpperCase())
+          : cleaned;
+        const full = titled || `SEC filer ${cik}`;
+        const short = full.replace(/\b(?:Capital|Management|Partners|Advisors|Advisers|Group|Holdings|Investments|Investors|Asset|Global|Family Office)\b/gi, '').replace(/\s+/g, ' ').trim();
+        return { short: short.length >= 3 ? short : full, full };
+      };
+      const quarterOf = (period: string) => {
+        const [y, m] = period.split('-').map(Number);
+        if (!y || !m) return period;
+        return `Q${Math.ceil(m / 3)} ${y}`;
+      };
+
+      type Move = {
+        cik: string;
+        managerShort: string;
+        managerFull: string;
+        period: string;
+        filed: string;
+        action: 'new' | 'increased' | 'reduced' | 'exited';
+        dollars: number;
+        percent: number;
+        holding: ThirteenFRow;
+      };
+      type CohortSummary = {
+        requested: number;
+        included: { cik: string; name: string; short: string; period: string; filed: string; buys: number; sells: number }[];
+        stale: { cik: string; name: string; period: string }[];
+        failed: number;
+        latestPeriod: string;
+        buying: AggregateStock[];
+        selling: AggregateStock[];
+      };
+      type AggregateStock = {
+        symbol: string;
+        issuer: string;
+        totalDollars: number;
+        managerCount: number;
+        newOrExitedCount: number;
+        latestPeriod: string;
+        moves: { cik: string; short: string; full: string; action: 'new' | 'increased' | 'reduced' | 'exited'; dollars: number; percent: number; period: string }[];
+      };
+
+      const cacheKey = `sec/institutional-activity/v1/${[...requestedCiks].sort().join(',')}`;
+      const cohort = await cachedMemoryAndEdge<CohortSummary>(cacheKey, 3600, async () => {
+        const issuerSymbols = await secIssuerSymbols();
+        const results = await mapLimited(requestedCiks, async managerCIK => {
+          try {
+            const profile = await submissions(managerCIK);
+            const allFilings = await historical13FFilings(profile);
+            if (allFilings.length < 2) return { status: 'failed' as const, cik: managerCIK };
+            const [latestFiling, priorFiling] = allFilings;
+            const names = cleanManagerName(profile.name ?? `SEC filer ${managerCIK}`, managerCIK);
+            return { status: 'ok' as const, cik: managerCIK, names, latestFiling, priorFiling };
+          } catch {
+            return { status: 'failed' as const, cik: managerCIK };
+          }
+        }, 3);
+
+        const okProfiles = results.filter((r): r is Extract<typeof r, { status: 'ok' }> => r.status === 'ok');
+        const failedCount = results.length - okProfiles.length;
+        if (!okProfiles.length) throw new DataError(502, 'SEC Form 13F filings are temporarily unavailable');
+
+        const latestPeriodMs = Math.max(...okProfiles.map(p => Date.parse(p.latestFiling.period) || 0));
+        const latestPeriod = okProfiles.find(p => (Date.parse(p.latestFiling.period) || 0) === latestPeriodMs)!.latestFiling.period;
+        const staleCutoffMs = latestPeriodMs - 120 * day;
+
+        const freshProfiles = okProfiles.filter(p => (Date.parse(p.latestFiling.period) || 0) >= staleCutoffMs);
+        const staleProfiles = okProfiles.filter(p => (Date.parse(p.latestFiling.period) || 0) < staleCutoffMs);
+
+        const moves: Move[] = [];
+        const included: CohortSummary['included'] = [];
+        let snapshotFailures = 0;
+
+        await mapLimited(freshProfiles, async item => {
+          try {
+            const [current, previous] = await Promise.all([
+              filing13FSnapshot(item.cik, item.latestFiling),
+              filing13FSnapshot(item.cik, item.priorFiling),
+            ]);
+            let buys = 0, sells = 0;
+            for (const [cusip, holding] of current.rows) {
+              if (holding.unit !== 'SH') continue;
+              const old = previous.rows.get(cusip);
+              const delta = holding.shares - (old?.shares ?? 0);
+              const percent = old?.shares ? (delta / old.shares) * 100 : 100;
+              const dollars = holding.shares ? Math.abs(delta) * holding.value / holding.shares : 0;
+              if (!old) {
+                if (holding.value >= 1_000_000) {
+                  moves.push({ cik: item.cik, managerShort: item.names.short, managerFull: item.names.full, period: item.latestFiling.period, filed: item.latestFiling.date, action: 'new', dollars: holding.value, percent: 100, holding });
+                  buys++;
+                }
+              } else if (delta > 0 && percent >= 5 && dollars >= 5_000_000) {
+                moves.push({ cik: item.cik, managerShort: item.names.short, managerFull: item.names.full, period: item.latestFiling.period, filed: item.latestFiling.date, action: 'increased', dollars, percent, holding });
+                buys++;
+              } else if (delta < 0 && Math.abs(percent) >= 5 && dollars >= 5_000_000) {
+                moves.push({ cik: item.cik, managerShort: item.names.short, managerFull: item.names.full, period: item.latestFiling.period, filed: item.latestFiling.date, action: 'reduced', dollars, percent, holding });
+                sells++;
+              }
+            }
+            for (const [cusip, old] of previous.rows) {
+              if (old.unit !== 'SH' || current.rows.has(cusip)) continue;
+              if (old.value >= 1_000_000) {
+                moves.push({ cik: item.cik, managerShort: item.names.short, managerFull: item.names.full, period: item.latestFiling.period, filed: item.latestFiling.date, action: 'exited', dollars: old.value, percent: -100, holding: old });
+                sells++;
+              }
+            }
+            included.push({ cik: item.cik, name: item.names.full, short: item.names.short, period: item.latestFiling.period, filed: item.latestFiling.date, buys, sells });
+          } catch {
+            snapshotFailures++;
+          }
+        }, 3);
+
+        if (!included.length) throw new DataError(502, 'SEC Form 13F holdings tables are temporarily unavailable');
+
+        const nameSymbol = (holding: ThirteenFRow) => holding.unit !== 'SH' || /\b(?:tr|trust|etf|fund|funds|ser|series)\b/i.test(holding.issuer) ? undefined : issuerSymbols[issuerKey(holding.issuer)];
+        const unresolvedByCusip = new Map<string, { holding: ThirteenFRow; dollars: number }>();
+        for (const m of moves) {
+          if (nameSymbol(m.holding)) continue;
+          const prev = unresolvedByCusip.get(m.holding.cusip);
+          if (!prev) unresolvedByCusip.set(m.holding.cusip, { holding: m.holding, dollars: m.dollars });
+          else prev.dollars += m.dollars;
+        }
+        const topUnresolved = [...unresolvedByCusip.values()].sort((a, b) => b.dollars - a.dollars).slice(0, 50).map(x => x.holding);
+        const resolvedByCusip = topUnresolved.length ? await cusipSymbols(topUnresolved) : {};
+        const symbolOf = (holding: ThirteenFRow) => resolvedByCusip[holding.cusip] ?? nameSymbol(holding);
+
+        const aggregate = (direction: 'buying' | 'selling'): AggregateStock[] => {
+          const wanted = direction === 'buying' ? new Set(['new', 'increased']) : new Set(['reduced', 'exited']);
+          const bySymbol = new Map<string, { issuer: string; byManager: Map<string, AggregateStock['moves'][number]> }>();
+          for (const m of moves) {
+            if (!wanted.has(m.action)) continue;
+            const sym = symbolOf(m.holding);
+            if (!sym) continue;
+            let entry = bySymbol.get(sym);
+            if (!entry) {
+              entry = { issuer: m.holding.issuer, byManager: new Map() };
+              bySymbol.set(sym, entry);
+            }
+            const existing = entry.byManager.get(m.cik);
+            if (!existing || m.dollars > existing.dollars) {
+              entry.byManager.set(m.cik, { cik: m.cik, short: m.managerShort, full: m.managerFull, action: m.action, dollars: m.dollars, percent: m.percent, period: m.period });
+            }
+          }
+          const out: AggregateStock[] = [];
+          for (const [symbol, entry] of bySymbol) {
+            const list = [...entry.byManager.values()].sort((a, b) => b.dollars - a.dollars);
+            const totalDollars = list.reduce((sum, x) => sum + x.dollars, 0);
+            const newOrExitedCount = list.filter(x => x.action === 'new' || x.action === 'exited').length;
+            const newestPeriod = list.map(x => x.period).sort().at(-1) ?? latestPeriod;
+            out.push({ symbol, issuer: entry.issuer, totalDollars, managerCount: list.length, newOrExitedCount, latestPeriod: newestPeriod, moves: list });
+          }
+          out.sort((a, b) => b.managerCount - a.managerCount || b.totalDollars - a.totalDollars);
+          return out.slice(0, 40);
+        };
+
+        included.sort((a, b) => (b.buys + b.sells) - (a.buys + a.sells));
+        return {
+          requested: requestedCiks.length,
+          included,
+          stale: staleProfiles.map(p => ({ cik: p.cik, name: p.names.full, period: p.latestFiling.period })),
+          failed: failedCount + snapshotFailures,
+          latestPeriod,
+          buying: aggregate('buying'),
+          selling: aggregate('selling'),
+        };
+      });
+
+      const items = side === 'buying' ? cohort.buying : cohort.selling;
+      const sign = side === 'buying' ? '+' : '−';
+      const qLabel = quarterOf(cohort.latestPeriod);
+      const formatMoveTag = (m: AggregateStock['moves'][number]) => {
+        if (m.action === 'new') return `${m.short} (New ${money(m.dollars)})`;
+        if (m.action === 'exited') return `${m.short} (Exited ${money(m.dollars)})`;
+        return `${m.short} (${sign}${money(m.dollars)})`;
+      };
+      const toRow = (item: AggregateStock): Row => {
+        const who = item.moves.slice(0, 3).map(formatMoveTag).join(', ') + (item.moves.length > 3 ? ` +${item.moves.length - 3}` : '');
+        const single = item.moves.length === 1 ? item.moves[0] : undefined;
+        let changeLabel: string;
+        if (single) {
+          changeLabel = single.action === 'new' ? 'NEW'
+            : single.action === 'exited' ? 'EXITED'
+            : `${single.percent >= 0 ? '+' : '−'}${fmt(Math.abs(single.percent), 0)}%`;
+        } else {
+          const special = item.newOrExitedCount > 0 ? ` · ${item.newOrExitedCount} ${side === 'buying' ? 'NEW' : 'EXITED'}` : '';
+          changeLabel = `${item.managerCount} FILERS${special}`;
+        }
+        return {
+          label: item.symbol,
+          symbol: item.symbol,
+          value: `${sign}${money(item.totalDollars)}`,
+          change: side === 'buying' ? item.totalDollars : -item.totalDollars,
+          change_label: changeLabel,
+          date: item.latestPeriod,
+          detail: `${item.issuer} · ${who} · ${quarterOf(item.latestPeriod)}`,
+        };
+      };
+
+      const consensus = items.filter(x => x.managerCount >= 2).map(toRow);
+      const singleFiler = items.filter(x => x.managerCount === 1).slice(0, 20).map(toRow);
+      const filerRows: Row[] = cohort.included.map(m => ({
+        label: m.name,
+        value: quarterOf(m.period),
+        detail: `${m.buys} buys · ${m.sells} sells · Filed ${m.filed}`,
+        date: m.filed,
+        destination: `data:sec/institutions?manager=${m.cik}`,
+      }));
+
+      const skippedNotes: string[] = [];
+      if (cohort.stale.length) skippedNotes.push(`${cohort.stale.length} filer${cohort.stale.length === 1 ? '' : 's'} omitted because their latest 13F is older than ${qLabel} (${cohort.stale.map(s => `${s.name} ${quarterOf(s.period)}`).join(', ')})`);
+      if (cohort.failed > 0) skippedNotes.push(`${cohort.failed} requested filer${cohort.failed === 1 ? '' : 's'} could not be loaded from SEC EDGAR`);
+
+      const title = side === 'buying' ? `13F institutional buys · ${qLabel}` : `13F institutional sells · ${qLabel}`;
+      const note = `Aggregated from SEC Form 13F filings as of ${cohort.latestPeriod} (${cohort.included.length} of ${cohort.requested} active managers included). New and exited positions require at least $1M reported value; increases and reductions require at least a 5% share change and $5M estimated dollar change. Form 13F reports quarter-end holdings up to 45 days after quarter end and does not show exact trade dates, prices, or short positions.${skippedNotes.length ? ` ${skippedNotes.join('. ')}.` : ''}`;
+
+      return {
+        title,
+        source: 'SEC EDGAR Form 13F',
+        url: 'https://www.sec.gov/edgar/searchedgar/companysearch',
+        note,
+        sections: [
+          { title: side === 'buying' ? 'Consensus buys · 2+ filers' : 'Consensus sells · 2+ filers', rows: consensus },
+          { title: side === 'buying' ? 'Largest single-filer buys' : 'Largest single-filer sells', rows: singleFiler },
+          { title: `Included 13F filers · ${qLabel}`, rows: filerRows },
+        ],
+      };
     },
   },
   {
