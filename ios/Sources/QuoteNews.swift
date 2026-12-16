@@ -130,7 +130,7 @@ nonisolated enum TickerNews {
             text = page.text.split(separator: "\n").filter { !$0.hasPrefix("•") }.joined(separator: " ")
         }
         guard text.count >= 200 else { return nil }
-        return String(text.prefix(900))
+        return String(text.prefix(1500))
     }
 }
 
@@ -213,12 +213,34 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
         AIRouter.isAvailable(.moveExplanations) || (AIRouter.deepSeekEnabled(.moveExplanations) && ChatGPTAccount.shared.ready)
     }
 
-    var digestSources: [TickerStory] {
-        guard let stories, !stories.isEmpty else { return [] }
-        let recent = stories.filter { Date.now.timeIntervalSince($0.date) < 60 * 60 * 48 }
-        let pool = recent.isEmpty ? Array(stories.prefix(6)) : recent
-        let tagged = pool.filter(\.tagged)
-        return Array((tagged.isEmpty ? pool : tagged).prefix(3))
+    private static let cacheStoreKey = "moveBriefs.v2"
+
+    private static let lowSignalPublishers: Set<String> = [
+        "marketbeat", "tipranks", "seeking alpha", "zacks", "the motley fool",
+        "simply wall st", "gurufocus", "investorplace", "insider monkey", "defense world"
+    ]
+
+    private static let lowSignalTitleFragments = [
+        "slideshow", "presentation", "earnings call transcript", "stocks to watch",
+        "is it a buy", "should you buy", "here's why", "what's going on with"
+    ]
+
+    private static func signalRank(_ story: TickerStory) -> Int {
+        let title = story.title.lowercased()
+        let publisher = story.publisher.lowercased()
+        if lowSignalTitleFragments.contains(where: { title.contains($0) }) { return 2 }
+        if lowSignalPublishers.contains(where: { publisher.contains($0) }) { return 1 }
+        return 0
+    }
+
+    private func prioritizedStories(from pool: [TickerStory]) -> [TickerStory] {
+        pool.enumerated().sorted { lhs, rhs in
+            let leftRank = Self.signalRank(lhs.element)
+            let rightRank = Self.signalRank(rhs.element)
+            if leftRank != rightRank { return leftRank < rightRank }
+            if lhs.element.tagged != rhs.element.tagged { return lhs.element.tagged }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     static func threshold(instrument: String?) -> Double {
@@ -256,7 +278,14 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
     }
 
     func restore() {
-        guard phase == .idle, let saved = (UserDefaults.standard.dictionary(forKey: "moveBriefs") as? [String: String])?[cacheKey] else { return }
+        #if DEBUG
+        if CommandLine.arguments.contains("-digestPreview") {
+            brief = "Needham cut its price target to $255 from $290 while keeping a Buy rating after MKS issued FY26 EPS guidance below consensus."
+            phase = .done
+            return
+        }
+        #endif
+        guard phase == .idle, let saved = (UserDefaults.standard.dictionary(forKey: Self.cacheStoreKey) as? [String: String])?[cacheKey] else { return }
         brief = saved
         phase = .done
     }
@@ -272,25 +301,29 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
             let core = TickerNews.core(name, symbol: symbol)
             let recent = stories.filter { Date.now.timeIntervalSince($0.date) < 60 * 60 * 48 }
             let pool = recent.isEmpty ? Array(stories.prefix(6)) : recent
-            let sources = Array(pool.filter(\.tagged).prefix(2))
+            let ranked = prioritizedStories(from: pool)
+            let filtered = ranked.filter { Self.signalRank($0) < 2 }
+            let chosen = filtered.isEmpty ? ranked : filtered
+            let sources = Array(chosen.prefix(3))
             var excerpts: [(TickerStory, String)] = []
             await withTaskGroup(of: (TickerStory, String)?.self) { group in
                 for story in sources { group.addTask { await TickerNews.excerpt(story, core: core).map { (story, $0) } } }
                 for await found in group { if let found { excerpts.append(found) } }
             }
             guard !Task.isCancelled else { return }
-            let headlines = pool.prefix(10).map { "- [\($0.date.formatted(.relative(presentation: .named))), \($0.publisher)] \($0.title)" }
+            let headlines = chosen.prefix(8).map { "- [\($0.date.formatted(.relative(presentation: .named))), \($0.publisher)] \($0.title)" }
             let direction = move >= 0 ? "up" : "down"
             let percent = abs(move).formatted(.percent.precision(.fractionLength(1)))
-            let base = "\(name) (\(symbol)) is \(direction) \(percent) today, trading at \(price).\n\nRecent headlines, newest first:\n\(headlines.joined(separator: "\n"))"
+            let base = "Context (do not repeat): \(name) (\(symbol)) is \(direction) \(percent) today at \(price).\n\nRecent headlines:\n\(headlines.joined(separator: "\n"))"
             let prompts = excerpts.isEmpty ? [base] : [base + "\n\nArticle excerpts:\n" + excerpts.map { "[\($0.0.publisher)] \($0.0.title)\n\($0.1)" }.joined(separator: "\n\n"), base]
             phase = .writing
             for prompt in prompts {
                 let instructions = """
-                You write a concise daily stock digest (like Robinhood Cortex) explaining why a stock or market asset moved today and which stories today may have caused it, using ONLY the supplied headlines and excerpts. \
-                Write 2 to 4 short, clear sentences in plain prose. Lead with the move and the primary catalyst, naming the specific stories or publishers behind it. \
-                If today's news does not clearly explain the move, say so plainly and summarize the most relevant context from today's stories without guessing. \
-                Never invent figures, events, or analyst calls. No preamble, markdown, bullet markers, or investment advice.
+                Write a 1 to 2 sentence stock digest (35 words max) stating the concrete catalyst behind today's move, using ONLY the supplied headlines and excerpts. \
+                Do NOT repeat the company name, ticker, price, or today's percentage move — the reader is already on the quote page. \
+                Do NOT name news aggregators or describe articles (never write "MarketBeat reported", "with related reporting from", or "Seeking Alpha published a slideshow"). State the underlying facts directly with specific figures when available (prior and new price targets, rating, guidance numbers, deal terms). \
+                Ignore slideshows, opinion pieces, and generic recaps. If today's headlines contain no clear catalyst, reply with one short sentence saying no clear company-specific catalyst is driving the move. \
+                Plain prose only. Never invent numbers or ratings. No preamble, markdown, bullets, or advice.
                 """
                 do {
                     if AIRouter.deepSeekEnabled(.moveExplanations), ChatGPTAccount.shared.ready,
@@ -300,7 +333,7 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
                         brief = text
                     } else {
                         try Task.checkCancellation()
-                        brief = try await AIRouter.generate(.moveExplanations, instructions: instructions, prompt: prompt, temperature: 0.2, maxTokens: 220) { text in
+                        brief = try await AIRouter.generate(.moveExplanations, instructions: instructions, prompt: prompt, temperature: 0.2, maxTokens: 95) { text in
                             if !Task.isCancelled { self.brief = text }
                         }
                     }
@@ -309,9 +342,9 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
                     guard !brief.isEmpty else { continue }
                     phase = .done
                     let today = key.drop { $0 != "|" }
-                    var saved = (UserDefaults.standard.dictionary(forKey: "moveBriefs") as? [String: String] ?? [:]).filter { $0.key.hasSuffix(today) }
+                    var saved = (UserDefaults.standard.dictionary(forKey: Self.cacheStoreKey) as? [String: String] ?? [:]).filter { $0.key.hasSuffix(today) }
                     saved[key] = brief
-                    UserDefaults.standard.set(saved, forKey: "moveBriefs")
+                    UserDefaults.standard.set(saved, forKey: Self.cacheStoreKey)
                     return
                 } catch is CancellationError {
                     return
@@ -324,27 +357,29 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
     }
 }
 
-/// Single daily stock digest (independent of chart range) explaining today's move and the stories behind it.
+/// Single daily stock digest (independent of chart range) explaining today's move.
 struct StockDigestCard: View {
     let name: String
     let move: Double?
     let price: String?
     var model: QuoteNewsModel
-    @State private var reading: Story?
 
     private var hasNews: Bool { !(model.stories ?? []).isEmpty }
 
+    private var visible: Bool {
+        #if DEBUG
+        if CommandLine.arguments.contains("-digestPreview") { return true }
+        #endif
+        return QuoteNewsModel.intelligence && (model.phase != .idle || hasNews)
+    }
+
     var body: some View {
         Group {
-            if QuoteNewsModel.intelligence && (model.phase != .idle || hasNews) {
-                VStack(alignment: .leading, spacing: 10) {
+            if visible {
+                QuoteSection {
                     HStack(spacing: 6) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.caption)
-                            .foregroundStyle(Color.wireAccent)
-                            .accessibilityHidden(true)
-                        Text(model.phase == .reading ? "Reading today's stories…" : "Digest")
-                            .font(.footnote.weight(.bold))
+                        Text((model.phase == .reading ? "Reading stories…" : "Digest").uppercased())
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(.secondary)
                         if model.phase == .reading || model.phase == .writing {
                             ProgressView().controlSize(.mini)
@@ -371,43 +406,11 @@ struct StockDigestCard: View {
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text("Summarizing why \(model.symbol) moved today…")
+                        Text("Summarizing today's move…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-
-                    let sources = model.digestSources
-                    if !sources.isEmpty, model.phase == .done || !model.brief.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(sources) { story in
-                                    Button { reading = story.readerStory } label: {
-                                        HStack(spacing: 5) {
-                                            Text(story.publisher)
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                            Text("·")
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                            Text(story.title)
-                                                .font(.caption2)
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: 220, alignment: .leading)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.primary.opacity(0.05), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .glassEffect(.regular, in: .rect(cornerRadius: 18))
             }
         }
         .animation(.easeOut(duration: 0.2), value: model.phase)
@@ -415,14 +418,6 @@ struct StockDigestCard: View {
             model.restore()
             guard hasNews, let move, let price, model.phase == .idle else { return }
             model.explain(name: name, move: move, price: price)
-        }
-        .fullScreenCover(item: $reading) { story in
-            NavigationStack {
-                StoryDetail(story: story)
-                    .navigationDestination(for: Story.self) { StoryDetail(story: $0) }
-                    .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Close", systemImage: "xmark") { reading = nil } } }
-            }
-            .environment(\.feedStore, FeedStore.shared)
         }
     }
 }
