@@ -814,7 +814,7 @@ struct MarketSearchSheet: View, Equatable {
     private var indices: some View {
         ScrollView(.horizontal) {
             GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(MarketRecents.popular, id: \.self) { symbol in
                         Button { choose(symbol) } label: {
                             IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol])
@@ -832,7 +832,7 @@ struct MarketSearchSheet: View, Equatable {
     private var financeCards: some View {
         ScrollView(.horizontal) {
             GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(Self.financeSymbols, id: \.0) { symbol, label in
                         Button { choose(symbol) } label: {
                             IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol], label: label)
@@ -887,45 +887,44 @@ struct MarketSearchSheet: View, Equatable {
         for preset in screeners.pinnedPresets { Task { await screeners.refresh(preset) } }
     }
 
+    @ViewBuilder
     private var movers: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(screeners.pinnedPresets) { preset in
-                let rows = screeners.rows(preset)
-                let state = screeners.state(preset)
-                section(preset.title, accessory: {
-                    Button("See all") { screenerPreset = preset }
-                        .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
-                }) {
-                    if !rows.isEmpty {
-                        MoverPillRows(pills: rows.prefix(10).map { MoverPill($0, metric: preset.metric) }, onSelect: choose)
-                        if state == .unavailable {
-                            HStack(spacing: 6) {
-                                Text("Showing cached results")
-                                Button("Retry") { Task { await screeners.refresh(preset, force: true) } }.foregroundStyle(Color.wireAccent)
-                            }
-                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
+        ForEach(screeners.pinnedPresets) { preset in
+            let rows = screeners.rows(preset)
+            let state = screeners.state(preset)
+            section(preset.title, accessory: {
+                Button("See all") { screenerPreset = preset }
+                    .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
+            }) {
+                if !rows.isEmpty {
+                    MoverPillRows(pills: rows.prefix(10).map { MoverPill($0, metric: preset.metric) }, onSelect: choose)
+                    if state == .unavailable {
+                        HStack(spacing: 6) {
+                            Text("Showing cached results")
+                            Button("Retry") { Task { await screeners.refresh(preset, force: true) } }.foregroundStyle(Color.wireAccent)
                         }
-                    } else if state == .loading || (preset.isImpliedVolatility && screeners.volatilityProgress != nil) {
-                        MoverPillRows(pills: (0..<8).map { MoverPill(symbol: "XXX\($0)", changePercent: 0.0) }, onSelect: { _ in })
-                            .redacted(reason: .placeholder).allowsHitTesting(false)
-                    } else {
-                        HStack(spacing: 8) {
-                            Text(state == .loaded ? "Nothing to show" : "\(preset.title) unavailable").font(.subheadline).foregroundStyle(.secondary)
-                            Button("Try again") { Task { await screeners.refresh(preset, force: true) } }
-                                .font(.subheadline).foregroundStyle(Color.wireAccent)
-                        }
-                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
                     }
+                } else if state == .loading || (preset.isImpliedVolatility && screeners.volatilityProgress != nil) {
+                    MoverPillRows(pills: (0..<8).map { MoverPill(symbol: "XXX\($0)", changePercent: 0.0) }, onSelect: { _ in })
+                        .redacted(reason: .placeholder).allowsHitTesting(false)
+                } else {
+                    HStack(spacing: 8) {
+                        Text(state == .loaded ? "Nothing to show" : "\(preset.title) unavailable").font(.subheadline).foregroundStyle(.secondary)
+                        Button("Try again") { Task { await screeners.refresh(preset, force: true) } }
+                            .font(.subheadline).foregroundStyle(Color.wireAccent)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 12)
                 }
             }
-            Button { screenerPreset = ScreenerPreset.all[0] } label: {
-                Label("All screeners", systemImage: "slider.horizontal.3").font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16).frame(height: 40).contentShape(.capsule)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-            }
-            .buttonStyle(PressSpringStyle())
-            .padding(.horizontal, 16)
         }
+        Button { screenerPreset = ScreenerPreset.all[0] } label: {
+            Label("All screeners", systemImage: "slider.horizontal.3").font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16).frame(height: 40).contentShape(.capsule)
+                .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .buttonStyle(PressSpringStyle())
+        .padding(.horizontal, 16)
     }
 
     private var institutionalManagersSection: some View {
@@ -938,7 +937,7 @@ struct MarketSearchSheet: View, Equatable {
         }) {
             ScrollView(.horizontal) {
                 GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
+                    LazyHStack(spacing: 10) {
                         ForEach(items) { manager in
                             Button { choose(manager.route.token) } label: {
                                 InstitutionCard(manager: manager, followed: followedInstitutions.contains(manager.cik))
@@ -956,27 +955,34 @@ struct MarketSearchSheet: View, Equatable {
 
     @ViewBuilder
     private var institutionalFlowSections: some View {
-        institutionalFlowRow(
+        institutionalActivityRow(
             title: "Institutions buying",
             side: "buying",
-            pills: institutional.buyingPills,
+            moves: institutional.buyingMoves,
+            quarter: institutional.buyingQuarter,
             state: institutional.buyingState
         )
-        institutionalFlowRow(
+        institutionalActivityRow(
             title: "Institutions selling",
             side: "selling",
-            pills: institutional.sellingPills,
+            moves: institutional.sellingMoves,
+            quarter: institutional.sellingQuarter,
             state: institutional.sellingState
         )
     }
 
-    private func institutionalFlowRow(title: String, side: String, pills: [MoverPill], state: MarketLoadState) -> some View {
+    private func institutionalActivityRow(title: String, side: String, moves: [InstitutionalMove], quarter: String?, state: MarketLoadState) -> some View {
         section(title, accessory: {
-            Button("See all") { choose(DataRoute("finviz/institutional-flow", ["side": side]).token) }
-                .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
+            HStack(spacing: 8) {
+                if let quarter, !quarter.isEmpty {
+                    Text(quarter).font(.caption).foregroundStyle(.secondary)
+                }
+                Button("See all") { choose(institutional.activityRoute(side: side).token) }
+                    .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
+            }
         }) {
-            if !pills.isEmpty {
-                MoverPillRows(pills: Array(pills.prefix(10)), onSelect: choose)
+            if !moves.isEmpty {
+                InstitutionalMoveRows(moves: Array(moves.prefix(10)), onSelect: choose)
                 if state == .unavailable {
                     HStack(spacing: 6) {
                         Text("Showing cached results")
@@ -985,8 +991,11 @@ struct MarketSearchSheet: View, Equatable {
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
                 }
             } else if state == .loading {
-                MoverPillRows(pills: (0..<8).map { MoverPill(symbol: "XXX\($0)", changePercent: 0.0) }, onSelect: { _ in })
-                    .redacted(reason: .placeholder).allowsHitTesting(false)
+                InstitutionalMoveRows(
+                    moves: (0..<6).map { InstitutionalMove(symbol: "XXX\($0)", company: "Loading company", amount: "+$1.2B", buying: side == "buying", who: "Coatue, Lone Pine", badge: "3 filers") },
+                    onSelect: { _ in }
+                )
+                .redacted(reason: .placeholder).allowsHitTesting(false)
             } else {
                 HStack(spacing: 8) {
                     Text(state == .loaded ? "Nothing to show" : "\(title) unavailable").font(.subheadline).foregroundStyle(.secondary)
@@ -1073,6 +1082,7 @@ struct MarketSearchTab: View {
                 askPrompt = question
                 asking = .markets
             })
+            .equatable()
             .navigationTitle("Markets")
             .searchable(text: $search.text, isPresented: $search.presented, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search markets")
             .textInputAutocapitalization(.characters)
@@ -1270,6 +1280,97 @@ private struct EarningsRow: View {
     }
 }
 
+struct InstitutionalMove: Identifiable, Hashable {
+    let symbol: String
+    let company: String?
+    let amount: String
+    let buying: Bool
+    let who: String
+    let badge: String?
+
+    var id: String { "\(buying ? "b" : "s")-\(symbol)" }
+}
+
+private struct InstitutionalMoveRows: View {
+    let moves: [InstitutionalMove]
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            GlassEffectContainer(spacing: 8) {
+                LazyHGrid(rows: [GridItem(.fixed(54), spacing: 8), GridItem(.fixed(54), spacing: 8)], spacing: 8) {
+                    ForEach(moves) { move in
+                        Button { onSelect(move.symbol) } label: { InstitutionalMoveCard(move: move) }
+                            .buttonStyle(PressSpringStyle())
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .scrollIndicators(.hidden)
+        .scrollClipDisabled()
+        .frame(height: 116)
+    }
+}
+
+private struct InstitutionalMoveCard: View {
+    let move: InstitutionalMove
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(move.symbol)
+                    .font(.footnote.weight(.bold).monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize()
+                if let company = move.company {
+                    Text(company)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(move.amount)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(move.buying ? Color.green : .orange)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(move.who)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let badge = move.badge {
+                    Text(badge)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+        }
+        .monospacedDigit()
+        .padding(.horizontal, 12)
+        .frame(width: 220, height: 54)
+        .contentShape(.rect(cornerRadius: 15))
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 15))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        var parts = [move.symbol]
+        if let company = move.company { parts.append(company) }
+        parts.append(move.amount)
+        parts.append(move.who)
+        if let badge = move.badge { parts.append(badge) }
+        return parts.joined(separator: ", ")
+    }
+}
+
 @Observable final class InstitutionalDiscoveryStore {
     static let shared = InstitutionalDiscoveryStore()
     static let featuredManagers: [FollowedInstitution] = [
@@ -1280,8 +1381,10 @@ private struct EarningsRow: View {
         FollowedInstitution(cik: "0001656456", name: "Appaloosa"),
     ]
 
-    private(set) var buyingPills: [MoverPill] = []
-    private(set) var sellingPills: [MoverPill] = []
+    private(set) var buyingMoves: [InstitutionalMove] = []
+    private(set) var sellingMoves: [InstitutionalMove] = []
+    private(set) var buyingQuarter: String?
+    private(set) var sellingQuarter: String?
     private(set) var buyingState: MarketLoadState = .loading
     private(set) var sellingState: MarketLoadState = .loading
     @ObservationIgnored private var refreshedAt: [String: Date] = [:]
@@ -1300,13 +1403,22 @@ private struct EarningsRow: View {
         return NewswireAPI(baseURL: url)
     }
 
+    func activityRoute(side: String) -> DataRoute {
+        let followed = FollowedInstitutionStore.shared.institutions
+        var items: [String: String] = ["side": side]
+        if followed.count >= 3 {
+            items["managers"] = followed.prefix(15).map(\.cik).joined(separator: ",")
+        }
+        return DataRoute("sec/institutional-activity", items)
+    }
+
     private func restoreCached() async {
         for side in ["buying", "selling"] {
-            let route = DataRoute("finviz/institutional-flow", ["side": side])
+            let route = activityRoute(side: side)
             if let cached = await DataCache.load(route) {
-                let pills = Self.parseFlowPills(cached.payload)
-                if !pills.isEmpty {
-                    apply(pills: pills, state: .loaded, side: side)
+                let parsed = Self.parseActivity(cached.payload, buying: side == "buying")
+                if !parsed.moves.isEmpty {
+                    apply(moves: parsed.moves, quarter: parsed.quarter, state: .loaded, side: side)
                 }
             }
         }
@@ -1322,24 +1434,24 @@ private struct EarningsRow: View {
         if !force, let last = refreshedAt[side], Date().timeIntervalSince(last) < ttl { return }
         guard !inflight.contains(side) else { return }
         guard let api = apiClient() else {
-            apply(pills: currentPills(for: side), state: .unavailable, side: side)
+            apply(moves: currentMoves(for: side), quarter: currentQuarter(for: side), state: .unavailable, side: side)
             return
         }
         inflight.insert(side)
         defer { inflight.remove(side) }
-        if currentPills(for: side).isEmpty {
-            apply(pills: [], state: .loading, side: side)
+        if currentMoves(for: side).isEmpty {
+            apply(moves: [], quarter: currentQuarter(for: side), state: .loading, side: side)
         }
-        let route = DataRoute("finviz/institutional-flow", ["side": side])
+        let route = activityRoute(side: side)
         do {
             let payload = try await api.data(route)
             guard !Task.isCancelled else { return }
-            let pills = Self.parseFlowPills(payload)
+            let parsed = Self.parseActivity(payload, buying: side == "buying")
             refreshedAt[side] = .now
-            apply(pills: pills, state: .loaded, side: side)
+            apply(moves: parsed.moves, quarter: parsed.quarter, state: .loaded, side: side)
         } catch {
             guard !Task.isCancelled else { return }
-            apply(pills: currentPills(for: side), state: .unavailable, side: side)
+            apply(moves: currentMoves(for: side), quarter: currentQuarter(for: side), state: .unavailable, side: side)
         }
     }
 
@@ -1354,38 +1466,63 @@ private struct EarningsRow: View {
         }
     }
 
-    private func currentPills(for side: String) -> [MoverPill] {
-        side == "selling" ? sellingPills : buyingPills
+    private func currentMoves(for side: String) -> [InstitutionalMove] {
+        side == "selling" ? sellingMoves : buyingMoves
     }
 
-    private func apply(pills: [MoverPill], state: MarketLoadState, side: String) {
+    private func currentQuarter(for side: String) -> String? {
+        side == "selling" ? sellingQuarter : buyingQuarter
+    }
+
+    private func apply(moves: [InstitutionalMove], quarter: String?, state: MarketLoadState, side: String) {
         if side == "selling" {
-            sellingPills = pills
+            sellingMoves = moves
+            sellingQuarter = quarter
             sellingState = state
         } else {
-            buyingPills = pills
+            buyingMoves = moves
+            buyingQuarter = quarter
             buyingState = state
         }
     }
 
-    private static func parseFlowPills(_ payload: DataPayload) -> [MoverPill] {
-        let preferred = payload.sections.first { $0.title.localizedCaseInsensitiveContains("listed 18+ months") }
-            ?? payload.sections.first { $0.title.localizedCaseInsensitiveContains("recently listed") }
-        let rows = preferred?.rows ?? []
-        return rows.compactMap { row in
-            let symbol = (row.symbol ?? row.label).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            guard !symbol.isEmpty else { return nil }
-            let parts = (row.detail ?? "").components(separatedBy: " · ")
-            let company: String? = parts.first.flatMap { first in
-                let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty || trimmed.hasPrefix("Institutional ownership") ? nil : trimmed
-            }
-            let ownDetail: String? = parts.first { $0.hasPrefix("Institutional ownership ") }.map {
-                let pct = $0.replacingOccurrences(of: "Institutional ownership ", with: "")
-                return "Own \(pct)"
-            }
-            return MoverPill(symbol: symbol, label: symbol, changePercent: row.change, detail: ownDetail ?? "Inst. flow", name: company)
+    private static func parseActivity(_ payload: DataPayload, buying: Bool) -> (moves: [InstitutionalMove], quarter: String?) {
+        let quarter = payload.title.components(separatedBy: " · ").last.flatMap { part in
+            part.hasPrefix("Q") ? part : nil
         }
+        let consensus = payload.sections.first { $0.title.localizedCaseInsensitiveContains("consensus") }?.rows ?? []
+        let single = payload.sections.first { $0.title.localizedCaseInsensitiveContains("single-filer") }?.rows ?? []
+        var seen = Set<String>()
+        var result: [InstitutionalMove] = []
+        for row in consensus + single {
+            let symbol = (row.symbol ?? row.label).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !symbol.isEmpty, seen.insert(symbol).inserted else { continue }
+            let parts = (row.detail ?? "").components(separatedBy: " · ")
+            let company = parts.first.map { DataText.name($0) }.flatMap { $0.isEmpty ? nil : $0 }
+            let rawManagers = parts.count > 1 ? parts[1] : ""
+            // Strip parenthetical dollar amounts in compact cards so multiple manager names stay readable.
+            let who = rawManagers
+                .replacingOccurrences(of: #"\s*\([^)]*\)"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let badge: String? = row.changeLabel.map { raw in
+                let first = raw.components(separatedBy: " · ").first ?? raw
+                switch first.uppercased() {
+                case "NEW": return "New"
+                case "EXITED": return "Exited"
+                default: return first.lowercased()
+                }
+            }
+            result.append(InstitutionalMove(
+                symbol: symbol,
+                company: company,
+                amount: row.value,
+                buying: buying,
+                who: who.isEmpty ? "13F filer" : who,
+                badge: badge
+            ))
+            if result.count >= 12 { break }
+        }
+        return (result, quarter)
     }
 }
 

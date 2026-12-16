@@ -137,7 +137,7 @@ nonisolated struct NewswireAPI: Sendable {
 
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: configuration, delegate: RedirectBlocker(), delegateQueue: nil)
     }()
 
@@ -276,14 +276,29 @@ nonisolated final class RedirectBlocker: NSObject, URLSessionTaskDelegate, Senda
     }
 }
 
-/// Lightweight JSON/blob cache in Caches/<namespace>/<key>.json with a recorded fetch timestamp.
+/// Lightweight JSON/blob cache in Caches/<namespace>/<key>.json with an in-memory fast path and recorded fetch timestamp.
 nonisolated enum DiskCache {
     struct Entry: Codable, Sendable {
         let fetchedAt: Date
         let payload: Data
     }
 
+    private final class Box: @unchecked Sendable {
+        let entry: Entry
+        init(_ entry: Entry) { self.entry = entry }
+    }
+
     private static let root = URL.cachesDirectory.appending(path: "newswire-cache-v1", directoryHint: .isDirectory)
+    nonisolated(unsafe) private static let memory: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    private static func memoryKey(namespace: String, key: String) -> NSString {
+        "\(namespace)|\(key)" as NSString
+    }
 
     private static func fileURL(namespace: String, key: String) -> URL {
         let safe = key.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" ? Character($0) : "_" }
@@ -291,15 +306,32 @@ nonisolated enum DiskCache {
         return root.appending(path: namespace, directoryHint: .isDirectory).appending(path: "\(name).json")
     }
 
+    /// Synchronous memory-only lookup, safe to call from a SwiftUI view initializer for frame-0 rendering.
+    static func peek(namespace: String, key: String) -> Entry? {
+        memory.object(forKey: memoryKey(namespace: namespace, key: key))?.entry
+    }
+
+    static func peek<T: Decodable>(namespace: String, key: String, as type: T.Type, decoder: JSONDecoder = JSONDecoder()) -> (value: T, fetchedAt: Date)? {
+        guard let entry = peek(namespace: namespace, key: key),
+              let value = try? decoder.decode(type, from: entry.payload) else { return nil }
+        return (value, entry.fetchedAt)
+    }
+
     static func load(namespace: String, key: String) -> Entry? {
+        let mKey = memoryKey(namespace: namespace, key: key)
+        if let hit = memory.object(forKey: mKey) { return hit.entry }
         let url = fileURL(namespace: namespace, key: key)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Entry.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data) else { return nil }
+        memory.setObject(Box(entry), forKey: mKey, cost: entry.payload.count)
+        return entry
     }
 
     static func save(namespace: String, key: String, payload: Data, at date: Date = .now) {
+        let entry = Entry(fetchedAt: date, payload: payload)
+        memory.setObject(Box(entry), forKey: memoryKey(namespace: namespace, key: key), cost: payload.count)
         let url = fileURL(namespace: namespace, key: key)
-        guard let encoded = try? JSONEncoder().encode(Entry(fetchedAt: date, payload: payload)) else { return }
+        guard let encoded = try? JSONEncoder().encode(entry) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? encoded.write(to: url, options: .atomic)
     }

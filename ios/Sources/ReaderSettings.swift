@@ -11,6 +11,8 @@ import UIKit
     static let processingTaskID = "com.brycecole.newswire.process"
 
     var stories: [Story] = []
+    private(set) var wirePartition = StoryRanking.WirePartition(top: [], wire: [], days: [])
+    private(set) var yourStoryIDs: Set<String> = []
     var cursor: String?
     /// A first-page fetch is in flight.
     var loading = false
@@ -95,18 +97,27 @@ import UIKit
     }
 
     private func restore() async {
-        let summaries = Task { await Summarizer.shared.load() }
-        let wireHeadlines = Task { await WireHeadlineRewriter.shared.load() }
-        let loaded = await Self.readSnapshots()
-        await summaries.value
-        await wireHeadlines.value
-        for (key, value) in loaded where Self.snapshots[key] == nil { Self.snapshots[key] = value }
+        // Load summaries concurrently without blocking first paint of the wire feed.
+        Task { await Summarizer.shared.load() }
+        async let wireHeadlines: Void = WireHeadlineRewriter.shared.load()
+        async let loaded = Self.readSnapshots()
+        let snapshots = await loaded
+        await wireHeadlines
+        for (key, value) in snapshots where Self.snapshots[key] == nil { Self.snapshots[key] = value }
         restoreCache()
-        let current = generation
-        let cached = stories
-        let ranked = await rank(cached, query: query)
-        if generation == current && stories == cached { stories = ranked }
+        await rebuildPartition()
         restored = true
+    }
+
+    func rebuildPartition(now: Date = .now) async {
+        let current = generation
+        let snapshot = stories
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(snapshot, topLimit: 5, holdings: held, symbols: watched, now: now)
+        guard generation == current, stories == snapshot else { return }
+        wirePartition = built.partition
+        yourStoryIDs = built.yourStoryIDs
     }
 
     nonisolated private static func cacheFileURL() -> URL {
@@ -213,10 +224,21 @@ import UIKit
         Self.scheduleProcessing()
         let work = Task {
             await backgroundRefresh()
+            guard !Task.isCancelled else { return }
             let top = Array(stories.prefix(40))
-            await WireHeadlineRewriter.shared.prepare(top, limit: 30)
-            await Summarizer.shared.prepare(top, summarize: true)
-            await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
+            async let headlines: Void = WireHeadlineRewriter.shared.prepare(top, limit: 30)
+            async let summaries: Void = Summarizer.shared.prepare(top, summarize: true)
+            async let thumbs: Void = ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
+            let quantSymbols = QuantStore.symbols
+            async let quantAll: Void = {
+                for sym in quantSymbols {
+                    guard !Task.isCancelled else { return }
+                    await QuantStore.shared.refresh(symbol: sym)
+                }
+            }()
+            async let researchAll: Void = MarketResearchCache.warm(symbols: ["SPY", "QQQ"])
+            async let quotesAll: Void = Self.warmPriorityQuotes(limit: 8)
+            _ = await (headlines, summaries, thumbs, quantAll, researchAll, quotesAll)
         }
         task.expirationHandler = Self.canceller(work)
         await work.value
@@ -228,27 +250,73 @@ import UIKit
         { work.cancel() }
     }
 
+    /// Top held, watched, and index symbols to keep warm in the chart + summary cache.
+    static func warmPriorityQuotes(limit: Int) async {
+        let held = PortfolioStore.shared.snapshot.positions
+            .filter { $0.option == nil && $0.quantity != 0 }
+            .sorted { ($0.value ?? 0) > ($1.value ?? 0) }
+            .map { $0.proxySymbol ?? $0.symbol.uppercased() }
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for sym in held + Watchlist.shared.symbols + ["SPY", "QQQ"] {
+            let clean = sym.trimmingCharacters(in: CharacterSet(charactersIn: "$ ")).uppercased()
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            ordered.append(clean)
+            if ordered.count >= limit { break }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for sym in ordered {
+                group.addTask {
+                    guard !Task.isCancelled else { return }
+                    await MarketClient.warmQuote(sym)
+                }
+            }
+        }
+    }
+
+    /// Warms all secondary tabs and stores in parallel so switching tabs or opening screens renders instantly.
+    static func warmAppData(quoteLimit: Int = 4) async {
+        async let searchWarmup: Void = MarketSearchSheet.preloadOverview()
+        async let sessionWarmup: Void = HomeSessionStore.shared.refresh()
+        async let pulseWarmup: Void = PulseStore.shared.refresh()
+        async let quantWarmup: Void = QuantStore.shared.refresh(symbol: QuantStore.shared.symbol)
+        async let proactiveWarmup: Void = ProactiveAgentStore.shared.ensureLoaded()
+        async let macroWarmup: Void = MacroStore.shared.refresh()
+        async let researchWarmup: Void = MarketResearchCache.warm(symbols: ["SPY"])
+        async let quotesWarmup: Void = warmPriorityQuotes(limit: quoteLimit)
+        let snapshot = PortfolioStore.shared.snapshot
+        async let portfolioWarmup: Void = {
+            guard !snapshot.positions.isEmpty else { return }
+            async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
+            await PortfolioPerformance.shared.refresh(snapshot)
+            await options
+        }()
+        _ = await (searchWarmup, sessionWarmup, pulseWarmup, quantWarmup, proactiveWarmup, macroWarmup, researchWarmup, quotesWarmup, portfolioWarmup)
+    }
+
     /// Called by background app refresh and by pushes. While the app is in the background the visible feed is
     /// re-ranked and replaced, so the reader opens to a fresh, settled list; while it is on screen, new stories
-    /// are merged in without moving anything. Also warms the next page, images and article text.
+    /// are merged in without moving anything. Also warms markets, portfolio, quant, research, images, and article text.
     func backgroundRefresh() async {
         Self.scheduleRefresh()
         await ready()
         guard configured else { return }
         let active = UIApplication.shared.applicationState == .active
+        async let secondary: Void = Self.warmAppData(quoteLimit: 4)
         await sync(active ? .merge : .replace, quiet: true)
         if !active && stories.count <= 100 { await loadOlder() }
         await Self.persist().value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { _ = await secondary; return }
         let top = Array(stories.prefix(30))
         await WireHeadlineRewriter.shared.prepare(top, limit: 24)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { _ = await secondary; return }
         // Article pages give images to stories without one; fetch a few, then warm those images too.
         let lead = Array(stories.prefix(12))
         await Summarizer.shared.prepare(lead, summarize: false)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: lead))
         publishWidget()
+        _ = await secondary
     }
 
     /// Image sizes each story will be drawn at: a thumbnail always, plus the full-width size when its row shows a large image.
@@ -317,6 +385,8 @@ import UIKit
         generation = UUID()
         let snapshot = cachedSelection
         stories = snapshot?.stories ?? []
+        wirePartition = StoryRanking.WirePartition(top: [], wire: [], days: [])
+        yourStoryIDs = []
         pending = []
         cursor = snapshot?.cursor
         saved = (stories.count, cursor)
@@ -325,6 +395,9 @@ import UIKit
         error = nil
         loading = false
         loadingOlder = false
+        if !stories.isEmpty {
+            Task { await rebuildPartition() }
+        }
     }
 
     // MARK: Loading
@@ -370,7 +443,13 @@ import UIKit
                 let combined = page.stories + extra.filter { $0.publishedAt >= cutoff && seenIDs.insert($0.id).inserted }
                 let ranked = await rank(combined, query: query)
                 guard generation == current else { return false }
+                let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+                let watched = Set(Watchlist.shared.symbols).union(held)
+                let built = await StoryRanking.partitioned(ranked, topLimit: 5, holdings: held, symbols: watched)
+                guard generation == current else { return false }
                 stories = ranked
+                wirePartition = built.partition
+                yourStoryIDs = built.yourStoryIDs
                 cursor = page.nextCursor
                 pending = []
                 saved = (ranked.count, page.nextCursor)
@@ -420,10 +499,19 @@ import UIKit
         guard !fresh.isEmpty else { return }
         let ranked = await rank(fresh + Array(displayed.prefix(Self.maxSavedStories)), query: query)
         guard generation == current, atTop, stories == displayed else { return }
+        let merged = ranked + displayed.dropFirst(Self.maxSavedStories)
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(merged, topLimit: 5, holdings: held, symbols: watched)
+        guard generation == current, atTop, stories == displayed else { return }
         let applied = known.union(fresh.map(\.id))
         pending.removeAll { applied.contains($0.id) }
         let animation: Animation = UIAccessibility.isReduceMotionEnabled ? .easeOut(duration: 0.15) : .smooth(duration: 0.3)
-        withAnimation(animation) { stories = ranked + displayed.dropFirst(Self.maxSavedStories) }
+        withAnimation(animation) {
+            stories = merged
+            wirePartition = built.partition
+            yourStoryIDs = built.yourStoryIDs
+        }
         saved.count += fresh.count
         remember()
     }
@@ -441,7 +529,14 @@ import UIKit
         guard generation == current, self.cursor == cursor else { return }
         let before = stories.count
         let ids = Set(stories.map(\.id))
-        stories += ranked.filter { !ids.contains($0.id) }
+        let nextStories = stories + ranked.filter { !ids.contains($0.id) }
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(nextStories, topLimit: 5, holdings: held, symbols: watched)
+        guard generation == current, self.cursor == cursor else { return }
+        stories = nextStories
+        wirePartition = built.partition
+        yourStoryIDs = built.yourStoryIDs
         self.cursor = page.nextCursor
         if saved.count == before && stories.count <= Self.maxSavedStories { saved = (stories.count, page.nextCursor) }
         remember()
@@ -478,6 +573,7 @@ import UIKit
         guard let updated = try? await NewswireAPI(baseURL: baseURL).brain(story, action: action, body: body) else { return nil }
         if let index = stories.firstIndex(where: { $0.id == updated.id }) {
             stories[index] = updated
+            await rebuildPartition()
             remember()
         }
         return updated

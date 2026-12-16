@@ -35,7 +35,29 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
     private(set) var errors: [ChartRange: String] = [:]
     private let publishesWidgets: Bool
 
-    init(publishesWidgets: Bool = true) { self.publishesWidgets = publishesWidgets }
+    init(publishesWidgets: Bool = true) {
+        self.publishesWidgets = publishesWidgets
+        if publishesWidgets {
+            Task { [weak self] in
+                await self?.restoreCached()
+            }
+        }
+    }
+
+    private func restoreCached() async {
+        guard series.isEmpty else { return }
+        let cached = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "portfolio-performance", key: "series", as: SavedPerformance.self)
+        }.value?.value
+        guard let cached, series.isEmpty else { return }
+        signature = cached.signature
+        for (raw, value) in cached.series {
+            if let r = ChartRange(rawValue: raw) { series[r] = value }
+        }
+        for (raw, stamp) in cached.fetchedAt {
+            if let r = ChartRange(rawValue: raw) { fetchedAt[r] = stamp }
+        }
+    }
 
     #if DEBUG
     func previewFailure(_ range: ChartRange, message: String) {

@@ -154,6 +154,29 @@ nonisolated enum StoryRanking {
         let days: [WireDayGroup]
     }
 
+    /// Off-main-thread wrapper that partitions stories and computes which story IDs match the user's tracked symbols.
+    @concurrent static func partitioned(
+        _ ranked: [Story],
+        topLimit: Int = 5,
+        holdings: Set<String>,
+        symbols: Set<String>,
+        now: Date = .now
+    ) async -> (partition: WirePartition, yourStoryIDs: Set<String>) {
+        let result = partition(ranked, topLimit: topLimit, holdings: holdings, symbols: symbols, now: now)
+        let tracked = Set(symbols.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "$ ")).uppercased() })
+        var yours = Set<String>()
+        if !tracked.isEmpty {
+            for story in ranked {
+                let text = "\(story.title)\n\(story.summary)"
+                if story.tickers.contains(where: { tracked.contains($0.trimmingCharacters(in: CharacterSet(charactersIn: "$ ")).uppercased()) })
+                    || TickerScanner.symbols(in: text).contains(where: { tracked.contains($0.trimmingCharacters(in: CharacterSet(charactersIn: "$ ")).uppercased()) }) {
+                    yours.insert(story.id)
+                }
+            }
+        }
+        return (result, yours)
+    }
+
     /// Splits a ranked feed into today's genuinely high-impact stories (pinned at top like Bloomberg TOP)
     /// and the remaining chronological live wire grouped by day.
     /// Stories must clear an importance bar to appear in Top Today rather than padding to 5 with routine wire items.

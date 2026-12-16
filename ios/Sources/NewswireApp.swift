@@ -379,7 +379,7 @@ struct FeedView: View {
                     } else if !store.restored {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
-                    } else if store.stories.isEmpty && (store.loading || !store.hasLoaded) {
+                    } else if store.stories.isEmpty && (store.loading || (!store.hasLoaded && store.error == nil)) {
                         ProgressView("Loading stories…")
                             .frame(maxWidth: .infinity).padding(.vertical, 24)
                             .listRowBackground(Color.clear)
@@ -398,9 +398,7 @@ struct FeedView: View {
                     }
                     if isWireLayout {
                         if showsHome && store.category.isEmpty {
-                            let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
-                            let watched = Set(Watchlist.shared.symbols).union(held)
-                            let partition = StoryRanking.partition(store.stories, topLimit: 5, holdings: held, symbols: watched, now: homeClock)
+                            let partition = store.wirePartition
                             let wireTrigger = store.cursor != nil ? (partition.wire.dropLast(12).last?.id ?? partition.wire.last?.id) : nil
                             if !partition.top.isEmpty {
                                 WireSectionHeader(title: "Top Today", detail: nil)
@@ -408,7 +406,7 @@ struct FeedView: View {
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                                 ForEach(Array(partition.top.enumerated()), id: \.element.id) { index, story in
-                                    WireRow(story: story, rank: index + 1)
+                                    WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
                                         .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
                                         .id("top:\(story.id)")
                                         .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
@@ -426,7 +424,7 @@ struct FeedView: View {
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                                 ForEach(day.stories) { story in
-                                    WireRow(story: story)
+                                    WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
                                         .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
                                         .id(story.id)
                                         .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
@@ -441,7 +439,7 @@ struct FeedView: View {
                         } else {
                             let olderTrigger = store.olderTriggerID
                             ForEach(store.stories) { story in
-                                WireRow(story: story, showDay: true)
+                                WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
                                     .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
                                     .id(story.id)
                                     .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
@@ -504,10 +502,9 @@ struct FeedView: View {
                     Summarizer.shared.scrolling = phase.isScrolling
                 }
                 .task(id: store.stories.prefix(40).map(\.id)) {
-                    let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
-                    let watched = Set(Watchlist.shared.symbols).union(held)
-                    let partition = StoryRanking.partition(store.stories, topLimit: 5, holdings: held, symbols: watched, now: homeClock)
-                    WireHeadlineRewriter.shared.enqueue(partition.top + Array(partition.wire.prefix(30)), limit: 35)
+                    let partition = store.wirePartition
+                    let queue = partition.top.isEmpty ? Array(store.stories.prefix(35)) : (partition.top + Array(partition.wire.prefix(30)))
+                    WireHeadlineRewriter.shared.enqueue(queue, limit: 35)
                     Summarizer.shared.preload(store.stories)
                 }
                 .modifier(ConditionalWireSearch(presented: $searchPresented, text: $search, filters: $store.filters))
@@ -600,6 +597,7 @@ struct FeedView: View {
             guard phase == .active else { return }
             homeClock = .now
             await store.ready()
+            await store.rebuildPartition(now: homeClock)
             // Skipped when background refresh just brought the feed up to date; at launch the feed-key task
             // above usually wins and this returns at once because a load is already in flight. After an hour
             // away the list is re-ranked as it opens rather than gaining a block of new stories over stale ones.
@@ -616,13 +614,18 @@ struct FeedView: View {
             await PriceWatchStore.shared.restoreActivities()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                let previousClock = homeClock
                 homeClock = .now
+                if !Calendar.current.isDate(previousClock, inSameDayAs: homeClock) {
+                    await store.rebuildPartition(now: homeClock)
+                }
                 await store.sync(.merge, quiet: true)
                 await PushDelegate.syncStockAlerts()
             }
         }
         .task(id: phase == .active ? watchlist.symbols : []) {
             guard phase == .active else { return }
+            await store.rebuildPartition(now: homeClock)
             while !Task.isCancelled {
                 await board.refresh(quotes: watchlist.symbols, sparks: watchlist.symbols)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }

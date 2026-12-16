@@ -25,10 +25,29 @@ struct ChatThread: Identifiable, Codable, Hashable {
 @Observable final class ChatHistory {
     static let shared = ChatHistory()
     private(set) var threads: [ChatThread] = []
+    private(set) var loaded = false
+    @ObservationIgnored private var loadingTask: Task<Void, Never>?
     nonisolated private static let url = URL.applicationSupportDirectory.appending(path: "ask-chats.json")
 
     init() {
-        if let data = try? Data(contentsOf: Self.url), let saved = try? JSONDecoder().decode([ChatThread].self, from: data) { threads = saved }
+        loadingTask = Task { [weak self] in
+            await self?.loadFromDisk()
+        }
+    }
+
+    func preload() async {
+        await loadingTask?.value
+    }
+
+    private func loadFromDisk() async {
+        let saved = await Task.detached(priority: .userInitiated) { () -> [ChatThread]? in
+            guard let data = try? Data(contentsOf: Self.url) else { return nil }
+            return try? JSONDecoder().decode([ChatThread].self, from: data)
+        }.value
+        if let saved, threads.isEmpty {
+            threads = saved
+        }
+        loaded = true
     }
 
     func save(_ thread: ChatThread) {
@@ -178,6 +197,15 @@ struct AskSheet: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { composer }
                 .onChange(of: AppNavigator.shared.askReselections) {
                     if embedded { jumpToLatest(reader) }
+                }
+                .task {
+                    guard embedded, chat.messages.isEmpty, !chat.busy else { return }
+                    await history.preload()
+                    guard chat.messages.isEmpty, !chat.busy,
+                          let latest = history.threads.first(where: { $0.symbol.isEmpty }),
+                          latest.id != thread.id else { return }
+                    thread = latest
+                    chat.messages = latest.messages
                 }
             }
             .navigationTitle(market ? "Ask" : "Ask about \(thread.symbol)")
