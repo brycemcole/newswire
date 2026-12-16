@@ -24,7 +24,7 @@ async function outages(events, failures) {
         url: incident.shortlink ?? `https://${provider.host}`,
         published_at: incident.created_at ? new Date(incident.created_at).toISOString() : undefined,
         category: 'technology',
-        priority: incident.impact === 'critical' ? 'urgent' : 'normal',
+        priority: 'normal',
         tickers: [],
         tags: ['deterministic', 'outage'],
       });
@@ -48,7 +48,7 @@ async function exploitedVulnerabilities(events, failures) {
         url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
         published_at: `${entry.dateAdded}T12:00:00Z`,
         category: 'technology',
-        priority: entry.knownRansomwareCampaignUse === 'Known' ? 'urgent' : 'normal',
+        priority: 'normal',
         tickers: [],
         tags: ['deterministic', 'cyber', 'cve'],
       });
@@ -74,7 +74,7 @@ async function groundStops(events, failures) {
       source: 'FAA',
       url: 'https://nasstatus.faa.gov/',
       category: 'general',
-      priority: list.length >= 3 ? 'urgent' : 'normal',
+      priority: 'normal',
       tickers: [],
       tags: ['deterministic', 'aviation'],
     });

@@ -4,6 +4,10 @@
 
 Never commit tokens, API keys, Plaid credentials, or signing files. Reader/writer tokens live in Cloudflare secrets and Keychain; Plaid keys are entered in the app (see [PLAID.md](PLAID.md)). `.gitignore` already excludes `.env*`, `.dev.vars`, `.secrets/`, `*.p8`, `*.p12`.
 
+## Behavior and safety checks
+
+Exercise the entry point that owns the outcome. Use fixtures at external boundaries and assert what a reader, API client, or subsequent run can observe. For a calculation or policy, check the documented invariant, including inputs that must produce an unavailable result. For state changes, check the result after retry, interruption, or reopen when applicable. Prefer these checks over assertions about private helpers, source text, or a duplicate implementation.
+
 ## Financial-data integrity
 
 - Keep source observation time, fetch time, and computation time distinct. A successful request does not establish data freshness.
@@ -36,7 +40,7 @@ ios/scripts/screenshot.sh ../screenshots/ios/x.png <launch args>
 
 It runs xcodegen, builds for the Simulator, launches the app, and grabs `xcrun simctl io ... screenshot`. Extra arguments are passed to the app as launch arguments. The script only captures the launch screen; to reach a deeper screen (for example Settings > Brokerage Sync), drive the Simulator yourself and run `xcrun simctl io booted screenshot screenshots/ios/name.png`, or add a small `#if DEBUG` launch argument that opens the screen you changed.
 
-**Linux/cloud agents cannot build or run the iOS app.** If you change SwiftUI there, say plainly in your summary that the change is uncompiled and unseen, and rely on the PR's iOS CI job, which only checks that the app compiles. Do not claim iOS UI "works" without a screenshot.
+**Linux/cloud agents cannot build or run the iOS app.** If you change SwiftUI there, say plainly in your summary that the change is uncompiled and unseen, and report the PR's iOS Simulator check results separately. Do not claim iOS UI "works" without a screenshot.
 
 ### What to report
 

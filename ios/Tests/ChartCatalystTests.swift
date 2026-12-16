@@ -30,12 +30,12 @@ struct ChartCatalystTests {
     }
 
     @Test func picksTheHeadlineBehindEachLargeMoveInsteadOfTheLatest() {
-        // Flat for 40 bars, drops 15% across bars 40-44, then flat again.
+        // The announcement coincides with a single 15% drop.
         let start = date("2026-03-02T14:30:00Z")
         let dates = (0..<80).map { ISO8601DateFormatter().string(from: start.addingTimeInterval(Double($0) * 86_400)) }
         var built = self.chart(dates)
         built.points = built.points.map { point in
-            PricePoint(id: point.id, date: point.date, open: nil, close: point.id < 40 ? 100 : point.id < 45 ? 100 - Double(point.id - 39) * 3 : 85, extended: false, run: 0)
+            PricePoint(id: point.id, date: point.date, open: nil, close: point.id < 40 ? 100 : 85, extended: false, run: 0)
         }
         let cause = ChartCatalyst(id: "cause", kind: .news, date: built.points[40].date, title: "Shares plunge as company cuts guidance", detail: nil, source: "Test", tagged: true)
         let unrelated = ChartCatalyst(id: "late", kind: .news, date: built.points[78].date, title: "Company opens new office", detail: nil, source: "Test")

@@ -68,10 +68,11 @@ struct PositionRowsTests {
         #expect(abs((row.value ?? 0) - expected) < expected * 0.05 + 1)
         #expect(row.value != 1800)
         #expect(row.fallback?.text.hasPrefix("≈") == true)
-        // The pill shows the contract's own dollar move from its last trade, not the stock's percent.
-        #expect(row.fallback?.caption == "since last trade")
+        // Use the same contract at yesterday's closing spot (690 less the session gain of 1).
+        let priorValue = model.perShare(at: 689, on: .now) * 200
+        #expect(row.fallback?.caption == "today")
         #expect(row.estimatedMove == row.fallback?.tint)
-        #expect(abs((row.fallback?.tint ?? 0) - (expected - 10 * 200)) < 1e-6)
+        #expect(abs((row.fallback?.tint ?? 0) - (expected - priorValue)) < 0.01)
     }
 
     @Test func optionWithoutPricesShowsNoMoveRatherThanTheStocksPercent() throws {
@@ -102,7 +103,7 @@ struct PositionRowsTests {
 
     @Test func planFundEstimatesTodayFromTheProxyPercentOnItsSyncedValue() throws {
         let data = Data("""
-        {"symbol":"SPY","regularMarketPrice":600,"regularMarketTime":100,"regularMarketChange":6,"regularMarketChangePercent":1,"marketState":"REGULAR"}
+        {"symbol":"SPY","regularMarketPrice":606,"regularMarketTime":\(Int(session.timeIntervalSince1970)),"regularMarketChange":6,"regularMarketChangePercent":1,"marketState":"REGULAR"}
         """.utf8)
         let spy = try #require(MarketQuote(JSONDecoder().decode(YValue.self, from: data)))
         let row = try #require(PositionMoversCard.rows(positions: [fund("SP.500.INDEX.PL.CL.D")], quotes: ["SPY": spy], options: [:], now: session).first)

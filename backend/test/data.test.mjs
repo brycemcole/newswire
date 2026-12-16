@@ -3,16 +3,27 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const bundle = async entry => import(`data:text/javascript,${encodeURIComponent((await build({ entryPoints: [entry], bundle: true, format: 'esm', write: false })).outputFiles[0].text)}`);
-const { fedPath, meetingDates, blsEvents, chokepointRows, form4, ftsQuery, render, minorCurrency, actualFrom, measureFor, parseFigure } = await bundle('src/data.ts');
-const { listing } = await bundle('src/quotes.ts');
+const { fedPath, runTool, actualFrom, measureFor, parseFigure } = await bundle('src/data.ts');
+const { resolve } = await bundle('src/quotes.ts');
 
-test('FOMC calendar parsing keeps scheduled decision days only', () => {
-  const html = `<h4>2026 FOMC Meetings</h4>
-    <div class="fomc-meeting__month"><strong>October</strong></div><div class="fomc-meeting__date">27-28</div>
-    <div class="fomc-meeting__month"><strong>Apr/May</strong></div><div class="fomc-meeting__date">30-1*</div>
-    <div class="fomc-meeting__month"><strong>August</strong></div><div class="fomc-meeting__date">22 (notation vote)</div>
-    <h4>2027 FOMC Meetings</h4><div class="fomc-meeting__month"><strong>January</strong></div><div class="fomc-meeting__date">26-27</div>`;
-  assert.deepEqual(meetingDates(html), ['2026-05-01', '2026-10-28', '2027-01-27']);
+test('the calendar shows scheduled decision days and BLS release times when the weekly sync is empty', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-01T12:00:00Z') });
+  const db = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) };
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).endsWith('.ics')) return new Response(
+      'BEGIN:VEVENT\nDTSTART;TZID=US-Eastern:20261009T083000\nSUMMARY:Employment Situation\nEND:VEVENT');
+    return new Response(`<h4>2026 FOMC Meetings</h4>
+      <div class="fomc-meeting__month"><strong>October</strong></div><div class="fomc-meeting__date">27-28</div>
+      <div class="fomc-meeting__month"><strong>Oct/Nov</strong></div><div class="fomc-meeting__date">31-1*</div>
+      <div class="fomc-meeting__month"><strong>October</strong></div><div class="fomc-meeting__date">22 (notation vote)</div>`);
+  });
+  const calendar = await runTool('calendar', { days: 45 }, { DB: db });
+  assert.deepEqual(calendar.sections.map(section => [section.title, section.rows[0].label, section.rows[0].value]), [
+    ['Friday, Oct 9', 'Employment Situation', '8:30 AM ET'],
+    ['Wednesday, Oct 28', 'USD FOMC rate decision', '2:00 PM ET'],
+    ['Sunday, Nov 1', 'USD FOMC rate decision', '2:00 PM ET'],
+  ]);
+  assert.match(calendar.note, /has not synced/);
 });
 
 test('fed funds futures imply the post-meeting rate', () => {
@@ -25,31 +36,50 @@ test('fed funds futures imply the post-meeting rate', () => {
   assert.equal(path[1].cumulative < -25, true);
 });
 
-test('BLS calendar, chokepoints, Form 4 and full-text helpers', () => {
-  const ics = 'BEGIN:VEVENT\nDTSTART;TZID=US-Eastern:20261009T083000\nSUMMARY:Employment Situation\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART;TZID=US-Eastern:20261014T140000\nSUMMARY:Consumer Price Index\nEND:VEVENT';
-  assert.deepEqual(blsEvents(ics).map(r => [r.label, r.date, r.value]), [['Employment Situation', '2026-10-09', '8:30 AM ET'], ['Consumer Price Index', '2026-10-14', '2:00 PM ET']]);
+test('the chokepoint report shows the change in traffic against the preceding month', async t => {
   const records = Array.from({ length: 37 }, (_, i) => ({ date: `2026-09-${String(i % 30 + 1).padStart(2, '0')}`, portname: 'Strait of Hormuz', n_total: i >= 30 ? 6 : 10, n_tanker: 2 }));
   records.forEach((r, i) => { if (i >= 30) r.date = `2026-10-0${i - 29}`; });
-  const [row] = chokepointRows(records);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ features: records.map(attributes => ({ attributes })) }));
+  const report = await runTool('chokepoints', { name: 'Hormuz' }, {});
+  const [row] = report.sections[0].rows;
   assert.equal(row.value, '6.0 ships/day');
   assert.equal(row.change, -40);
-  const xml = '<rptOwnerName>DOE JANE</rptOwnerName><officerTitle>CFO</officerTitle><nonDerivativeTransaction><transactionCode>S</transactionCode><transactionShares><value>1000</value></transactionShares><transactionPricePerShare><value>50</value></transactionPricePerShare></nonDerivativeTransaction>';
-  assert.deepEqual(form4(xml).map(r => [r.label, r.value]), [['DOE JANE (CFO)', 'Sale 1,000 sh']]);
-  assert.equal(ftsQuery('Fed "rate" OR cuts!'), '"fed"* "rate"* "cuts"*');
-  assert.equal(ftsQuery('a ?'), '');
-  const text = render({ title: 'T', source: 'S', url: 'https://x', as_of: '2026-10-06T00:00:00Z', sections: [{ title: 'Rows', rows: [{ label: 'A', value: '1%', change: 2 }] }] });
-  assert.match(text, /- A: 1% \(\+2\.00%\)/);
-  assert.equal(minorCurrency('GBp'), 'GBP');
-  assert.equal(minorCurrency('USD'), null);
+  assert.match(report.text, /6.0 ships\/day/);
 });
 
-test('exchange-prefixed tickers map to Yahoo listings', () => {
-  assert.equal(listing('TYO', '7203'), '7203.T');
-  assert.equal(listing('HKEX', '700'), '0700.HK');
-  assert.equal(listing('LSE', 'SHEL'), 'SHEL.L');
-  assert.equal(listing('NYSE', 'BRK.B'), 'BRK-B');
-  assert.equal(listing('ETR', 'SAP'), 'SAP.DE');
-  assert.equal(listing('CEO', 'X'), null);
+test('an SEC insider sale reaches the reader with its source and filing date', async t => {
+  const xml = '<rptOwnerName>DOE JANE</rptOwnerName><officerTitle>CFO</officerTitle><nonDerivativeTransaction><transactionCode>S</transactionCode><transactionShares><value>1000</value></transactionShares><transactionPricePerShare><value>50</value></transactionPricePerShare></nonDerivativeTransaction>';
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('company_tickers.json')) return Response.json({ 0: { ticker: 'XYZ', cik_str: 12345, title: 'Example' } });
+    if (url.includes('/submissions/')) return Response.json({ filings: { recent: {
+      form: ['4'], filingDate: ['2026-10-02'], accessionNumber: ['000012345-26-000001'], primaryDocument: ['form4.xml'],
+    } } });
+    return new Response(xml);
+  });
+  const report = await runTool('insider_trades', { symbol: 'XYZ' }, {});
+  const [row] = report.sections[0].rows;
+  assert.deepEqual([row.label, row.value, row.date], ['DOE JANE (CFO)', 'Sale 1,000 sh', '2026-10-02']);
+  assert.match(row.url, /^https:\/\/www.sec.gov\/Archives\//);
+  assert.match(report.text, /Sale 1,000 sh/);
+});
+
+test('quoted listings retain the exchange and trading currency in the reader', async t => {
+  const observed = Date.parse('2026-10-19T15:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: observed });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.includes('/finance/search')) return Response.json({ quotes: [] });
+    const symbol = new URL(url).pathname.split('/').at(-1);
+    return Response.json({ chart: { result: [{ meta: { symbol, currency: symbol === 'SHEL.L' ? 'GBp' : 'USD',
+      regularMarketPrice: 2500, previousClose: 2000, regularMarketTime: observed / 1000 } }] } });
+  });
+  const mentions = await resolve('(TYO:7203) (HKEX:700) (LSE:SHEL) (NYSE:BRK.B) (ETR:SAP) (CEO:X)', 6);
+  assert.deepEqual(mentions.map(m => m.symbol), ['7203.T', '0700.HK', 'SHEL.L', 'BRK-B', 'SAP.DE']);
+  const quotes = await runTool('quote', { symbols: 'SHEL.L,BRK-B' }, {});
+  const [london, nyse] = quotes.sections[0].rows;
+  assert.equal(london.value, '25.00 GBP');
+  assert.equal(london.date, new Date(observed).toISOString());
+  assert.match(quotes.text, /25.00 GBP \(\+25.00%\)/);
+  assert.match(nyse.value, /^2,500$/);
 });
 
 test('US release actuals line up with the forecast for the right period', () => {
@@ -99,7 +129,6 @@ test('public source search parses real RSS and ranks collected coverage', async 
   const rows = publicSourceRows('<rss><channel><item><title>Jobs beat &amp; inflation</title><link>https://news.google.com/rss/articles/example</link><pubDate>Tue, 06 Oct 2026 12:00:00 GMT</pubDate><source url="https://example.com">Publisher</source><description><![CDATA[<b>89K consensus</b>]]></description></item></channel></rss>');
   assert.equal(rows[0].label, 'Jobs beat & inflation');
   assert.equal(rows[0].detail, '89K consensus');
-  const { runTool } = await bundle('src/data.ts');
   const env = { DB: { prepare: () => ({ first: async () => ({ payload: JSON.stringify(rows), updated_at: new Date().toISOString() }) }) } };
   const result = await runTool('source_search', { q: 'jobs consensus' }, env);
   assert.equal(result.sections[0].rows[0].value, 'Publisher');
@@ -107,7 +136,6 @@ test('public source search parses real RSS and ranks collected coverage', async 
 });
 
 test('FRED falls back to a recent collector snapshot and labels its freshness', async () => {
-  const { runTool } = await bundle('src/data.ts');
   const previous = globalThis.fetch;
   globalThis.fetch = async () => new Response('blocked', { status: 403 });
   const updated_at = new Date(Date.now() - 2 * 3600000).toISOString();

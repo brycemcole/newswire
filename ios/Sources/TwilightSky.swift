@@ -11,7 +11,11 @@ struct TwilightSky: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var navigator = AppNavigator.shared
     @State private var start = Date.now
+
+    private var active: Bool { scenePhase == .active && navigator.tab == .today }
 
     var body: some View {
         let offset = scroll.offset
@@ -31,7 +35,7 @@ struct TwilightSky: View {
     private func sky(in size: CGSize) -> some View {
         Group {
             let height = size.height * 0.78
-            TimelineView(.animation(minimumInterval: reduceMotion ? 60 : 1 / 24)) { context in
+            TimelineView(.animation(minimumInterval: reduceMotion ? 60 : 1 / 24, paused: !active)) { context in
                 let elapsed = reduceMotion ? 0 : context.date.timeIntervalSince(start)
                 let sky = SkyState(at: SolarClock.date(for: context.date, since: start))
                 Rectangle()

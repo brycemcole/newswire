@@ -1,0 +1,10 @@
+[Unit]
+Description=Newswire Tier-1 fast breaking headlines monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/newswire
+ExecStart=/usr/bin/node %h/newswire/scripts/monitor/run.mjs --only=headlines --tier=fast --no-impacts
+TimeoutStartSec=90
+UMask=0077

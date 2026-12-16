@@ -16,7 +16,7 @@ enum NewsWidgetFeed {
         signature = key
         publishedAt = now
         let items = picked.map { story in
-            NewsItem(id: story.id, title: story.title, summary: "", source: story.source, published: story.publishedAt,
+            NewsItem(id: story.id, title: WireHeadlineRewriter.shared.headline(for: story), summary: "", source: story.source, published: story.publishedAt,
                      priority: story.priority, category: story.category, tickers: story.tickers, url: story.url)
         }
         WidgetNews(stories: items, updated: now).save()

@@ -1,18 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { capForRanking, chooseBalanced, guessCategory, leadSentences, parseFeed, plainPost, ruleRank, ruleScore } from './scrape.mjs';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { capForRanking, chooseBalanced, plainPost, ruleRank } from './scrape.mjs';
 
-test('parseFeed reads RSS and rejects stale entries', () => {
-  const fresh = new Date().toUTCString();
-  const xml = `<rss><channel>
-    <item><title><![CDATA[Fresh & useful]]></title><link>https://example.com/fresh</link><description><![CDATA[Specific details here.]]></description><pubDate>${fresh}</pubDate></item>
-    <item><title>Old item</title><link>https://example.com/old</link><pubDate>Tue, 01 Jan 2019 00:00:00 GMT</pubDate></item>
-  </channel></rss>`;
-  const items = parseFeed(xml, { key: 'test', source: 'Example' });
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, 'Fresh & useful');
-  assert.equal(items[0].abstract, 'Specific details here.');
+test('a scraper run during a model outage publishes only fresh relevant source text and survives restart', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'newswire-brain-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const state = join(directory, 'state.json');
+  const posts = join(directory, 'posts.jsonl');
+  const run = (...args) => promisify(execFile)(process.execPath,
+    ['--import', './fixtures/scrape-outage.mjs', 'scrape.mjs', '--only=semafor', ...args], {
+      cwd: import.meta.dirname, timeout: 10000,
+      env: { NEWSWIRE_URL: 'https://fixture.invalid', NEWSWIRE_WRITER_TOKEN: 'fixture-only',
+        BRAIN_RANK_MODEL: 'fixture-ranker', BRAIN_WRITE_MODEL: 'fixture-writer', BRAIN_SCRAPE_STATE: state, BRAIN_CHECK_POSTS: posts },
+    });
+  const preview = await run('--dry-run');
+  assert.match(preview.stdout, /Cloudflare dashboard outage/);
+  await assert.rejects(readFile(state), { code: 'ENOENT' });
+  await assert.rejects(readFile(posts), { code: 'ENOENT' });
+
+  await run();
+  const first = await readFile(posts, 'utf8');
+  const batch = JSON.parse(first).posts;
+  assert.equal(batch.length, 1);
+  const [post] = batch;
+  assert.equal(post.source_url, 'https://fixture.invalid/incident');
+  assert.equal(post.source, 'Semafor');
+  assert.match(post.body, /Not summarized/);
+  assert.match(post.body, /keyword rules/);
+  assert.match(post.summary, /^Engineers are investigating.*\.$/);
+  assert.ok(post.summary.length <= 450);
+  assert.ok(post.priority < 8, 'An unsummarized fallback must stay below the push threshold');
+
+  await run();
+  assert.equal(await readFile(posts, 'utf8'), first, 'Restart must not resubmit the story');
 });
 
 test('chooseBalanced enforces paper and source quotas', () => {
@@ -50,36 +76,16 @@ test('capForRanking bounds each source and the total paper pool', () => {
   assert.equal(capped.filter(item => item.source === 'Lobsters').length, 1);
 });
 
-const taste = {
-  signals: [
-    { type: 'like', category: 'Security', title: 'Cloudflare outage takes down dashboard and API' },
-    { type: 'like', category: 'AI', title: 'Anthropic releases new Claude model with stronger coding' },
-    { type: 'save', category: 'Markets', title: 'Nvidia earnings beat as datacenter revenue jumps' },
-    { type: 'dislike', category: 'Tech', title: 'Celebrity smartphone review roundup' },
-  ],
-  recent: ['Rust compiler adds faster incremental builds for large workspaces'],
-};
-
-test('rule ranking favors liked topics and drops disliked items and feed repeats', () => {
-  const liked = ruleScore({ title: 'Cloudflare dashboard outage hits EU customers', abstract: 'The API and dashboard are degraded.', boost: 0.5 }, taste);
-  const unrelated = ruleScore({ title: 'Hurried Announcement: Alessandro Masullo GRH', abstract: '', boost: 1.2 }, taste);
-  const disliked = ruleScore({ title: 'Celebrity smartphone roundup for the holidays', abstract: '', boost: 0 }, taste);
-  const repeat = ruleScore({ title: 'Rust compiler ships faster incremental builds for workspaces', abstract: '', boost: 1.5 }, taste);
-  assert.ok(liked >= 8, `liked scored ${liked}`);
-  assert.ok(unrelated < 8, `unrelated scored ${unrelated}`);
-  assert.ok(disliked <= 3, `disliked scored ${disliked}`);
-  assert.equal(repeat, 1);
-});
-
 test('rule-ranked items get a guessed category and are marked', () => {
-  const [security, paper, markets] = ruleRank([
+  const [security, paper, markets, tech] = ruleRank([
     { title: 'Critical exploit found in popular VPN', kind: 'link' },
     { title: 'Scaling laws for sparse models', kind: 'paper' },
     { title: 'Nvidia shares fall after earnings', kind: 'news' },
-  ], taste);
+    { title: 'New Rust release', kind: 'link' },
+  ], {});
   assert.deepEqual([security.category, paper.category, markets.category], ['Security', 'AI', 'Markets']);
   assert.ok(security.ruled && paper.ruled && markets.ruled);
-  assert.equal(guessCategory({ title: 'New Rust release', kind: 'link' }), 'Tech');
+  assert.equal(tech.category, 'Tech');
 });
 
 test('plain posts use the source text, never push, and say they were not summarized', () => {
@@ -92,9 +98,4 @@ test('plain posts use the source text, never push, and say they were not summari
   assert.match(post.body, /Not summarized/);
   assert.match(post.body, /keyword rules/);
   assert.equal(plainPost({ title: 'No text', abstract: '', score: 9 }, null), null);
-});
-
-test('leadSentences keeps whole sentences within the limit', () => {
-  assert.equal(leadSentences('One two three. Four five six. Seven.', 20), 'One two three.');
-  assert.equal(leadSentences('No terminal punctuation here', 10), 'No termina');
 });

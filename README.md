@@ -54,13 +54,15 @@ The iOS Portfolio tab syncs brokerage positions through Plaid using keys you ent
 
 ## Local development
 
+From the repository root, run `npm --prefix backend ci` and `npm --prefix backend run check` for the Worker, monitor, and service checks. `npm --prefix backend test` runs the same checks. The web workflow uses the pinned Playwright in `scripts/crawler` and runs `scripts/test-web-navigation.cjs` against the synthetic reader. For iOS, generate the project in `ios/` and run the Newswire scheme’s Test action on an iPhone simulator.
+
 Backend: `cd backend`, `npm install`, `npm test`, and `npm run dev`. Use local `.dev.vars` for WRITER_TOKEN (ignored by Git). Apply D1 migrations locally before development. Cloudflare deployment requires Wrangler login, remote migrations, and `wrangler deploy` from backend.
 
 iOS: `cd ios`, `xcodegen generate`, then open `Newswire.xcodeproj`. Build with Xcode beta. Configure the HTTPS backend URL in the app. Physical-device signing and distribution are separate from Simulator validation.
 
 ## CI and TestFlight
 
-`Newswire.xcodeproj` is generated and not committed; `ios/project.yml` is authoritative. Pull requests run backend typecheck/tests and iOS unit tests (`.github/workflows/ci.yml`). Merges to `main` that touch `ios/` archive a Release build on GitHub's `xcode-27` runner and upload it to TestFlight (`.github/workflows/testflight.yml`); it can also be started manually from the Actions tab. Signing is cloud-managed through the App Store Connect API key in repository secrets `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY`. Build numbers derive from the workflow run; bump `MARKETING_VERSION` in `project.yml` for a new release version. `ios/scripts/release.sh` remains the local ad hoc path.
+`Newswire.xcodeproj` is generated and not committed; `ios/project.yml` is authoritative. Pull requests run backend type checking, Worker and service behavior and safety checks, desktop and phone web-reader scenarios, and iOS Simulator checks (`.github/workflows/ci.yml`). Merges to `main` that touch `ios/` archive a Release build on GitHub's `xcode-27` runner and upload it to TestFlight (`.github/workflows/testflight.yml`); it can also be started manually from the Actions tab. Signing is cloud-managed through the App Store Connect API key in repository secrets `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY`. Build numbers derive from the workflow run; bump `MARKETING_VERSION` in `project.yml` for a new release version. `ios/scripts/release.sh` remains the local ad hoc path.
 
 ## Architecture
 

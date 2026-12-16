@@ -1,9 +1,9 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { canonicalUrl } from './headline-dedupe.mjs';
-import { appendHeadlineVersions, migrateLegacyEvidence, withFileLock } from './evidence-store.mjs';
+import { appendHeadlineVersions, migrateLegacyEvidence, withFileLock, writeJSONAtomically } from './evidence-store.mjs';
 
 const normalizedText = value => typeof value === 'string' ? value.normalize('NFKC').replace(/\s+/gu, ' ').trim() : '';
 const headlineContentHash = item => createHash('sha256').update(JSON.stringify({
@@ -56,10 +56,7 @@ export async function archiveHeadlines(items, { now = Date.now(), file = join(ho
     }
     const kept = Object.fromEntries(Object.entries(records).sort((a, b) => b[1].stamp - a[1].stamp));
     await appendHeadlineVersions(evidenceFile, evidence);
-    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-    const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    await writeFile(temporary, JSON.stringify(kept) + '\n', { mode: 0o600 });
-    await rename(temporary, file);
+    await writeJSONAtomically(file, kept);
     return { records: Object.values(kept) };
   });
 }

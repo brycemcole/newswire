@@ -53,6 +53,8 @@ import SwiftUI
                     NavigationStack { ProactiveAgentView() }
                 } else if CommandLine.arguments.contains("-notificationSetupPreview") {
                     NavigationStack { PushSettingsView(preview: PushStatusPreview.fromArguments) }
+                } else if CommandLine.arguments.contains("-wireFeedPreview") {
+                    WireFeedPreview()
                 } else if CommandLine.arguments.contains("-savedStoriesPreview") {
                     SavedStoriesPreview()
                 } else if CommandLine.arguments.contains("-institutionalPreview") {
@@ -295,7 +297,7 @@ struct SavedStory: Codable, Identifiable {
     var color: Color { custom ?? accent.color }
 }
 
-private enum FeedDestination: Hashable { case explore }
+private enum FeedDestination: Hashable { case explore, quant }
 
 private struct ConditionalWireSearch: ViewModifier {
     @Binding var presented: Bool
@@ -337,8 +339,11 @@ struct FeedView: View {
     @State private var alertSymbol: MarketSymbol?
     @State private var skyScroll = SkyScroll()
     @AppStorage("headlinesOnly") private var headlinesOnly = false
+    @AppStorage("feedLayout") private var feedLayout = "wire"
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isWireLayout: Bool { feedLayout != "editorial" }
 
     private var hidesMarketDock: Bool {
         TerminalExploreVisibility.shared.isVisible || DataScreen.designedPaths.contains(dataRoute?.path ?? "")
@@ -374,7 +379,7 @@ struct FeedView: View {
                     } else if !store.restored {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
-                    } else if store.stories.isEmpty && store.error == nil && (store.loading || !store.hasLoaded) {
+                    } else if store.stories.isEmpty && (store.loading || !store.hasLoaded) {
                         ProgressView("Loading stories…")
                             .frame(maxWidth: .infinity).padding(.vertical, 24)
                             .listRowBackground(Color.clear)
@@ -391,21 +396,80 @@ struct FeedView: View {
                             Button("Retry") { Task { await store.sync(.replace) } }
                         }.font(.caption).padding(.vertical, 8)
                     }
-                    let olderTrigger = store.olderTriggerID
-                    ForEach(store.stories) { story in
-                        StoryRow(story: story, showSummary: !headlinesOnly)
-                            .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
-                            .id(story.id)
-                            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.visible)
-                            .onAppear {
-                                // Start the next page well before the end so scrolling never waits on the network.
-                                if story.id == olderTrigger { Task { await store.loadOlder() } }
-                                if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
-                                    for next in store.stories.dropFirst(index + 1).prefix(6).reversed() { Summarizer.shared.request(next, ahead: true) }
+                    if isWireLayout {
+                        if showsHome && store.category.isEmpty {
+                            let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+                            let watched = Set(Watchlist.shared.symbols).union(held)
+                            let partition = StoryRanking.partition(store.stories, topLimit: 5, holdings: held, symbols: watched, now: homeClock)
+                            let wireTrigger = store.cursor != nil ? (partition.wire.dropLast(12).last?.id ?? partition.wire.last?.id) : nil
+                            if !partition.top.isEmpty {
+                                WireSectionHeader(title: "Top Today", detail: nil)
+                                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 3, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                ForEach(Array(partition.top.enumerated()), id: \.element.id) { index, story in
+                                    WireRow(story: story, rank: index + 1)
+                                        .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
+                                        .id("top:\(story.id)")
+                                        .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.visible)
+                                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                                 }
                             }
+                            ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
+                                WireSectionHeader(
+                                    title: dayIndex == 0 ? (day.isToday ? "Wire" : "Wire · \(day.label)") : day.label,
+                                    detail: dayIndex == 0 ? "Newest first" : nil
+                                )
+                                .listRowInsets(EdgeInsets(top: dayIndex == 0 ? 12 : 10, leading: 16, bottom: 3, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                ForEach(day.stories) { story in
+                                    WireRow(story: story)
+                                        .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
+                                        .id(story.id)
+                                        .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.visible)
+                                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                        .onAppear {
+                                            if story.id == wireTrigger { Task { await store.loadOlder() } }
+                                        }
+                                }
+                            }
+                        } else {
+                            let olderTrigger = store.olderTriggerID
+                            ForEach(store.stories) { story in
+                                WireRow(story: story, showDay: true)
+                                    .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
+                                    .id(story.id)
+                                    .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.visible)
+                                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                    .onAppear {
+                                        if story.id == olderTrigger { Task { await store.loadOlder() } }
+                                    }
+                            }
+                        }
+                    } else {
+                        let olderTrigger = store.olderTriggerID
+                        ForEach(store.stories) { story in
+                            StoryRow(story: story, showSummary: !headlinesOnly)
+                                .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
+                                .id(story.id)
+                                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.visible)
+                                .onAppear {
+                                    // Start the next page well before the end so scrolling never waits on the network.
+                                    if story.id == olderTrigger { Task { await store.loadOlder() } }
+                                    if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
+                                        for next in store.stories.dropFirst(index + 1).prefix(6).reversed() { Summarizer.shared.request(next, ahead: true) }
+                                    }
+                                }
+                        }
                     }
                     if store.cursor != nil {
                         Button { Task { await store.loadOlder() } } label: {
@@ -419,6 +483,7 @@ struct FeedView: View {
                 .listSectionSpacing(0)
                 .listSectionSeparator(.hidden)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: headlinesOnly)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: feedLayout)
                 .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
                 .scrollContentBackground(.hidden)
                 .background { TwilightSky(scroll: skyScroll) }
@@ -439,6 +504,10 @@ struct FeedView: View {
                     Summarizer.shared.scrolling = phase.isScrolling
                 }
                 .task(id: store.stories.prefix(40).map(\.id)) {
+                    let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+                    let watched = Set(Watchlist.shared.symbols).union(held)
+                    let partition = StoryRanking.partition(store.stories, topLimit: 5, holdings: held, symbols: watched, now: homeClock)
+                    WireHeadlineRewriter.shared.enqueue(partition.top + Array(partition.wire.prefix(30)), limit: 35)
                     Summarizer.shared.preload(store.stories)
                 }
                 .modifier(ConditionalWireSearch(presented: $searchPresented, text: $search, filters: $store.filters))
@@ -459,16 +528,27 @@ struct FeedView: View {
                     }
                     .asksAbout(AskContext(screen: "The Newswire data page \(route.path)" + (route.items.isEmpty ? "" : " with " + route.items.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")) + "."))
                 }
-                .navigationDestination(for: FeedDestination.self) { _ in
-                    TerminalExploreView { token in
-                        marketDepth = nil
-                        open(quote: token)
+                .navigationDestination(for: FeedDestination.self) { destination in
+                    switch destination {
+                    case .explore:
+                        TerminalExploreView { token in
+                            marketDepth = nil
+                            open(quote: token)
+                        }
+                    case .quant:
+                        QuantForecastView(pushed: true).dockClearance()
                     }
                 }
                 .navigationTitle(Date.now.formatted(.dateTime.month(.abbreviated).day()))
                 .navigationSubtitle(subtitle)
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { store.path.append(FeedDestination.quant) } label: {
+                            Image(systemName: "waveform.path.ecg").frame(width: 32, height: 32).contentShape(.rect)
+                        }
+                        .accessibilityLabel("Quant forecasts")
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button { store.path.append(MarketOutlookRoute()) } label: { Label("Market Outlook", systemImage: "chart.line.uptrend.xyaxis") }
@@ -479,6 +559,11 @@ struct FeedView: View {
                             Button { showingSaved = true } label: { Label("Saved Stories", systemImage: "bookmark") }
                             Divider()
                             Button { searchPresented = true } label: { Label("Search the Wire", systemImage: "magnifyingglass") }
+                            Button {
+                                feedLayout = isWireLayout ? "editorial" : "wire"
+                            } label: {
+                                Label(isWireLayout ? "Card View" : "Wire View", systemImage: isWireLayout ? "rectangle.grid.1x2" : "list.bullet.below.rectangle")
+                            }
                         } label: {
                             Image(systemName: "ellipsis")
                                 .frame(width: 32, height: 32)
@@ -1671,6 +1756,7 @@ extension Story {
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("headlinesOnly") private var headlinesOnly = false
+    @AppStorage("feedLayout") private var feedLayout = "wire"
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
     let store: FeedStore
     var body: some View {
@@ -1682,13 +1768,15 @@ struct SettingsView: View {
                     NavigationLink { PriceWatchView() } label: { SettingsLabel("Price Targets", "chart.line.uptrend.xyaxis", .blue) }
                 }
                 Section {
-                    Toggle(isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 })) {
-                        SettingsLabel("Show Summaries", "text.alignleft", .gray)
+                    Picker(selection: $feedLayout) {
+                        Text("Wire").tag("wire")
+                        Text("Cards").tag("editorial")
+                    } label: { SettingsLabel("Feed Style", "list.bullet.below.rectangle", .orange) }
+                    if feedLayout == "editorial" {
+                        Toggle(isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 })) {
+                            SettingsLabel("Show Summaries", "text.alignleft", .gray)
+                        }
                     }
-                    Picker(selection: $homeOrder) {
-                        Text("Markets First").tag("marketsFirst")
-                        Text("News First").tag("newsFirst")
-                    } label: { SettingsLabel("Home Order", "list.bullet", .indigo) }
                     ColorPicker(selection: Binding(get: { Theme.shared.color }, set: { Theme.shared.custom = $0 }), supportsOpacity: false) {
                         SettingsLabel("Accent Color", "paintpalette.fill", Theme.shared.color)
                     }

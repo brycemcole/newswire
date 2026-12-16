@@ -7,7 +7,9 @@ import { promisify } from 'node:util';
 const bird = process.env.BIRD_BIN ?? join(homedir(), '.local', 'bin', 'bird');
 const loginFile = process.env.BIRD_ENV ?? join(homedir(), '.config', 'bird', 'x.env');
 const cacheFile = join(homedir(), '.config', 'newswire', 'x-timeline.json');
+const fastCacheFile = join(homedir(), '.config', 'newswire', 'x-timeline-fast.json');
 const interval = Number(process.env.X_POLL_MINUTES ?? 5) * 60000;
+const fastInterval = Number(process.env.X_FAST_POLL_MINUTES ?? 2) * 60000;
 export const accountGroups = [
   ['Bloomberg', 'business'],
   ['markets'],
@@ -91,17 +93,25 @@ async function articleLink(link) {
 }
 
 // Separate publisher groups prevent a prolific account from filling the entire intake.
-export async function timeline() {
-  const cached = JSON.parse(await readFile(cacheFile, 'utf8').catch(() => '{}'));
-  if (cached.sources === sourceVersion && cached.at && Date.now() - Date.parse(cached.at) < interval) return { items: cached.items ?? [], failures: cached.failures ?? [] };
+export async function timeline({ curatedOnly = false, discoveryOnly = false } = {}) {
+  const activeSources = curatedOnly
+    ? timelineSources.filter(source => source.curated)
+    : discoveryOnly
+      ? timelineSources.filter(source => !source.curated)
+      : timelineSources;
+  const activeCache = curatedOnly ? fastCacheFile : cacheFile;
+  const activeInterval = curatedOnly ? fastInterval : interval;
+  const activeVersion = JSON.stringify(activeSources);
+  const cached = JSON.parse(await readFile(activeCache, 'utf8').catch(() => '{}'));
+  if (cached.sources === activeVersion && cached.at && Date.now() - Date.parse(cached.at) < activeInterval) return { items: cached.items ?? [], failures: cached.failures ?? [] };
   const env = { ...process.env, ...await login() };
-  const settled = await Promise.allSettled(timelineSources.map(async source => {
+  const settled = await Promise.allSettled(activeSources.map(async source => {
     const { stdout } = await promisify(execFile)(bird, [...source.args, '--json', '--plain', '--timeout', '20000'], {
       env, timeout: 45000, maxBuffer: 16 * 1024 * 1024,
     });
     return sourceItems(JSON.parse(stdout), source);
   }));
-  const failures = settled.flatMap((entry, index) => entry.status === 'rejected' ? [`X source ${timelineSources[index].name}: query failed`] : []);
+  const failures = settled.flatMap((entry, index) => entry.status === 'rejected' ? [`X source ${activeSources[index].name}: query failed`] : []);
   if (settled.every(entry => entry.status === 'rejected')) throw new Error('All X source queries failed');
   const known = new Map((cached.items ?? []).map(item => [item.guid, item.url]));
   const posts = new Map(settled.filter(entry => entry.status === 'fulfilled').flatMap(entry => entry.value).map(item => [item.guid, item]));
@@ -109,7 +119,7 @@ export async function timeline() {
     const url = known.get(item.guid)?.startsWith('https://x.com/') === false ? known.get(item.guid) : await articleLink(link);
     return linkedArticle(item, url);
   }));
-  await mkdir(dirname(cacheFile), { recursive: true, mode: 0o700 });
-  await writeFile(cacheFile, `${JSON.stringify({ at: new Date().toISOString(), sources: sourceVersion, items: fresh, failures })}\n`, { mode: 0o600 });
+  await mkdir(dirname(activeCache), { recursive: true, mode: 0o700 });
+  await writeFile(activeCache, `${JSON.stringify({ at: new Date().toISOString(), sources: activeVersion, items: fresh, failures })}\n`, { mode: 0o600 });
   return { items: fresh, failures };
 }

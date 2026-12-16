@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { parseJSON, runAgent } = await import('../../scripts/research-service/llm.mjs');
+const { runAgent } = await import('../../scripts/research-service/llm.mjs');
 const { parseBingNews, parseDuckDuckGo, searchArchive } = await import('../../scripts/research-service/tools.mjs');
 const { answerQueue } = await import('../../scripts/research-service/agent.mjs');
 
-test('runAgent executes tool calls, returns tool output to the model and parses the final JSON', async () => {
-  process.env.DEEPSEEK_API_KEY = 'test-only';
+process.env.DEEPSEEK_API_KEY = 'test-only';
+
+test('The research service executes tool calls, returns tool output to the model and parses the final JSON', async () => {
   const requests = [];
   const original = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -31,9 +32,19 @@ test('runAgent executes tool calls, returns tool output to the model and parses 
   } finally { globalThis.fetch = original; }
 });
 
-test('parseJSON tolerates fences and surrounding prose', () => {
-  assert.deepEqual(parseJSON('Here you go:\n{"a":1}\nThanks'), { a: 1 });
-  assert.throws(() => parseJSON('no json'), /no JSON/);
+test('research retries a malformed answer and fails visibly when the retry budget is spent', async t => {
+  let reply = 'no json';
+  t.mock.method(globalThis, 'fetch', async () => {
+    const content = reply;
+    reply = 'Here is the result: {"verdict":"unresolved"}';
+    return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 } });
+  });
+  const options = { system: 'Research', prompt: 'Review evidence', tools: [] };
+  const recovered = await runAgent({ ...options, maxSteps: 1 });
+  assert.deepEqual(recovered.result, { verdict: 'unresolved' });
+  reply = 'no json';
+  await assert.rejects(runAgent({ ...options, maxSteps: 0 }), /no JSON object/);
 });
 
 test('open-web parsers unwrap redirect links and keep publishers', () => {

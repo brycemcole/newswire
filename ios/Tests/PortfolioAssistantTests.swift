@@ -65,8 +65,12 @@ import Testing
         #expect(store.items.count == 2)
     }
 
-    @Test func toolDefinitionsMatchToolNames() {
+    @Test func unsupportedBrokerageActionsAreNeitherOfferedNorExecuted() async {
         let names = PortfolioAssistant.definitions.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
-        #expect(names == PortfolioAssistant.toolNames)
+        #expect(Set(names) == ["portfolio_status", "portfolio_positions", "portfolio_refresh", "portfolio_reconnect", "portfolio_remove_brokerage"])
+        for action in ["portfolio_trade", "portfolio_transfer"] {
+            let result = await PortfolioAssistant.run(action, arguments: "{}", progress: { _ in })
+            #expect(result == nil)
+        }
     }
 }

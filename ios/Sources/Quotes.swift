@@ -240,6 +240,10 @@ extension NewswireAPI {
         let move = Double.random(in: -4...4)
         return Quote(symbol: symbol, name: symbol + " Corp", match: nil, currency: "USD", exchange: "NMS", state: "regular", price: 100 + move, change: move, changePercent: move, previousClose: 100, time: .now, extended: nil, points: (0..<40).map { _ in Double.random(in: 95...105) }, extendedPoints: [], url: URL(string: "https://example.com/\(symbol)")!)
     }
+
+    func seedPreview(_ found: [Quote]) {
+        store(found)
+    }
     #endif
 
     private func setResolved(_ symbols: [String], for id: String) {

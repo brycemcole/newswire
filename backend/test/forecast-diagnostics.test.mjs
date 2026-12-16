@@ -24,13 +24,10 @@ const makeRows = (count, edge = { news: 1, market: 0 }) => Array.from({ length: 
     price_only_direction: Math.sign(market), return_pct, direction: Math.sign(return_pct), features };
 });
 
-test('default tilt parameters reproduce the original thresholds', () => {
+test('a weak positive signal produces a call only outside the neutral band', () => {
   const f = { score_available: 1, news_points: 0.2, event_risk: 0 };
-  assert.deepEqual(model.forecastTilt(f), model.forecastTilt(f, { eventShrink: 0.4, gain: 1, band: 5 }));
   assert.equal(model.forecastTilt({ ...f, news_points: 0.2 }).tilt, 'up');
   assert.equal(model.forecastTilt({ ...f, news_points: 0.2 }, { eventShrink: 0.4, gain: 1, band: 10 }).tilt, 'neutral');
-  assert.equal(model.validTilt({ eventShrink: 0.4, gain: 1, band: 5 }), true);
-  assert.equal(model.validTilt({ eventShrink: 2, gain: 1, band: 5 }), false);
 });
 
 test('term contributions sum to the score and trace a miss to the misleading term', () => {

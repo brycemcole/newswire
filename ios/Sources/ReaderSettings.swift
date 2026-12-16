@@ -96,8 +96,10 @@ import UIKit
 
     private func restore() async {
         let summaries = Task { await Summarizer.shared.load() }
+        let wireHeadlines = Task { await WireHeadlineRewriter.shared.load() }
         let loaded = await Self.readSnapshots()
         await summaries.value
+        await wireHeadlines.value
         for (key, value) in loaded where Self.snapshots[key] == nil { Self.snapshots[key] = value }
         restoreCache()
         let current = generation
@@ -107,39 +109,21 @@ import UIKit
         restored = true
     }
 
-    /// Application Support rather than Caches: iOS purges Caches under storage pressure, which left the feed empty whenever a load failed.
     nonisolated private static func cacheFileURL() -> URL {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appending(path: "newswire-pages.json")
-    }
-
-    nonisolated private static var legacyCacheFileURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-pages.json")
     }
 
     @concurrent nonisolated private static func readSnapshots() async -> [String: PageSnapshot] {
-        for url in [cacheFileURL(), legacyCacheFileURL] {
-            if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) {
-                return decoded
-            }
-        }
-        return [:]
+        guard let data = try? Data(contentsOf: cacheFileURL()),
+              let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) else { return [:] }
+        return decoded
     }
 
     private var cachedSelection: PageSnapshot? {
         if let snapshot = Self.snapshots[cacheKey] { return snapshot }
-        guard query.isEmpty, filters.isEmpty, let all = Self.lastFullFeed(serverURL: serverURL) else { return nil }
-        // Nothing saved for this exact view: show the last full feed read (narrowed to the category) so a failed load still shows stories.
-        let stories = category.isEmpty ? all.stories : all.stories.filter { $0.category == category }
-        return PageSnapshot(stories: stories, cursor: nil, fetchedAt: nil)
-    }
-
-    /// The unfiltered feed for this server, or failing that the newest unfiltered feed saved from any server.
-    private static func lastFullFeed(serverURL: String) -> PageSnapshot? {
-        if let snapshot = snapshots[key(serverURL: serverURL)] { return snapshot }
-        return snapshots.filter { $0.key.hasPrefix("feed|") && $0.key.hasSuffix("||") && !$0.value.stories.isEmpty }
-            .max { ($0.value.fetchedAt ?? .distantPast) < ($1.value.fetchedAt ?? .distantPast) }?.value
+        guard !category.isEmpty, query.isEmpty, filters.isEmpty,
+              let all = Self.snapshots[Self.key(serverURL: serverURL)] else { return nil }
+        return PageSnapshot(stories: all.stories.filter { $0.category == category }, cursor: nil, fetchedAt: nil)
     }
 
     private func restoreCache() {
@@ -230,6 +214,7 @@ import UIKit
         let work = Task {
             await backgroundRefresh()
             let top = Array(stories.prefix(40))
+            await WireHeadlineRewriter.shared.prepare(top, limit: 30)
             await Summarizer.shared.prepare(top, summarize: true)
             await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
         }
@@ -256,6 +241,7 @@ import UIKit
         await Self.persist().value
         guard !Task.isCancelled else { return }
         let top = Array(stories.prefix(30))
+        await WireHeadlineRewriter.shared.prepare(top, limit: 24)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
         guard !Task.isCancelled else { return }
         // Article pages give images to stories without one; fetch a few, then warm those images too.
@@ -365,11 +351,24 @@ import UIKit
         loading = true
         defer { if generation == current { loading = false } }
         do {
-            let page = try await first(NewswireAPI(baseURL: baseURL), limit: replacing ? 100 : 50)
+            let api = NewswireAPI(baseURL: baseURL)
+            let includeDayTop = replacing && category.isEmpty && query.isEmpty && filters.isEmpty
+            async let mainPage = first(api, limit: replacing ? 100 : 50)
+            async let breakingPage: StoryPage? = includeDayTop
+                ? (try? await api.feedPage(limit: 10, category: "", query: "", filters: [.priority("breaking")]))
+                : nil
+            async let urgentPage: StoryPage? = includeDayTop
+                ? (try? await api.feedPage(limit: 15, category: "", query: "", filters: [.priority("urgent")]))
+                : nil
+            let page = try await mainPage
+            let extra = ([await breakingPage, await urgentPage].compactMap { $0 }).flatMap(\.stories)
             try Task.checkCancellation()
             guard generation == current else { return false }
             if replacing {
-                let ranked = await rank(page.stories, query: query)
+                let cutoff = Date.now.addingTimeInterval(-24 * 3600)
+                var seenIDs = Set(page.stories.map(\.id))
+                let combined = page.stories + extra.filter { $0.publishedAt >= cutoff && seenIDs.insert($0.id).inserted }
+                let ranked = await rank(combined, query: query)
                 guard generation == current else { return false }
                 stories = ranked
                 cursor = page.nextCursor

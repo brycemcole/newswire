@@ -46,7 +46,12 @@ nonisolated struct ArticlePage: Sendable {
     @ObservationIgnored private var stamps: [String: Date] = [:]
     /// Set by the feed while the list is moving; results wait for it to settle before they change a row.
     @ObservationIgnored var scrolling = false {
-        didSet { if !scrolling && oldValue { QuoteStore.shared.flushUpdates() } }
+        didSet {
+            if !scrolling && oldValue {
+                QuoteStore.shared.flushUpdates()
+                WireHeadlineRewriter.shared.flushUpdates()
+            }
+        }
     }
     /// Stories on screen, most recently shown first, then the stories just below them.
     @ObservationIgnored private var onScreen: [Story] = []

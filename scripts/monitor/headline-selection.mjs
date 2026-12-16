@@ -9,12 +9,21 @@ function roundRobin(entries, preferred, limit) {
   const ordered = [...groups.values()].sort((a, b) =>
     Number(Boolean(a[0].item.x)) - Number(Boolean(b[0].item.x)) ||
     (priority.get(a[0].item.publisher.toLowerCase()) ?? preferred.length) - (priority.get(b[0].item.publisher.toLowerCase()) ?? preferred.length));
-  for (const group of ordered) group.sort((a, b) => b.item.stamp - a.item.stamp);
+  for (const group of ordered) group.sort((a, b) => (b.velocity?.count ?? 0) - (a.velocity?.count ?? 0) || b.item.stamp - a.item.stamp);
   const selected = [];
+  // Multi-outlet breaking clusters jump straight to the front of the batch so they are never queued behind routine RSS volume.
+  const boosted = entries.filter(entry => !entry.item.x && (entry.velocity?.count ?? 0) >= 2)
+    .sort((a, b) => (b.velocity?.count ?? 0) - (a.velocity?.count ?? 0) || b.item.stamp - a.item.stamp);
+  const picked = new Set();
+  for (const entry of boosted) {
+    if (selected.length >= limit) break;
+    selected.push(entry);
+    picked.add(entry);
+  }
   for (let round = 0; selected.length < limit; round++) {
     let added = false;
     for (const group of ordered) {
-      if (group[round]) { selected.push(group[round]); added = true; }
+      if (group[round] && !picked.has(group[round])) { selected.push(group[round]); picked.add(group[round]); added = true; }
       if (selected.length === limit) break;
     }
     if (!added) break;

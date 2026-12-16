@@ -3,9 +3,8 @@ import test from 'node:test';
 import { build } from 'esbuild';
 
 const bundle = async entry => import(`data:text/javascript,${encodeURIComponent((await build({ entryPoints: [entry], bundle: true, format: 'esm', write: false })).outputFiles[0].text)}`);
-const { calculatePulse, scoreMarket } = await bundle('src/market-pulse.ts');
+const { calculatePulse, marketInstruments } = await bundle('src/market-pulse.ts');
 const { inputsAt, lastCashClose } = await bundle('src/market-inputs.ts');
-const { marketInstruments } = await bundle('src/market-pulse.ts');
 const hourMs = 3600000, barMs = 300000;
 // Prices are 50 everywhere except the bars ending at the marked instants (100) and at t (110).
 const barsFor = (symbol, t, marks) => {
@@ -15,29 +14,30 @@ const barsFor = (symbol, t, marks) => {
 };
 const dayChange = (id, symbol, t, baselineEnd) => inputsAt([barsFor(symbol, t, { [baselineEnd]: 100, [t]: 110 })], t).find(i => i.id === id).change_day;
 const cutoff = '2026-10-12T15:00:00Z', t = Date.parse(cutoff);
+const marketReport = (market, symbol) => calculatePulse([], cutoff, symbol, false, { market }).components.market;
 const input = (id, change_day, change_hour = 0, status = 'live') => ({ id, label: id, symbol: id, unit: id === 'yield' ? 'bp' : 'pct', price: 1, price_at: cutoff, change_day, change_hour, status });
 const calm = () => ['oil', 'yen', 'vix', 'yield', 'futures'].map(id => input(id, 0));
 const withInput = (id, day, hour) => calm().map(i => i.id === id ? input(id, day, hour) : i);
 
 test('an oil spike hurts the broad market and airlines but helps energy', () => {
   const spike = withInput('oil', 5, 2);
-  const spy = scoreMarket(spike, 'SPY').points, xle = scoreMarket(spike, 'XLE').points, dal = scoreMarket(spike, 'DAL').points;
+  const spy = marketReport(spike, 'SPY').points, xle = marketReport(spike, 'XLE').points, dal = marketReport(spike, 'DAL').points;
   assert.ok(spy < -4 && xle > 6 && dal < spy, JSON.stringify({ spy, xle, dal }));
-  assert.equal(scoreMarket(calm(), 'SPY').points, 0);
+  assert.equal(marketReport(calm(), 'SPY').points, 0);
 });
 
 test('a sudden one-hour move registers before the 24-hour change catches up', () => {
-  assert.ok(scoreMarket(withInput('futures', 0, -0.6), 'SPY').points < -1.5);
+  assert.ok(marketReport(withInput('futures', 0, -0.6), 'SPY').points < -1.5);
 });
 
 test('yen moves have symmetric effects around neutral', () => {
-  assert.ok(scoreMarket(withInput('yen', -1.5, -0.5), 'SPY').points < -2);
-  assert.equal(scoreMarket(withInput('yen', 1.5, 0.5), 'SPY').points, -scoreMarket(withInput('yen', -1.5, -0.5), 'SPY').points);
+  assert.ok(marketReport(withInput('yen', -1.5, -0.5), 'SPY').points < -2);
+  assert.equal(marketReport(withInput('yen', 1.5, 0.5), 'SPY').points, -marketReport(withInput('yen', -1.5, -0.5), 'SPY').points);
 });
 
 test('stale or missing prices never stand in for current conditions', () => {
   const weekend = calm().map(i => ({ ...i, status: 'stale' }));
-  assert.equal(scoreMarket(weekend, 'SPY').status, 'unavailable');
+  assert.equal(marketReport(weekend, 'SPY').status, 'unavailable');
   const noNews = calculatePulse([], cutoff, 'SPY', false, { market: weekend });
   assert.equal(noNews.status, 'no_coverage');
   assert.equal(noNews.score, null);
@@ -123,7 +123,7 @@ test('the explanation leads with a plain call and the biggest driver', async () 
 test('all formerly asymmetric inputs cancel for equal opposite moves across profiles', () => {
   for (const symbol of ['SPY', 'QQQ', 'XLE', 'DAL']) for (const id of ['yen', 'vix', 'yield', 'credit', 'dollar']) {
     const base = ['yen', 'vix', 'yield', 'credit', 'dollar'].map(key => input(key, 0));
-    const points = sign => scoreMarket(base.map(i => i.id === id ? input(id, sign * 0.5, sign * 0.2) : i), symbol).points;
+    const points = sign => marketReport(base.map(i => i.id === id ? input(id, sign * 0.5, sign * 0.2) : i), symbol).points;
     assert.equal(points(1) + points(-1), 0, `${symbol} ${id}`);
   }
 });
@@ -152,16 +152,16 @@ test('the yield input is Treasury note futures, where a rising price is good for
 
 test('VIX term structure: backwardation is a headwind, a calm curve a tailwind', () => {
   const level = (id, price) => ({ id, label: id, symbol: id, unit: 'ratio', price, price_at: cutoff, change_day: null, change_hour: null, status: 'live' });
-  const pointsFor = price => scoreMarket([level('vix_term', price)], 'SPY').inputs.find(i => i.id === 'vix_term').points;
+  const pointsFor = price => marketReport([level('vix_term', price)], 'SPY').inputs.find(i => i.id === 'vix_term').points;
   assert.ok(pointsFor(1.05) < 0, String(pointsFor(1.05)));
   assert.ok(pointsFor(0.85) > 0, String(pointsFor(0.85)));
 });
 
 test('a 3-session S&P drop adds mild support, and the drawdown counts against the SPY exposure', () => {
   const drop = { id: 'drawdown', label: 'drawdown', symbol: 'SPY', unit: 'pct', price: 500, price_at: cutoff, change_day: -4, change_hour: null, status: 'live' };
-  const row = scoreMarket([drop], 'SPY').inputs.find(i => i.id === 'drawdown');
+  const row = marketReport([drop], 'SPY').inputs.find(i => i.id === 'drawdown');
   assert.ok(row.points > 0 && row.points < 4, String(row.points));
-  assert.ok(scoreMarket([drop], 'XLE').inputs.find(i => i.id === 'drawdown').points < row.points);
+  assert.ok(marketReport([drop], 'XLE').inputs.find(i => i.id === 'drawdown').points < row.points);
 });
 
 test('a drawdown on a Sunday night compares with the prior Tuesday 4 PM New York close', () => {
@@ -178,7 +178,7 @@ test('VIX term and drawdown appear in the inputs and count toward live inputs', 
   assert.equal(ratio.price, 0.833);
   assert.equal(ratio.status, 'live');
   assert.equal(drawdown.status, 'live');
-  assert.equal(scoreMarket(rows, 'SPY').live_inputs, 3);
+  assert.equal(marketReport(rows, 'SPY').live_inputs, 3);
 });
 
 // Bellwether bars: price 100 before the 4 PM close, the given price for every bar after it.
@@ -198,7 +198,7 @@ test('pre-market basket is live at 07:00 ET with six fresh bellwethers and score
   const row = premarket(mondaySevenAm, allUp);
   assert.equal(row.status, 'live');
   assert.equal(row.members.length, 6);
-  const scored = scoreMarket([row], 'SPY').inputs.find(i => i.id === 'premarket');
+  const scored = marketReport([row], 'SPY').inputs.find(i => i.id === 'premarket');
   assert.equal(scored.change_day, 1);
   assert.equal(scored.points, 4.57);
   assert.ok(scored.points > 0);
@@ -207,7 +207,7 @@ test('pre-market basket is live at 07:00 ET with six fresh bellwethers and score
 test('pre-market basket is stale at 20:00 ET and at 11:00 ET even with fresh bellwethers', () => {
   assert.equal(premarket(mondayEightPm, allUp).status, 'stale');
   assert.equal(premarket(mondayElevenAm, allUp).status, 'stale');
-  assert.equal(scoreMarket([premarket(mondayElevenAm, allUp)], 'SPY').inputs.find(i => i.id === 'premarket').points, 0);
+  assert.equal(marketReport([premarket(mondayElevenAm, allUp)], 'SPY').inputs.find(i => i.id === 'premarket').points, 0);
 });
 
 test('pre-market basket needs at least five fresh bellwethers', () => {
@@ -216,10 +216,10 @@ test('pre-market basket needs at least five fresh bellwethers', () => {
 
 test('pre-market basket weights differ by profile: QQQ follows NVDA, XLE follows XOM', () => {
   const row = premarket(mondaySevenAm, { NVDA: 102, MSFT: 101, AAPL: 101, AMZN: 101, XOM: 97, CVX: 100 });
-  const scored = scoreMarket([row], 'SPY');
+  const scored = marketReport([row], 'SPY');
   assert.equal(scored.inputs.find(i => i.id === 'premarket').change_day, 0.93);
-  const qqq = scoreMarket([row], 'QQQ').inputs.find(i => i.id === 'premarket');
-  const xle = scoreMarket([row], 'XLE').inputs.find(i => i.id === 'premarket');
+  const qqq = marketReport([row], 'QQQ').inputs.find(i => i.id === 'premarket');
+  const xle = marketReport([row], 'XLE').inputs.find(i => i.id === 'premarket');
   assert.equal(qqq.change_day, 1.22);
   assert.equal(xle.change_day, -0.97);
   assert.ok(qqq.points > 0 && xle.points < 0, JSON.stringify({ qqq: qqq.points, xle: xle.points }));
@@ -235,7 +235,7 @@ test('missing baselines are not live, do not score, and do not look neutral to t
   const noBaseline = ['ES=F', 'CL=F', 'JPY=X'].map(symbol => ({ symbol, times: [at - 5 * 60000], closes: [100], live: null }));
   const inputs = inputsAt(noBaseline, at);
   assert.ok(inputs.filter(i => ['futures', 'oil', 'yen'].includes(i.id)).every(i => i.status === 'unavailable' && i.change_day === null && i.price === 100));
-  const market = scoreMarket(inputs, 'SPY');
+  const market = marketReport(inputs, 'SPY');
   assert.equal(market.live_inputs, 0);
   assert.equal(market.status, 'unavailable');
   assert.equal(market.points, 0);
@@ -258,10 +258,10 @@ test('a real zero counts as live coverage while a missing baseline does not', ()
   assert.equal(inputs.find(i => i.id === 'yen').change_day, 0);
   assert.equal(inputs.find(i => i.id === 'yen').status, 'live');
   assert.equal(inputs.find(i => i.id === 'oil').status, 'unavailable');
-  const market = scoreMarket(inputs, 'SPY');
+  const market = marketReport(inputs, 'SPY');
   assert.equal(market.live_inputs, 3);
   assert.equal(market.status, 'available');
-  assert.equal(market.points, scoreMarket(inputs.filter(i => i.id !== 'oil'), 'SPY').points);
+  assert.equal(market.points, marketReport(inputs.filter(i => i.id !== 'oil'), 'SPY').points);
   const pulse = calculatePulse([], new Date(at).toISOString(), 'SPY', false, { market: inputs });
   assert.equal(pulse.status, 'available');
   assert.equal(pulse.score, 50 + market.points);
