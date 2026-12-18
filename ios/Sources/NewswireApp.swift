@@ -497,12 +497,6 @@ struct FeedView: View {
                             }
                         }
                     }
-                    if store.cursor != nil {
-                        Button { Task { await store.loadOlder() } } label: {
-                            HStack { Spacer(); Text(store.loadingOlder ? "Loading earlier stories…" : "Load earlier stories"); Spacer() }.frame(minHeight: 44)
-                        }.disabled(store.loadingOlder)
-                            .task(id: store.cursor) { await store.loadOlder() }
-                    }
                 }
                 .listStyle(.plain)
                 .dockClearance()

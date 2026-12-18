@@ -59,6 +59,15 @@ import UIKit
         var stories: [Story]
         var cursor: String?
         var fetchedAt: Date?
+        /// Top Today and "yours" as last ranked, so a restored feed draws without re-scoring every story.
+        var top: [String]? = nil
+        var yours: [String]? = nil
+    }
+
+    /// The unfiltered feed on its own, small enough to read on the main thread before the first frame.
+    private nonisolated struct HomeSnapshot: Codable, Sendable {
+        var key: String
+        var page: PageSnapshot
     }
 
     private static var snapshots: [String: PageSnapshot] = [:]
@@ -88,7 +97,22 @@ import UIKit
         }
         #endif
         displayedKey = cacheKey
+        restoreHome()
         restoring = Task { await restore() }
+    }
+
+    /// Puts the last home feed on screen synchronously, so launch never shows an empty feed while caches load.
+    private func restoreHome() {
+        guard cacheKey == Self.key(serverURL: serverURL),
+              let data = try? Data(contentsOf: Self.homeFileURL()),
+              let home = try? JSONDecoder().decode(HomeSnapshot.self, from: data),
+              home.key == cacheKey, let top = home.page.top, !home.page.stories.isEmpty else { return }
+        if Self.snapshots[cacheKey] == nil { Self.snapshots[cacheKey] = home.page }
+        WireHeadlineRewriter.shared.loadNow()
+        restoreCache()
+        wirePartition = StoryRanking.restored(stories, topIDs: top)
+        yourStoryIDs = Set(home.page.yours ?? [])
+        restored = true
     }
 
     /// Resolves once the cached feed (and the summary cache its rows read) has been loaded off the main thread.
@@ -118,10 +142,28 @@ import UIKit
         guard generation == current, stories == snapshot else { return }
         wirePartition = built.partition
         yourStoryIDs = built.yourStoryIDs
+        rememberRanking()
+    }
+
+    /// Keeps the saved Top Today in step with the screen (a new day, a changed watchlist) so the next launch matches it.
+    private func rememberRanking() {
+        guard query.isEmpty, var page = Self.snapshots[cacheKey] else { return }
+        let ids = Set(page.stories.map(\.id))
+        let top = wirePartition.top.map(\.id).filter(ids.contains)
+        let yours = yourStoryIDs.filter(ids.contains).sorted()
+        guard page.top != top || page.yours != yours else { return }
+        page.top = top
+        page.yours = yours
+        Self.snapshots[cacheKey] = page
+        Self.persist()
     }
 
     nonisolated private static func cacheFileURL() -> URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-pages.json")
+    }
+
+    nonisolated private static func homeFileURL() -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-home.json")
     }
 
     @concurrent nonisolated private static func readSnapshots() async -> [String: PageSnapshot] {
@@ -152,7 +194,13 @@ import UIKit
         // Search results are transient; persisting them would grow the cache with every query typed.
         guard query.isEmpty else { return }
         if saved.count > Self.maxSavedStories { saved = (Self.maxSavedStories, nil) }
-        Self.snapshots[cacheKey] = PageSnapshot(stories: Array(stories.prefix(saved.count)), cursor: saved.cursor, fetchedAt: lastUpdated)
+        let kept = Array(stories.prefix(saved.count))
+        let keptIDs = Set(kept.map(\.id))
+        Self.snapshots[cacheKey] = PageSnapshot(
+            stories: kept, cursor: saved.cursor, fetchedAt: lastUpdated,
+            top: wirePartition.top.map(\.id).filter(keptIDs.contains),
+            yours: yourStoryIDs.filter(keptIDs.contains).sorted()
+        )
         Self.persist()
         publishWidget()
     }
@@ -171,9 +219,12 @@ import UIKit
         let kept = snapshots.sorted { ($0.value.fetchedAt ?? .distantPast) > ($1.value.fetchedAt ?? .distantPast) }.prefix(maxSnapshots)
         snapshots = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
         let all = snapshots
+        let homeKey = key(serverURL: resolvedServerURL())
+        let home = all[homeKey].map { HomeSnapshot(key: homeKey, page: $0) }
         return Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(all) else { return }
-            try? data.write(to: Self.cacheFileURL(), options: .atomic)
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(all) { try? data.write(to: Self.cacheFileURL(), options: .atomic) }
+            if let home, let data = try? encoder.encode(home) { try? data.write(to: Self.homeFileURL(), options: .atomic) }
         }
     }
 

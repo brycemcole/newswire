@@ -198,21 +198,32 @@ nonisolated enum WireHeadline {
 
     func load() async {
         if let loading { return await loading.value }
-        let task = Task {
-            guard let saved = await Self.read() else { return }
-            var loadedKeys: [String] = []
-            for (key, value) in saved.headlines where headlines[key] == nil {
-                headlines[key] = value
-                loadedKeys.append(key)
-            }
-            for (key, value) in saved.stamps where stamps[key] == nil { stamps[key] = value }
-            for key in loadedKeys { rowUpdates[key]?.send() }
-        }
+        let task = Task { apply(await Self.read()) }
         loading = task
         await task.value
     }
 
-    @concurrent nonisolated private static func read() async -> Cache? {
+    /// Reads the cache on the calling thread, for a launch that draws cached rows in its first frame.
+    func loadNow() {
+        guard loading == nil else { return }
+        apply(Self.readFile())
+        loading = Task {}
+    }
+
+    private func apply(_ saved: Cache?) {
+        guard let saved else { return }
+        var loadedKeys: [String] = []
+        for (key, value) in saved.headlines where headlines[key] == nil {
+            headlines[key] = value
+            loadedKeys.append(key)
+        }
+        for (key, value) in saved.stamps where stamps[key] == nil { stamps[key] = value }
+        for key in loadedKeys { rowUpdates[key]?.send() }
+    }
+
+    @concurrent nonisolated private static func read() async -> Cache? { readFile() }
+
+    nonisolated private static func readFile() -> Cache? {
         guard let data = try? Data(contentsOf: cacheURL),
               var cache = try? JSONDecoder().decode(Cache.self, from: data) else { return nil }
         let now = Date.now
