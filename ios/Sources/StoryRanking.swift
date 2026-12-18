@@ -266,7 +266,6 @@ nonisolated enum StoryRanking {
 
         var top: [Story] = []
         var topWords: [Set<String>] = []
-        var topIDs = Set<String>()
 
         for candidate in scoredCandidates where top.count < topLimit {
             let story = candidate.story
@@ -280,9 +279,22 @@ nonisolated enum StoryRanking {
             if overlaps { continue }
             top.append(story)
             topWords.append(words)
-            topIDs.insert(story.id)
         }
 
+        return assemble(ranked, top: top, now: now, calendar: calendar)
+    }
+
+    /// Rebuilds a partition from the Top Today picks saved with the cache, skipping the scoring and ticker scans
+    /// so a restored feed can be on screen in the first frame. A full `partitioned` pass replaces it shortly after.
+    static func restored(_ stories: [Story], topIDs: [String], now: Date = .now, calendar: Calendar = .current) -> WirePartition {
+        guard !stories.isEmpty else { return WirePartition(top: [], wire: [], days: []) }
+        let byID = Dictionary(stories.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return assemble(stories, top: topIDs.compactMap { byID[$0] }, now: now, calendar: calendar)
+    }
+
+    /// Everything outside Top Today, newest first, grouped by day.
+    private static func assemble(_ ranked: [Story], top: [Story], now: Date, calendar: Calendar) -> WirePartition {
+        let topIDs = Set(top.map(\.id))
         let wire = ranked
             .filter { !topIDs.contains($0.id) }
             .sorted {
