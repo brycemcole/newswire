@@ -34,6 +34,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
     private var signature: Data?
     private(set) var errors: [ChartRange: String] = [:]
     private let publishesWidgets: Bool
+    @ObservationIgnored private var inFlightRanges: Set<ChartRange> = []
 
     init(publishesWidgets: Bool = true) {
         self.publishesWidgets = publishesWidgets
@@ -76,7 +77,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
         let fetchedAt: [String: Date]
     }
 
-    private static func contentSignature(for snapshot: PortfolioSnapshot) -> Data? {
+    private nonisolated static func contentSignature(for snapshot: PortfolioSnapshot) -> Data? {
         var normalized = snapshot
         normalized.updated = nil
         let encoder = JSONEncoder()
@@ -85,7 +86,10 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
     }
 
     func refresh(_ snapshot: PortfolioSnapshot) async {
-        let key = Self.contentSignature(for: snapshot)
+        let key = await Task.detached(priority: .userInitiated) {
+            Self.contentSignature(for: snapshot)
+        }.value
+        guard !Task.isCancelled else { return }
         var changed = key != signature
         if changed {
             signature = key
@@ -93,7 +97,8 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             recorded = [:]
             errors = [:]
             fetchedAt = [:]
-            if let key, let cached = await Task.detached(priority: .utility, operation: {
+            inFlightRanges.removeAll()
+            if publishesWidgets, let key, let cached = await Task.detached(priority: .utility, operation: {
                 DiskCache.load(namespace: "portfolio-performance", key: "series", as: SavedPerformance.self)
             }).value?.value, cached.signature == key {
                 for (raw, value) in cached.series {
@@ -105,32 +110,51 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             }
         }
         let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 1800
+        let wantedRanges = Array(Set([ChartRange.day, range])).filter { wanted in
+            if inFlightRanges.contains(wanted) { return false }
+            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < ttl { return false }
+            return true
+        }
+        guard !wantedRanges.isEmpty else {
+            if changed && publishesWidgets { WidgetFeed.publish(snapshot, day: series[.day]) }
+            return
+        }
+        inFlightRanges.formUnion(wantedRanges)
+        defer { inFlightRanges.subtract(wantedRanges) }
         var updatedDisk = false
-        for wanted in Set([ChartRange.day, range]) {
-            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < ttl { continue }
-            let observations = await PortfolioBalanceHistory.points(snapshot: snapshot, range: wanted)
-            guard key == signature else { return }
+        let results = await withTaskGroup(of: (ChartRange, [PerformancePoint], Result<PerformanceSeries, Error>).self) { group in
+            for wanted in wantedRanges {
+                group.addTask {
+                    async let observations = PortfolioBalanceHistory.points(snapshot: snapshot, range: wanted)
+                    let built: Result<PerformanceSeries, Error>
+                    do { built = .success(try await Self.build(snapshot: snapshot, range: wanted)) }
+                    catch { built = .failure(error) }
+                    return (wanted, await observations, built)
+                }
+            }
+            var collected: [(ChartRange, [PerformancePoint], Result<PerformanceSeries, Error>)] = []
+            for await item in group { collected.append(item) }
+            return collected
+        }
+        guard key == signature else { return }
+        for (wanted, observations, built) in results {
             recorded[wanted] = observations
-            do {
-                let built = try await Self.build(snapshot: snapshot, range: wanted)
-                guard key == signature else { return }
-                series[wanted] = built
+            switch built {
+            case .success(let value):
+                series[wanted] = value
                 errors[wanted] = nil
                 updatedDisk = true
-            } catch {
-                guard key == signature else { return }
+            case .failure(let error):
                 if series[wanted] == nil { errors[wanted] = error.localizedDescription }
             }
             fetchedAt[wanted] = .now
             if wanted == .day { changed = true }
         }
-        if updatedDisk, let key {
+        if publishesWidgets, updatedDisk, let key {
             let encodedSeries = Dictionary(uniqueKeysWithValues: series.map { ($0.key.rawValue, $0.value) })
             let encodedStamps = Dictionary(uniqueKeysWithValues: fetchedAt.map { ($0.key.rawValue, $0.value) })
             let payload = SavedPerformance(signature: key, series: encodedSeries, fetchedAt: encodedStamps)
-            Task.detached(priority: .utility) {
-                DiskCache.save(namespace: "portfolio-performance", key: "series", value: payload)
-            }
+            DiskCache.save(namespace: "portfolio-performance", key: "series", value: payload)
         }
         if changed && publishesWidgets { WidgetFeed.publish(snapshot, day: series[.day]) }
     }
@@ -163,6 +187,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             for await (id, quote) in group { if let quote { found[id] = quote } }
             return found
         }
+        async let nightBars = Overnight.bars(symbols)
         let charts = await withTaskGroup(of: (String, MarketChart?).self) { group in
             for symbol in symbols { group.addTask { (symbol, try? await MarketClient.chart(symbol, range: .day)) } }
             var found: [String: MarketChart] = [:]
@@ -170,7 +195,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             return found
         }
         let quotes = await fetchedQuotes
-        let night = await Overnight.bars(symbols)
+        let night = await nightBars
         guard charts.count == symbols.count else { return nil }
         guard let grid = charts.values.map(\.points).max(by: { $0.count < $1.count }), grid.count > 2 else { return nil }
         // The line runs from midnight New York time on the latest day with any trade, overnight ones included.

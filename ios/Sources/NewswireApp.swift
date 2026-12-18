@@ -427,6 +427,13 @@ struct FeedView: View {
                                         .listRowBackground(Color.clear)
                                         .listRowSeparator(.visible)
                                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                        .onAppear {
+                                            Summarizer.shared.request(story)
+                                            for next in partition.top.dropFirst(index + 1).prefix(4).reversed() {
+                                                Summarizer.shared.request(next, ahead: true)
+                                            }
+                                        }
+                                        .onDisappear { Summarizer.shared.withdraw(story) }
                                 }
                             }
                             ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
@@ -447,7 +454,14 @@ struct FeedView: View {
                                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                                         .onAppear {
                                             if story.id == wireTrigger { Task { await store.loadOlder() } }
+                                            Summarizer.shared.request(story)
+                                            if let index = day.stories.firstIndex(where: { $0.id == story.id }) {
+                                                for next in day.stories.dropFirst(index + 1).prefix(4).reversed() {
+                                                    Summarizer.shared.request(next, ahead: true)
+                                                }
+                                            }
                                         }
+                                        .onDisappear { Summarizer.shared.withdraw(story) }
                                 }
                             }
                         } else {
@@ -462,13 +476,20 @@ struct FeedView: View {
                                     .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                                     .onAppear {
                                         if story.id == olderTrigger { Task { await store.loadOlder() } }
+                                        Summarizer.shared.request(story)
+                                        if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
+                                            for next in store.stories.dropFirst(index + 1).prefix(4).reversed() {
+                                                Summarizer.shared.request(next, ahead: true)
+                                            }
+                                        }
                                     }
+                                    .onDisappear { Summarizer.shared.withdraw(story) }
                             }
                         }
                     } else {
                         let olderTrigger = store.olderTriggerID
                         ForEach(store.stories) { story in
-                            StoryRow(story: story, showSummary: !headlinesOnly)
+                            StoryRow(story: story, showSummary: !headlinesOnly, isYours: store.yourStoryIDs.contains(story.id))
                                 .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
                                 .id(story.id)
                                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
@@ -612,20 +633,22 @@ struct FeedView: View {
             homeClock = .now
             await store.ready()
             await store.rebuildPartition(now: homeClock)
-            // Skipped when background refresh just brought the feed up to date; at launch the feed-key task
-            // above usually wins and this returns at once because a load is already in flight. After an hour
-            // away the list is re-ranked as it opens rather than gaining a block of new stories over stale ones.
+            // Run independent foreground syncs in parallel so portfolio, alerts, and live activities don't wait behind feed sync.
             let age = store.lastUpdated.map { -$0.timeIntervalSinceNow } ?? .infinity
-            if store.hasLoaded && age > 5 {
-                await store.sync(age > 3600 ? .replace : .merge, quiet: true)
-            }
+            let needsFeedSync = store.hasLoaded && age > 5
+            let needsPortfolioSync = (PortfolioStore.shared.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300
             PortfolioStore.shared.reloadFromKeychain()
-            await PushDelegate.syncStockAlerts()
-            if (PortfolioStore.shared.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 {
-                await PortfolioStore.shared.sync()
-            }
             GoalStore.shared.kick()
-            await PriceWatchStore.shared.restoreActivities()
+            await withTaskGroup(of: Void.self) { group in
+                if needsFeedSync {
+                    group.addTask { await store.sync(age > 3600 ? .replace : .merge, quiet: true) }
+                }
+                group.addTask { await PushDelegate.syncStockAlerts() }
+                if needsPortfolioSync {
+                    group.addTask { await PortfolioStore.shared.sync() }
+                }
+                group.addTask { await PriceWatchStore.shared.restoreActivities() }
+            }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 let previousClock = homeClock
@@ -771,6 +794,7 @@ struct FeedView: View {
 struct StoryRow: View {
     let story: Story
     var showSummary = true
+    var isYoursOverride: Bool? = nil
     @AppStorage private var largeImage: Bool
     @Environment(\.feedStore) private var feedStore
     @State private var savedStories = SavedStories.shared
@@ -780,9 +804,10 @@ struct StoryRow: View {
     @State private var generated: String?
     @State private var hasVideo: Bool
 
-    init(story: Story, showSummary: Bool = true) {
+    init(story: Story, showSummary: Bool = true, isYours: Bool? = nil) {
         self.story = story
         self.showSummary = showSummary
+        self.isYoursOverride = isYours
         _largeImage = AppStorage(wrappedValue: story.priority == "breaking" || story.priority == "urgent", "largeStoryImage.\(story.id)")
         let key = story.url.absoluteString
         _imageURL = State(initialValue: Summarizer.shared.poster(for: story))
@@ -878,7 +903,7 @@ struct StoryRow: View {
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Urgent")
                 }
-                if HomeSymbols.isYours(story) {
+                if isYoursOverride ?? HomeSymbols.isYours(story) {
                     Image(systemName: "star.circle.fill")
                         .font(.caption)
                         .foregroundStyle(Color.wireAccent)
@@ -946,6 +971,7 @@ struct StoryDetail: View {
     @State private var savedStories = SavedStories.shared
     @State private var selectedQuote: Quote?
     @State private var asking = false
+    @State private var summaryTick = 0
     private var key: String { story.url.absoluteString }
     private var quotes: [Quote] { QuoteStore.shared.quotes(for: story) }
     private var lead: String? {
@@ -961,8 +987,8 @@ struct StoryDetail: View {
         Array((Summarizer.shared.texts[key] ?? "").split(separator: "\n").map(String.init))
     }
     var body: some View {
-        // The summarizer's dictionaries are unobserved; this makes the detail (and only the detail) update live.
-        let _ = Summarizer.shared.revision
+        // Only re-render when *this* story's summarizer data changes, not when background preloads finish other stories.
+        let _ = summaryTick
         let excerpt = self.excerpt
         let lead = self.lead
         let quotes = self.quotes
@@ -1068,6 +1094,9 @@ struct StoryDetail: View {
         }
         .navigationDestination(item: $selectedQuote) { QuoteDetail(symbol: $0.symbol).dockClearance() }
         .sheet(isPresented: $asking) { AskSheet() }
+        .onReceive(Summarizer.shared.updates(for: key)) {
+            summaryTick += 1
+        }
         .task(id: attempt) {
             await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) {
@@ -1077,7 +1106,7 @@ struct StoryDetail: View {
             }
             if !rerender, story.opensInReader,
                Summarizer.shared.unextractable.contains(key),
-               self.excerpt.isEmpty,
+               excerpt.isEmpty,
                !(story.hasDistinctSummary && !story.isBrain) {
                 if !didAutoOpenSafari {
                     didAutoOpenSafari = true
@@ -1089,17 +1118,16 @@ struct StoryDetail: View {
                 loading = true
                 let useBrowser = rerender
                 defer { loading = false; rerender = false }
-                if useBrowser {
-                    do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-                }
-                if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser),
-                   ArticleQuality.assess(page.text) != .invalid {
+                let target = story
+                if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser, onPartial: { partial in
+                    await MainActor.run { Summarizer.shared.applyPartial(partial, for: target) }
+                }), ArticleQuality.assess(page.text) != .invalid {
                     Summarizer.shared.remember(page, for: story, reload: useBrowser)
                 }
             }
             guard !Task.isCancelled else { return }
             if story.opensInReader,
-               self.excerpt.isEmpty,
+               excerpt.isEmpty,
                !(story.hasDistinctSummary && !story.isBrain) {
                 Summarizer.shared.markUnextractable(story)
                 if !didAutoOpenSafari {
@@ -1116,8 +1144,9 @@ struct StoryDetail: View {
         }
         .task(id: excerpt.count) {
             guard !story.isBrain else { return }
-            await Summarizer.shared.digest(story)
-            await Summarizer.shared.brief(story)
+            async let d: Void = Summarizer.shared.digest(story)
+            async let b: Void = Summarizer.shared.brief(story)
+            _ = await (d, b)
         }
         .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { url in
@@ -1729,7 +1758,7 @@ extension Story {
     var isTweet: Bool { tags.contains("x") && ["x.com", "twitter.com"].contains(url.host?.lowercased() ?? "") && url.path.contains("/status/") }
     var opensInReader: Bool { !isTweet && (tags.contains("headlines") || (isBrain && body.isEmpty)) && ["http", "https"].contains(url.scheme?.lowercased() ?? "") }
     private static let topicCache = NSCache<NSString, NSArray>()
-    private static let symbolCache = NSCache<NSString, NSArray>()
+    private nonisolated(unsafe) static let symbolCache = NSCache<NSString, NSArray>()
 
     /// Read for every feed story whenever a story detail or the home feed renders, so the regex result is kept per story.
     var matchedTopics: [String] {
@@ -1744,7 +1773,7 @@ extension Story {
     }
 
     /// Symbols written in the headline and teaser, scanned once per story rather than on every home feed render.
-    var textSymbols: [String] {
+    nonisolated var textSymbols: [String] {
         let key = "\(id)|\(title.count)|\(summary.count)" as NSString
         if let cached = Self.symbolCache.object(forKey: key) as? [String] { return cached }
         let symbols = TickerScanner.symbols(in: "\(title)\n\(summary)")

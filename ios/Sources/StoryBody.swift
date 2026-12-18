@@ -213,7 +213,7 @@ enum StoryHTML {
                 append(decoded)
                 return
             }
-            let piece = decoded.replacingOccurrences(of: "[ \t\r\n\u{000C}]+", with: " ", options: .regularExpression)
+            let piece = Self.whitespacePattern.stringByReplacingMatches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded), withTemplate: " ")
             if piece == " " {
                 if attachable { pendingSpace = true }
                 return
@@ -269,6 +269,8 @@ enum StoryHTML {
             headingLevel = nil
             listMarker = nil
         }
+
+        private static let whitespacePattern = try! NSRegularExpression(pattern: "[ \t\r\n\u{000C}]+")
 
         private static func linkTarget(_ attrs: String) -> URL? {
             guard let match = hrefPattern.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)),

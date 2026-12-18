@@ -52,13 +52,18 @@ nonisolated struct EarningsForecast: Identifiable, Sendable {
         }
     }
 
+    private static let isoLock = NSLock()
+    private nonisolated(unsafe) static let isoFormatter = ISO8601DateFormatter()
+
     static func parse(_ summary: QuoteSummary, now: Date = .now) -> [Self] {
         let nextReport = summary.value("calendarEvents", "earnings")?["earningsDate"]?.array.compactMap(\.date).min()
         return (summary.value("earningsTrend", "trend")?.array ?? []).compactMap { item in
             guard let period = item["period"]?.text, ["0q", "+1q", "0y", "+1y"].contains(period),
                   let end = item["endDate"]?.text,
                   ["earningsEstimate", "revenueEstimate"].contains(where: { item[$0]?["avg"]?.raw?.isFinite == true }) else { return nil }
-            let periodEnd = ISO8601DateFormatter().date(from: end + "T00:00:00Z")
+            isoLock.lock()
+            let periodEnd = isoFormatter.date(from: end + "T00:00:00Z")
+            isoLock.unlock()
             let pendingReport = nextReport.flatMap { report -> Date? in
                 guard let periodEnd, report >= periodEnd, report.timeIntervalSince(periodEnd) <= 184 * 86_400 else { return nil }
                 return report
@@ -72,20 +77,40 @@ nonisolated struct EarningsForecast: Identifiable, Sendable {
 }
 
 extension MarketClient {
-    @concurrent static func earningsHistory(_ symbol: String) async throws -> [ReportedEarnings] {
-        let root = try await authed("/ws/fundamentals-timeseries/v1/finance/timeseries/\(symbol)", [
+    @concurrent static func earningsHistory(_ symbol: String, force: Bool = false) async throws -> [ReportedEarnings] {
+        let key = symbol.uppercased()
+        let ttl: TimeInterval = 6 * 3600
+        if !force, let cached = DiskCache.load(namespace: "earnings-history", key: key),
+           Date.now.timeIntervalSince(cached.fetchedAt) < ttl,
+           let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
+           root["timeseries"]?["result"] != nil {
+            return ReportedEarnings.parse(root)
+        }
+        let data = try await authedData("/ws/fundamentals-timeseries/v1/finance/timeseries/\(symbol)", [
             URLQueryItem(name: "symbol", value: symbol),
             URLQueryItem(name: "type", value: ReportedEarnings.types.joined(separator: ",")),
             URLQueryItem(name: "period1", value: "0"),
             URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
         ])
+        let root = try JSONDecoder().decode(YValue.self, from: data)
         guard root["timeseries"]?["result"] != nil else { throw MarketError.notFound(symbol) }
+        DiskCache.save(namespace: "earnings-history", key: key, payload: data)
         return ReportedEarnings.parse(root)
     }
 
-    @concurrent static func earningsForecasts(_ symbol: String) async throws -> QuoteSummary {
-        let root = try await authed("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: "earningsTrend,calendarEvents,financialData")])
+    @concurrent static func earningsForecasts(_ symbol: String, force: Bool = false) async throws -> QuoteSummary {
+        let key = symbol.uppercased()
+        let ttl: TimeInterval = 6 * 3600
+        if !force, let cached = DiskCache.load(namespace: "earnings-forecasts", key: key),
+           Date.now.timeIntervalSince(cached.fetchedAt) < ttl,
+           let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
+           let result = root["quoteSummary"]?["result"]?.array.first {
+            return QuoteSummary(root: result)
+        }
+        let data = try await authedData("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: "earningsTrend,calendarEvents,financialData")])
+        let root = try JSONDecoder().decode(YValue.self, from: data)
         guard let result = root["quoteSummary"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
+        DiskCache.save(namespace: "earnings-forecasts", key: key, payload: data)
         return QuoteSummary(root: result)
     }
 }

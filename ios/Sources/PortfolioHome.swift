@@ -149,10 +149,12 @@ struct PortfolioHome: View {
                     store.reloadFromKeychain()
                 }
                 let snapshot = store.snapshot
-                if !currentAccounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
-                await ProactiveAgentStore.shared.ensureLoaded()
+                let needsSync = !currentAccounts.isEmpty && (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300
+                async let syncTask: Void = { if needsSync { await store.sync() } }()
+                async let proactiveTask: Void = ProactiveAgentStore.shared.ensureLoaded()
+                _ = await (syncTask, proactiveTask)
             }
-            .task(id: "\(positions.map(\.id))-\(scenePhase == .active)-\(navigator.tab == .portfolio)-\(sample)") { await refreshQuotes() }
+            .task(id: "\(store.snapshot.updated?.timeIntervalSince1970 ?? 0)-\(scenePhase == .active)-\(navigator.tab == .portfolio)-\(sample)") { await refreshQuotes() }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
@@ -362,8 +364,9 @@ struct PortfolioHome: View {
     private func refreshQuotes() async {
         guard scenePhase == .active, navigator.tab == .portfolio, !isSample else { return }
         while !Task.isCancelled {
-            await board.refresh(quotes: HomeSymbols.quoted, sparks: [])
-            await held.refresh(store.snapshot.positions)
+            async let b: Void = board.refresh(quotes: HomeSymbols.quoted, sparks: [])
+            async let h: Void = held.refresh(store.snapshot.positions)
+            _ = await (b, h)
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
         }
     }

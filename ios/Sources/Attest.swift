@@ -63,6 +63,8 @@ actor Attestation {
     private struct Challenge: Decodable { let challenge: String }
 
     private var inflight: Task<String, Error>?
+    private var cachedState: State?
+    private var loadedFromKeychain = false
 
     func token(for baseURL: URL, refresh: Bool = false) async throws -> String {
         #if DEBUG && targetEnvironment(simulator)
@@ -78,11 +80,19 @@ actor Attestation {
     }
 
     private func load(_ origin: String) -> State? {
-        guard let data = AttestKeychain.read(), let state = try? JSONDecoder().decode(State.self, from: data), state.origin == origin else { return nil }
+        if !loadedFromKeychain {
+            loadedFromKeychain = true
+            if let data = AttestKeychain.read() {
+                cachedState = try? JSONDecoder().decode(State.self, from: data)
+            }
+        }
+        guard let state = cachedState, state.origin == origin else { return nil }
         return state
     }
 
     private func store(_ state: State) {
+        cachedState = state
+        loadedFromKeychain = true
         AttestKeychain.save(try? JSONEncoder().encode(state))
     }
 

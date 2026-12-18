@@ -79,6 +79,20 @@ nonisolated struct ArticlePage: Sendable {
     private static let preloadLimit = 6
     private static let preloadPerDomain = 2
     private static let preloadBurstLimit = 12
+    nonisolated private static let pageInflight = PageInflight()
+
+    private actor PageInflight {
+        private var tasks: [String: Task<ArticlePage?, Never>] = [:]
+
+        func run(_ key: String, _ work: @escaping @Sendable () async -> ArticlePage?) async -> ArticlePage? {
+            if let existing = tasks[key] { return await existing.value }
+            let task = Task { await work() }
+            tasks[key] = task
+            let result = await task.value
+            tasks[key] = nil
+            return result
+        }
+    }
 
     private nonisolated struct Cache: Codable, Sendable {
         var summaries: [String: String]
@@ -318,35 +332,43 @@ nonisolated struct ArticlePage: Sendable {
     /// Background refresh, push wakes and overnight processing call this so the feed opens with everything ready.
     func prepare(_ stories: [Story], summarize wantsSummaries: Bool) async {
         await load()
-        let eligible = stories.filter { !$0.isBrain && $0.opensInReader }
-        let toFetch = eligible.filter { story in
+        let eligible = stories.enumerated().filter { !$0.element.isBrain && $0.element.opensInReader }
+        let toFetch = eligible.filter { _, story in
             let key = story.url.absoluteString
             return (texts[key] == nil || (story.thumbnail == nil && images[key] == nil)) && !unextractable.contains(key)
         }
-        if !toFetch.isEmpty {
-            await withTaskGroup(of: (Story, ArticlePage?).self) { group in
-                var pending = toFetch.makeIterator()
-                for _ in 0..<Self.preloadLimit {
-                    guard let next = pending.next() else { break }
-                    group.addTask { (next, await Self.page(next.url, render: false)) }
+        await withTaskGroup(of: (Story, ArticlePage?).self) { group in
+            var pending = toFetch.makeIterator()
+            for _ in 0..<Self.preloadLimit {
+                guard let next = pending.next() else { break }
+                let story = next.element
+                group.addTask { (story, await Self.page(story.url, render: false)) }
+            }
+            for await (story, page) in group {
+                if let page, ArticleQuality.assess(page.text) != .invalid {
+                    apply(page, for: story)
+                } else if texts[story.url.absoluteString] == nil {
+                    markUnextractable(story)
                 }
-                for await (story, page) in group {
-                    if let page, ArticleQuality.assess(page.text) != .invalid {
-                        apply(page, for: story)
-                    } else if texts[story.url.absoluteString] == nil {
-                        markUnextractable(story)
-                    }
-                    guard !Task.isCancelled, let next = pending.next() else { continue }
-                    group.addTask { (next, await Self.page(next.url, render: false)) }
-                }
+                guard !Task.isCancelled, let next = pending.next() else { continue }
+                let nextStory = next.element
+                group.addTask { (nextStory, await Self.page(nextStory.url, render: false)) }
             }
         }
         if wantsSummaries {
-            for (index, story) in eligible.enumerated() {
+            for (index, story) in eligible {
                 guard !Task.isCancelled else { break }
                 let key = story.url.absoluteString
-                if available && glances[key] == nil { await digest(story) }
-                if index < 3, !Task.isCancelled { await brief(story) }
+                let needsDigest = available && glances[key] == nil
+                if needsDigest, index < 3 {
+                    async let d: Void = digest(story)
+                    async let b: Void = brief(story)
+                    _ = await (d, b)
+                } else if needsDigest {
+                    await digest(story)
+                } else if index < 3 {
+                    await brief(story)
+                }
             }
         }
         await flush()
@@ -404,8 +426,16 @@ nonisolated struct ArticlePage: Sendable {
             if page.validated, validated.insert(key).inserted { modified = true }
         }
         if let video = page.video, videos[key] != video { videos[key] = video; modified = true }
-        if images[key] == nil, let image = page.image { images[key] = image; modified = true }
+        if images[key] == nil, let image = page.image {
+            images[key] = image
+            modified = true
+            Task.detached(priority: .utility) { _ = await ThumbnailLoader.shared.image(image, size: ThumbnailLoader.large) }
+        }
         if modified { changed(key) }
+    }
+
+    func applyPartial(_ page: ArticlePage, for story: Story) {
+        apply(page, for: story, reload: false)
     }
 
     func remember(_ page: ArticlePage, for story: Story, reload: Bool = false) {
@@ -505,15 +535,25 @@ nonisolated struct ArticlePage: Sendable {
         return !validated.contains(key)
     }
 
-    nonisolated static func page(_ url: URL, render: Bool = false, force: Bool = false) async -> ArticlePage? {
+    nonisolated static func page(
+        _ url: URL,
+        render: Bool = false,
+        force: Bool = false,
+        onPartial: (@Sendable (ArticlePage) async -> Void)? = nil
+    ) async -> ArticlePage? {
         let url = URL(string: url.absoluteString.replacingOccurrences(of: "&amp;", with: "&")) ?? url
-        return await ArticleLoader.load(render: render, rendersFirst: rendersFirst(url), fetch: { retry in
-            await fetched(url, refresh: force || retry)
-        }, rendered: {
-            await RenderedPage.load(url, refresh: force)
-        }, extracted: {
-            await extracted(url)
-        })
+        let load: @Sendable () async -> ArticlePage? = {
+            await ArticleLoader.load(render: render, rendersFirst: rendersFirst(url), fetch: { retry in
+                await fetched(url, refresh: force || retry)
+            }, rendered: {
+                await RenderedPage.load(url, refresh: force)
+            }, extracted: {
+                await extracted(url)
+            }, onPartial: onPartial)
+        }
+        // Coalesce concurrent non-forced fetches for the same (url, render) across drain/preload/prepare/detail.
+        guard !force, onPartial == nil else { return await load() }
+        return await pageInflight.run("\(render ? "r" : "n")|\(url.absoluteString)", load)
     }
 
     @concurrent nonisolated static func extracted(_ url: URL) async -> ArticlePage? {
@@ -627,16 +667,27 @@ nonisolated struct ArticlePage: Sendable {
         var previous = ""
         var stable = 0
         var resolvedURL: URL?
+        var serverResult: ArticlePage?
+        var serverTask: Task<Void, Never>?
+        defer { serverTask?.cancel() }
         for _ in 0..<24 {
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return nil }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
             if Summarizer.shared.scrolling { continue }
             let currentURL = view.url ?? url
             let currentHost = currentURL.host()?.lowercased() ?? ""
             if currentHost == "news.google.com" || currentHost == "consent.google.com" {
                 continue
             }
-            if currentURL.absoluteString != url.absoluteString {
+            if currentURL.absoluteString != url.absoluteString, resolvedURL == nil {
                 resolvedURL = currentURL
+                // Kick off server-side extraction immediately on redirect instead of waiting for polling to finish.
+                serverTask = Task {
+                    let found = await Summarizer.extracted(currentURL)
+                    await MainActor.run { serverResult = found }
+                }
+            }
+            if let defuddled = serverResult, ArticleQuality.assess(defuddled.text) == .usable {
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
             }
             guard let json = try? await view.evaluateJavaScript(extract) as? String,
                   let found = await decode(json, relativeTo: currentURL) else { continue }
@@ -646,14 +697,13 @@ nonisolated struct ArticlePage: Sendable {
                text.count > bestLength { best = found.page; bestLength = text.count }
             stable = text == previous ? stable + 1 : 0
             previous = text
-            if !view.isLoading, found.quality == .usable, stable >= 2 { break }
+            if !view.isLoading, found.quality == .usable, (stable >= 1 || text.count >= 1200) { break }
         }
-        // If we followed a redirect (e.g. Google News -> publisher) and browser extraction was incomplete,
-        // run server-side Defuddle on the resolved publisher URL.
-        if let resolvedURL, ArticleQuality.assess(best?.text ?? "") != .usable,
-           let defuddled = await Summarizer.extracted(resolvedURL),
-           defuddled.text.count > (best?.text.count ?? 0) {
-            return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
+        if let serverTask, ArticleQuality.assess(best?.text ?? "") != .usable {
+            await serverTask.value
+            if let defuddled = serverResult, defuddled.text.count > (best?.text.count ?? 0) {
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
+            }
         }
         return best
     }

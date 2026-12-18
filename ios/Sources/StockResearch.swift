@@ -311,10 +311,15 @@ nonisolated enum DataToolCatalog {
     static func functions(_ api: NewswireAPI?) async throws -> [[String: Any]] {
         guard let api else { throw StockAIError.catalog }
         let server = api.baseURL.absoluteString
-        var data = store.withLock { cached in cached.flatMap { $0.0 == server && $0.1.timeIntervalSinceNow > -300 ? $0.2 : nil } }
+        var data = store.withLock { cached in cached.flatMap { $0.0 == server && $0.1.timeIntervalSinceNow > -3600 ? $0.2 : nil } }
+        if data == nil, let disk = DiskCache.load(namespace: "data-tools", key: server), Date.now.timeIntervalSince(disk.fetchedAt) < 3600 {
+            store.withLock { $0 = (server, disk.fetchedAt, disk.payload) }
+            data = disk.payload
+        }
         if data == nil {
             let fetched = try await api.dataCatalog()
             store.withLock { $0 = (server, .now, fetched) }
+            DiskCache.save(namespace: "data-tools", key: server, payload: fetched)
             data = fetched
         }
         guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -602,9 +607,22 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
                 guard choice["finish_reason"] as? String == "stop", let text = message["content"] as? String, !text.isEmpty else { throw StockAIError.incomplete }
                 return text
             }
-            for call in calls {
+            let indexed = try calls.enumerated().map { index, call -> (Int, String, String, String?) in
                 guard let id = call["id"] as? String, let function = call["function"] as? [String: Any] else { throw StockAIError.incomplete }
-                let output = try await runTool(function["name"] as? String ?? "", arguments: function["arguments"] as? String, research: research)
+                return (index, id, function["name"] as? String ?? "", function["arguments"] as? String)
+            }
+            let outputs: [(Int, String, String)] = try await withThrowingTaskGroup(of: (Int, String, String).self) { group in
+                for (index, id, name, arguments) in indexed {
+                    group.addTask {
+                        let output = try await self.runTool(name, arguments: arguments, research: research)
+                        return (index, id, output)
+                    }
+                }
+                var collected: [(Int, String, String)] = []
+                for try await item in group { collected.append(item) }
+                return collected.sorted { $0.0 < $1.0 }
+            }
+            for (_, id, output) in outputs {
                 messages.append(["role": "tool", "tool_call_id": id, "content": output])
             }
         }

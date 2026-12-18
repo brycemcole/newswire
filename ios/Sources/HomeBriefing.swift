@@ -873,11 +873,13 @@ struct OutlookLine: View {
         .sheet(isPresented: $showing) { PulseDetail() }
         .task(id: "\(store.symbol)-\(phase == .active)") {
             guard phase == .active, !FinancialFreshnessPreview.active else { return }
-            await macro.refresh()
-            await loadRecord()
+            async let m: Void = macro.refresh()
+            async let r: Void = loadRecord()
+            async let s: Void = store.refresh()
+            _ = await (m, r, s)
             while !Task.isCancelled {
-                await store.refresh()
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                await store.refresh()
             }
         }
     }

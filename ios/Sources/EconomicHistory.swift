@@ -15,27 +15,67 @@ nonisolated enum EconomicHistory {
         var years: Int? { switch self { case .year: 1; case .five: 5; case .ten: 10; case .all: nil } }
     }
 
+    private final class SnapshotBox: NSObject {
+        let snapshot: Snapshot
+        init(_ snapshot: Snapshot) { self.snapshot = snapshot }
+    }
+
+    private actor Inflight {
+        private var tasks: [String: Task<Snapshot, Error>] = [:]
+        func run(_ key: String, _ work: @escaping @Sendable () async throws -> Snapshot) async throws -> Snapshot {
+            if let existing = tasks[key] { return try await existing.value }
+            let task = Task { try await work() }
+            tasks[key] = task
+            defer { tasks[key] = nil }
+            return try await task.value
+        }
+    }
+
+    nonisolated(unsafe) private static let memory: NSCache<NSString, SnapshotBox> = {
+        let cache = NSCache<NSString, SnapshotBox>()
+        cache.countLimit = 24
+        return cache
+    }()
+    private static let inflight = Inflight()
+
     @concurrent static func load(_ id: String) async throws -> Snapshot {
         guard id.range(of: #"^[A-Z0-9_]{2,40}$"#, options: .regularExpression) != nil else { throw WireError.configuration }
-        let file = URL.cachesDirectory.appending(path: "economic-history-\(id).json")
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
-        if let saved, saved.fetched.timeIntervalSinceNow > -3600 { return saved }
-        var url = URLComponents(string: "https://fred.stlouisfed.org/graph/fredgraph.csv")!
-        url.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "cosd", value: "1776-07-04")]
-        var request = URLRequest(url: url.url!, timeoutInterval: 30)
-        request.setValue("text/csv", forHTTPHeaderField: "Accept")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw WireError.status((response as? HTTPURLResponse)?.statusCode ?? 0) }
-            let observations = parse(String(decoding: data, as: UTF8.self), id: id)
-            guard !observations.isEmpty else { throw WireError.configuration }
-            let snapshot = Snapshot(fetched: .now, observations: observations)
-            try? JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
-            return snapshot
-        } catch {
-            if Task.isCancelled { throw CancellationError() }
-            if let saved { return saved }
-            throw error
+        if let hit = memory.object(forKey: id as NSString)?.snapshot, hit.fetched.timeIntervalSinceNow > -3600 {
+            return hit
+        }
+        return try await inflight.run(id) {
+            if let hit = memory.object(forKey: id as NSString)?.snapshot, hit.fetched.timeIntervalSinceNow > -3600 {
+                return hit
+            }
+            let file = URL.cachesDirectory.appending(path: "economic-history-\(id).json")
+            let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
+            if let saved, saved.fetched.timeIntervalSinceNow > -3600 {
+                memory.setObject(SnapshotBox(saved), forKey: id as NSString)
+                return saved
+            }
+            var url = URLComponents(string: "https://fred.stlouisfed.org/graph/fredgraph.csv")!
+            url.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "cosd", value: "1776-07-04")]
+            var request = URLRequest(url: url.url!, timeoutInterval: 30)
+            request.setValue("text/csv", forHTTPHeaderField: "Accept")
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw WireError.status((response as? HTTPURLResponse)?.statusCode ?? 0) }
+                let observations = parse(String(decoding: data, as: UTF8.self), id: id)
+                guard !observations.isEmpty else { throw WireError.configuration }
+                let snapshot = Snapshot(fetched: .now, observations: observations)
+                memory.setObject(SnapshotBox(snapshot), forKey: id as NSString)
+                Task.detached(priority: .utility) {
+                    try? JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
+                }
+                return snapshot
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if let saved {
+                    memory.setObject(SnapshotBox(saved), forKey: id as NSString)
+                    return saved
+                }
+                throw error
+            }
         }
     }
 

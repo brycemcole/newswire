@@ -487,7 +487,7 @@ struct DataScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: designed ? 22 : 12) {
+            LazyVStack(alignment: .leading, spacing: designed ? 22 : 12) {
                 if awaitingSearch {
                     institutionSearchHome
                 } else if let payload {
@@ -577,7 +577,7 @@ struct DataScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: payload)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: payload?.asOf)
         }
         .defaultScrollAnchor(preview && CommandLine.arguments.contains("-historyListPreview") ? .bottom : .top)
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
@@ -592,15 +592,23 @@ struct DataScreen: View {
         .navigationDestination(item: $institutionSearchRoute) { DataScreen(route: $0) }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await load(); await loadHistory() }
+        .refreshable {
+            async let a: Void = load()
+            async let b: Void = loadHistory()
+            _ = await (a, b)
+        }
         .onChange(of: window) { _, value in
             historyLimit = 24
             UserDefaults.standard.set(value.rawValue, forKey: "economicHistoryWindow")
         }
-        .task(id: payload?.title) { await loadHistory() }
+        .task(id: route.path.hasPrefix("series/") ? route.path : (payload?.title ?? "")) { await loadHistory() }
         .task(id: phase == .active ? requestRoute : nil) {
             guard phase == .active, !preview, !awaitingSearch else { return }
-            if payload == nil, let cached = await DataCache.load(requestRoute) {
+            if let cached = DataCache.peek(requestRoute) {
+                payload = cached.payload
+                if route.path == "sec/institutions" { institutionalOffset = cached.payload.page?.offset ?? 0 }
+                if !live && cached.age < 300 { return }
+            } else if let cached = await DataCache.load(requestRoute) {
                 payload = cached.payload
                 if route.path == "sec/institutions" { institutionalOffset = cached.payload.page?.offset ?? 0 }
                 if !live && cached.age < 300 { return }

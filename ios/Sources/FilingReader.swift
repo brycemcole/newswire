@@ -1,4 +1,4 @@
-import PDFKit
+@preconcurrency import PDFKit
 import SwiftUI
 
 nonisolated struct FilingDocument: Codable, Sendable, Hashable {
@@ -29,14 +29,45 @@ nonisolated enum FilingCache {
         directory.appending(path: url.path().split(separator: "/").suffix(3).joined(separator: "-") + ".json")
     }
 
+    static func pdfFile(_ url: URL) -> URL {
+        directory.appending(path: url.path().split(separator: "/").suffix(3).joined(separator: "-") + ".pdf")
+    }
+
     static func load(_ url: URL) -> FilingDocument? {
         guard let data = try? Data(contentsOf: file(url)) else { return nil }
         return try? JSONDecoder().decode(FilingDocument.self, from: data)
     }
 
+    static func loadPDF(_ url: URL) -> Data? {
+        try? Data(contentsOf: pdfFile(url))
+    }
+
     static func store(_ data: Data, for url: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try? data.write(to: file(url), options: .atomic)
+    }
+
+    static func storePDF(_ data: Data, for url: URL) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: pdfFile(url), options: .atomic)
+    }
+}
+
+private actor IndexedFilingCache {
+    static let shared = IndexedFilingCache()
+    private var entries: [URL: IndexedFiling] = [:]
+    private var order: [URL] = []
+
+    func get(_ url: URL) -> IndexedFiling? { entries[url] }
+
+    func set(_ value: IndexedFiling, for url: URL) {
+        entries[url] = value
+        order.removeAll { $0 == url }
+        order.append(url)
+        if order.count > 6 {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
     }
 }
 
@@ -209,11 +240,26 @@ struct FilingReaderView: View {
         failure = nil
         do {
             if url.pathExtension.lowercased() == "pdf" {
-                var request = URLRequest(url: url, timeoutInterval: 60)
-                request.setValue("Newswire iOS admin@bryce-newswire.workers.dev", forHTTPHeaderField: "User-Agent")
-                let (data, _) = try await URLSession.shared.data(for: request)
-                guard let document = PDFDocument(data: data) else { throw URLError(.cannotDecodeContentData) }
+                let targetURL = url
+                let document: PDFDocument = try await Task.detached(priority: .userInitiated) {
+                    let data: Data
+                    if let cached = FilingCache.loadPDF(targetURL) {
+                        data = cached
+                    } else {
+                        var request = URLRequest(url: targetURL, timeoutInterval: 60)
+                        request.setValue("Newswire iOS admin@bryce-newswire.workers.dev", forHTTPHeaderField: "User-Agent")
+                        let (fetched, _) = try await URLSession.shared.data(for: request)
+                        FilingCache.storePDF(fetched, for: targetURL)
+                        data = fetched
+                    }
+                    guard let doc = PDFDocument(data: data) else { throw URLError(.cannotDecodeContentData) }
+                    return doc
+                }.value
                 pdf = document
+                return
+            }
+            if let cached = await IndexedFilingCache.shared.get(url) {
+                filing = cached
                 return
             }
             guard let api = NewswireAPI.validatedURL(FeedStore.shared.serverURL).map({ NewswireAPI(baseURL: $0) }) else {
@@ -221,7 +267,9 @@ struct FilingReaderView: View {
                 return
             }
             let document = try await api.filingDocument(url)
-            filing = await Task.detached(priority: .userInitiated) { IndexedFiling(document) }.value
+            let indexed = await Task.detached(priority: .userInitiated) { IndexedFiling(document) }.value
+            await IndexedFilingCache.shared.set(indexed, for: url)
+            filing = indexed
             #if DEBUG
             if let index = CommandLine.arguments.firstIndex(of: "-filingBlock"), let raw = CommandLine.arguments.dropFirst(index + 1).first, let block = Int(raw) {
                 try? await Task.sleep(for: .milliseconds(500))

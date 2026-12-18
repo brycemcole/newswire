@@ -5,6 +5,7 @@ struct ScreenerSheet: View {
     let store: ScreenerStore
     let onSelect: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
 
     init(preset: ScreenerPreset, store: ScreenerStore, onSelect: @escaping (String) -> Void) {
         _preset = State(initialValue: preset)
@@ -50,7 +51,8 @@ struct ScreenerSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
-            .task(id: preset.id) {
+            .task(id: "\(preset.id)-\(phase == .active)") {
+                guard phase == .active else { return }
                 while !Task.isCancelled {
                     await store.refresh(preset)
                     do { try await Task.sleep(for: .seconds(30)) } catch { return }

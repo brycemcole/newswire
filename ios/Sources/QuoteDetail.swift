@@ -68,6 +68,7 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     var error: String?
     var streaming = false
     private var tick: MarketTick?
+    @ObservationIgnored private var chartsFetchedAt: [ChartRange: Date] = [:]
 
     init(symbol: String) {
         self.symbol = symbol
@@ -126,30 +127,48 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     func refreshRange() async {
         let range = range
         guard range != .day else { return }
+        let ttl: TimeInterval = range == .week ? 55 : (MarketClock.isExtendedTrading() ? 300 : 30 * 60)
         if charts[range] == nil, let cached = await MarketClient.cachedChart(symbol, range: range) {
             charts[range] = range == .week ? tick.flatMap { cached.chart.applying($0, interval: 900) } ?? cached.chart : cached.chart
+            chartsFetchedAt[range] = cached.fetchedAt
+        }
+        if charts[range] != nil, let fetched = chartsFetchedAt[range], Date.now.timeIntervalSince(fetched) < ttl {
+            return
         }
         do {
             let chart = try await MarketClient.chart(symbol, range: range)
             charts[range] = range == .week ? tick.flatMap { chart.applying($0, interval: 900) } ?? chart : chart
+            chartsFetchedAt[range] = .now
         } catch is CancellationError {
         } catch {
             if charts[range] == nil { self.error = error.localizedDescription }
         }
     }
 
-    /// Opportunistically warms 1W and 1M charts in the background so switching ranges feels instant.
+    /// Opportunistically warms 1W and 1M charts concurrently in the background so switching ranges feels instant.
     func prefetchAdjacentRanges() async {
-        for next in [ChartRange.week, ChartRange.month] {
-            guard !Task.isCancelled else { return }
-            if charts[next] != nil { continue }
-            if let cached = await MarketClient.cachedChart(symbol, range: next) {
-                charts[next] = cached.chart
-                let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 180 : 30 * 60
-                if Date.now.timeIntervalSince(cached.fetchedAt) < ttl { continue }
+        let sym = symbol
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 180 : 30 * 60
+        let wanted = [ChartRange.week, ChartRange.month].filter { charts[$0] == nil }
+        guard !wanted.isEmpty else { return }
+        await withTaskGroup(of: (ChartRange, MarketChart, Date)?.self) { group in
+            for next in wanted {
+                group.addTask {
+                    if let cached = await MarketClient.cachedChart(sym, range: next) {
+                        if Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
+                            return (next, cached.chart, cached.fetchedAt)
+                        }
+                    }
+                    guard !Task.isCancelled, let fresh = try? await MarketClient.chart(sym, range: next) else { return nil }
+                    return (next, fresh, .now)
+                }
             }
-            if let fresh = try? await MarketClient.chart(symbol, range: next), !Task.isCancelled {
-                charts[next] = fresh
+            for await result in group {
+                guard let (next, chart, at) = result, !Task.isCancelled else { continue }
+                if charts[next] == nil {
+                    charts[next] = chart
+                    chartsFetchedAt[next] = at
+                }
             }
         }
     }
@@ -281,7 +300,7 @@ struct QuoteDetail: View {
             AskSheet(context: AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) }))
         }
         .onAppear { MarketRecents.add(symbol) }
-        .task(id: "\(model.range.rawValue)|\(name)|\(model.chart?.points.first?.date.timeIntervalSince1970 ?? 0)") {
+        .task(id: "\(model.range.rawValue)|\(symbol)|\(model.chart?.points.first?.date.timeIntervalSince1970 ?? 0)") {
             guard let chart = model.chart else { return }
             await news.loadHistory(name: name, moves: ChartCatalyst.moves(chart: chart), range: model.range)
         }
@@ -332,39 +351,37 @@ struct QuoteDetail: View {
     }
 
     @ViewBuilder private var catalystReadout: some View {
-        if let chart = model.chart {
+        if let index = scrub.index, let chart = model.chart {
             let curated = ChartCatalyst.curated(chartEvents(chart), chart: chart, range: model.range)
             let events = curated.events
             let mapped = ChartCatalyst.mapped(events, chart: chart, range: model.range)
-            if let index = scrub.index {
-                let calendar: Calendar = {
-                    var calendar = Calendar(identifier: .gregorian)
-                    calendar.timeZone = chart.timeZone
-                    return calendar
-                }()
-                let selected = mapped.filter {
-                    $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
-                }.map(\.event)
-                VStack(alignment: .leading, spacing: 8) {
-                    if selected.isEmpty {
-                        Text("No dated events available at this point")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(selected) { event in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label(event.title, systemImage: event.kind.icon)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
-                            if let detail = event.detail { Text(detail).font(.caption) }
-                            Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
+            let calendar: Calendar = {
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = chart.timeZone
+                return calendar
+            }()
+            let selected = mapped.filter {
+                $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
+            }.map(\.event)
+            VStack(alignment: .leading, spacing: 8) {
+                if selected.isEmpty {
+                    Text("No dated events available at this point")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(selected) { event in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(event.title, systemImage: event.kind.icon)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
+                        if let detail = event.detail { Text(detail).font(.caption) }
+                        Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .glassEffect(.regular, in: .rect(cornerRadius: 22))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .glassEffect(.regular, in: .rect(cornerRadius: 22))
         }
     }
 

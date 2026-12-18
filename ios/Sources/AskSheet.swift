@@ -546,9 +546,27 @@ struct MarkdownText: View {
     @State private var tableWidth: CGFloat = 0
     @Environment(\.openURL) private var openURL
 
+    private final class ParsedBlocks: NSObject {
+        let blocks: [Block]
+        init(_ blocks: [Block]) { self.blocks = blocks }
+    }
+
+    nonisolated(unsafe) private static let parseCache: NSCache<NSString, ParsedBlocks> = {
+        let cache = NSCache<NSString, ParsedBlocks>()
+        cache.countLimit = 80
+        return cache
+    }()
+
     /// `options` are the quotes behind any ```options or ```strategy widget blocks in `source`; `sources` resolve [n] citations and ```stories blocks.
     init(_ source: String, options: [ChatOption] = [], sources: [StockSource] = [], keepsOrder: Bool = false) {
-        blocks = Self.parse(source, keepsOrder: keepsOrder)
+        let cacheKey = "\(keepsOrder ? "1" : "0")|\(source)" as NSString
+        if let hit = Self.parseCache.object(forKey: cacheKey) {
+            blocks = hit.blocks
+        } else {
+            let parsed = Self.parse(source, keepsOrder: keepsOrder)
+            Self.parseCache.setObject(ParsedBlocks(parsed), forKey: cacheKey)
+            blocks = parsed
+        }
         self.options = options
         self.sources = sources
     }

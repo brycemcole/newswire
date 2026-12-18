@@ -202,8 +202,6 @@ struct WireTickerTape: View {
             syncQuotes()
         }
         .task(id: story.id) {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
             QuoteStore.shared.want(QuoteStore.shared.candidates(for: story))
         }
     }

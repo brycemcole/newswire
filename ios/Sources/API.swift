@@ -331,9 +331,11 @@ nonisolated enum DiskCache {
         let entry = Entry(fetchedAt: date, payload: payload)
         memory.setObject(Box(entry), forKey: memoryKey(namespace: namespace, key: key), cost: payload.count)
         let url = fileURL(namespace: namespace, key: key)
-        guard let encoded = try? JSONEncoder().encode(entry) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? encoded.write(to: url, options: .atomic)
+        Task.detached(priority: .utility) {
+            guard let encoded = try? JSONEncoder().encode(entry) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? encoded.write(to: url, options: .atomic)
+        }
     }
 
     static func load<T: Decodable>(namespace: String, key: String, as type: T.Type, decoder: JSONDecoder = JSONDecoder()) -> (value: T, fetchedAt: Date)? {

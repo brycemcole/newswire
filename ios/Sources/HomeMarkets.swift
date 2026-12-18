@@ -8,29 +8,36 @@ import SwiftUI
     private(set) var inflation: DataPayload?
     private(set) var jobs: DataPayload?
     private var loadedAt: Date?
+    @ObservationIgnored private var inFlight: Task<Void, Never>?
 
     func refresh(force: Bool = false) async {
         #if DEBUG
         if CommandLine.arguments.contains("-macroSample") { loadSample(); return }
         #endif
         if !force, let loadedAt, loadedAt.timeIntervalSinceNow > -600 { return }
-        if loadedAt == nil, fed == nil { await restore() }
-        guard let url = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { return }
-        let api = NewswireAPI(baseURL: url)
-        let routes = Self.routes
-        async let calendar = try? api.data(routes.calendar)
-        async let fed = try? api.data(routes.fed)
-        async let releases = try? api.data(routes.releases)
-        async let inflation = try? api.data(routes.inflation)
-        async let jobs = try? api.data(routes.jobs)
-        let (c, f, r, i, j) = await (calendar, fed, releases, inflation, jobs)
-        guard !Task.isCancelled else { return }
-        if let c { self.calendar = c }
-        if let f { self.fed = f }
-        if let r { self.releases = r }
-        if let i { self.inflation = i }
-        if let j { self.jobs = j }
-        if c != nil || f != nil { loadedAt = .now }
+        if !force, let existing = inFlight { await existing.value; return }
+        let task = Task {
+            if loadedAt == nil, fed == nil { await restore() }
+            guard let url = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { return }
+            let api = NewswireAPI(baseURL: url)
+            let routes = Self.routes
+            async let calendar = try? api.data(routes.calendar)
+            async let fed = try? api.data(routes.fed)
+            async let releases = try? api.data(routes.releases)
+            async let inflation = try? api.data(routes.inflation)
+            async let jobs = try? api.data(routes.jobs)
+            let (c, f, r, i, j) = await (calendar, fed, releases, inflation, jobs)
+            guard !Task.isCancelled else { return }
+            if let c { self.calendar = c }
+            if let f { self.fed = f }
+            if let r { self.releases = r }
+            if let i { self.inflation = i }
+            if let j { self.jobs = j }
+            if c != nil || f != nil { loadedAt = .now }
+        }
+        inFlight = task
+        await task.value
+        if inFlight == task { inFlight = nil }
     }
 
     static let routes = (calendar: DataRoute("calendar", ["impact": "high", "days": "7", "upcoming": "true"]), fed: DataRoute("fed/odds"),
@@ -95,25 +102,38 @@ nonisolated enum MacroText {
 
     private static let flags = ["USD": "🇺🇸", "EUR": "🇪🇺", "GBP": "🇬🇧", "JPY": "🇯🇵", "CNY": "🇨🇳", "CAD": "🇨🇦", "AUD": "🇦🇺", "NZD": "🇳🇿", "CHF": "🇨🇭"]
 
+    private static let dayLock = NSLock()
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d yyyy"
+        return f
+    }()
+    private static let meetingFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "America/New_York")
+        f.dateFormat = "MMM d, yyyy"
+        return f
+    }()
+
     /// Section titles look like "Tuesday, Oct 6"; the year is whichever puts the day nearest to now.
     static func day(_ title: String, now: Date = .now, calendar: Calendar = .current) -> Date? {
         let parts = title.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
         guard let monthDay = parts.last else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "MMM d yyyy"
         let year = calendar.component(.year, from: now)
-        return [year, year + 1, year - 1].compactMap { formatter.date(from: "\(monthDay) \($0)") }
-            .min { abs($0.timeIntervalSince(now)) < abs($1.timeIntervalSince(now)) }
+        dayLock.lock()
+        dayFormatter.timeZone = calendar.timeZone
+        let candidates = [year, year + 1, year - 1].compactMap { dayFormatter.date(from: "\(monthDay) \($0)") }
+        dayLock.unlock()
+        return candidates.min { abs($0.timeIntervalSince(now)) < abs($1.timeIntervalSince(now)) }
     }
 
     static func meetingDate(_ label: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "America/New_York")
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter.date(from: label)
+        dayLock.lock()
+        let date = meetingFormatter.date(from: label)
+        dayLock.unlock()
+        return date
     }
 
     static func relativeDay(_ date: Date?, now: Date = .now, calendar: Calendar = .current) -> String {
