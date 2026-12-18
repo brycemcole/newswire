@@ -178,8 +178,16 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     }
 }
 
+/// The chart point under the finger. Views that only care whether a hold is in progress read `active`, which changes
+/// twice per hold, so moving the finger redraws the header and crosshair but not the page around them.
 @Observable final class Scrub {
     var index: Int?
+    private(set) var active = false
+
+    func set(_ new: Int?) {
+        if index != new { index = new }
+        if active != (new != nil) { active = new != nil }
+    }
 }
 
 struct QuoteDetail: View {
@@ -227,6 +235,8 @@ struct QuoteDetail: View {
     }
 
     var body: some View {
+        // Curated and placed once per render, then shared by the chart and the readout under it.
+        let markers = model.chart.map { ChartCatalyst.mapped(ChartCatalyst.curated(chartEvents($0), chart: $0, range: model.range).events, chart: $0, range: model.range) } ?? []
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
@@ -243,10 +253,12 @@ struct QuoteDetail: View {
                             }
                         }
                         VStack(spacing: 12) {
-                            hero
+                            hero(markers: markers)
                             rangePicker
                         }
-                        catalystReadout
+                        if let chart = model.chart {
+                            CatalystReadout(chart: chart, markers: markers, scrub: scrub)
+                        }
                         actions
                     }
                     VStack(spacing: 0) {
@@ -285,7 +297,7 @@ struct QuoteDetail: View {
         }
         // Measured outside the switcher's own bar, so showing that bar can't move the line it's compared against.
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { navigationBottom = $0 }
-        .scrollDisabled(scrub.index != nil)
+        .modifier(ScrubScrollLock(scrub: scrub))
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         .animation(.easeOut(duration: 0.2), value: summary != nil)
         .navigationTitle(name)
@@ -377,45 +389,10 @@ struct QuoteDetail: View {
         }
     }
 
-    @ViewBuilder private var catalystReadout: some View {
-        if let index = scrub.index, let chart = model.chart {
-            let curated = ChartCatalyst.curated(chartEvents(chart), chart: chart, range: model.range)
-            let events = curated.events
-            let mapped = ChartCatalyst.mapped(events, chart: chart, range: model.range)
-            let calendar: Calendar = {
-                var calendar = Calendar(identifier: .gregorian)
-                calendar.timeZone = chart.timeZone
-                return calendar
-            }()
-            let selected = mapped.filter {
-                $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
-            }.map(\.event)
-            VStack(alignment: .leading, spacing: 8) {
-                if selected.isEmpty {
-                    Text("No dated events available at this point")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(selected) { event in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(event.title, systemImage: event.kind.icon)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
-                        if let detail = event.detail { Text(detail).font(.caption) }
-                        Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .glassEffect(.regular, in: .rect(cornerRadius: 22))
-        }
-    }
-
-    private var hero: some View {
+    private func hero(markers: [ChartCatalyst.Marker]) -> some View {
         Group {
             if let chart = model.chart {
-                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, catalysts: ChartCatalyst.curated(chartEvents(chart), chart: chart, range: model.range).events)
+                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, markers: markers)
                     .id(model.range)
                     .transition(.opacity)
             } else if let error = model.error {
@@ -1368,6 +1345,53 @@ extension MarketChart {
     }
 }
 
+/// The dated events at the held chart point. Only shown during a hold, and the only part of the page below the chart that follows it.
+private struct CatalystReadout: View {
+    let chart: MarketChart
+    let markers: [ChartCatalyst.Marker]
+    let scrub: Scrub
+
+    var body: some View {
+        if let index = scrub.index {
+            let calendar: Calendar = {
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = chart.timeZone
+                return calendar
+            }()
+            let selected = markers.filter {
+                $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
+            }.map(\.event)
+            VStack(alignment: .leading, spacing: 8) {
+                if selected.isEmpty {
+                    Text("No dated events available at this point")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(selected) { event in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(event.title, systemImage: event.kind.icon)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
+                        if let detail = event.detail { Text(detail).font(.caption) }
+                        Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        }
+    }
+}
+
+private struct ScrubScrollLock: ViewModifier {
+    let scrub: Scrub
+
+    func body(content: Content) -> some View {
+        content.scrollDisabled(scrub.active)
+    }
+}
+
 private struct QuoteHeader: View {
     let chart: MarketChart
     let live: MarketChart?
@@ -1470,11 +1494,10 @@ private struct PriceChart: View {
     let range: ChartRange
     let live: Bool
     let scrub: Scrub
-    let catalysts: [ChartCatalyst]
+    let markers: [ChartCatalyst.Marker]
 
     var body: some View {
         let points = chart.points
-        let markers = ChartCatalyst.mapped(catalysts, chart: chart, range: range)
         let reference = chart.reference(for: range)
         let overnight = range == .day ? chart.currentOvernightTrade() : nil
         let overnightX = overnight.flatMap { trade in
@@ -1513,11 +1536,10 @@ private struct PriceChart: View {
             // News dots mark only the headline picked for a large move, so they stay small and quiet; earnings, dividends and splits keep a lettered badge.
             ForEach(markers) { marker in
                 let news = marker.event.kind == .news
-                let selected = scrub.index == marker.index
                 PointMark(x: .value("Event", marker.index), y: .value("Price", points[marker.index].close))
-                    .symbolSize(selected ? 90 : news ? 30 : 44)
+                    .symbolSize(news ? 30 : 44)
                     .foregroundStyle(marker.event.kind == .earnings ? Color.orange : Color.secondary)
-                    .opacity(news && !selected ? 0.8 : 1)
+                    .opacity(news ? 0.8 : 1)
                     .annotation(position: .bottom, spacing: 4) {
                         if !news {
                             Text(marker.event.kind.badge)
@@ -1546,14 +1568,6 @@ private struct PriceChart: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-            }
-            if live, overnight == nil, scrub.index == nil, let last = points.last {
-                PointMark(x: .value("Time", last.id), y: .value("Price", last.close))
-                    .symbolSize(150)
-                    .foregroundStyle(tint.opacity(0.25))
-                PointMark(x: .value("Time", last.id), y: .value("Price", last.close))
-                    .symbolSize(40)
-                    .foregroundStyle(tint)
             }
             if range == .day, let reference {
                 RuleMark(y: .value("Previous close", reference))
@@ -1591,7 +1605,8 @@ private struct PriceChart: View {
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
-            ScrubOverlay(proxy: proxy, chart: chart, range: range, tint: tint, scrub: scrub)
+            ScrubOverlay(proxy: proxy, chart: chart, range: range, tint: tint, scrub: scrub,
+                         liveDot: live && overnight == nil, markers: Set(markers.map(\.index)))
         }
         .accessibilityLabel("\(chart.symbol) price chart, \(range.caption)")
         .accessibilityValue(overnight.map { "Overnight \(chart.money($0.price)), \($0.date.formatted(range.stampStyle(chart.timeZone)))" } ?? "")
@@ -1623,6 +1638,10 @@ private struct ScrubOverlay: View {
     let range: ChartRange
     let tint: Color
     let scrub: Scrub
+    /// The streaming price's dot at the latest bar, hidden while a point is held.
+    let liveDot: Bool
+    /// Bars with a plotted event; the held dot grows on them the way the event marks used to.
+    let markers: Set<Int>
 
     var body: some View {
         GeometryReader { geometry in
@@ -1636,9 +1655,10 @@ private struct ScrubOverlay: View {
                         .fill(.secondary.opacity(0.6))
                         .frame(width: 1, height: plot.height)
                         .position(x: plot.minX + x, y: plot.midY)
+                    let size: CGFloat = markers.contains(index) ? 14 : 11
                     Circle()
                         .fill(tint)
-                        .frame(width: 11, height: 11)
+                        .frame(width: size, height: size)
                         .overlay(Circle().stroke(.background, lineWidth: 2))
                         .position(x: plot.minX + x, y: plot.minY + y)
                     Text(chart.money(point.close) + "  " + point.date.formatted(range.stampStyle(chart.timeZone)))
@@ -1649,11 +1669,20 @@ private struct ScrubOverlay: View {
                         .glassEffect(.regular, in: .capsule)
                         .fixedSize()
                         .position(x: min(max(plot.minX + x, plot.minX + 80), plot.maxX - 80), y: plot.minY - 6)
+                } else if liveDot, let last = chart.points.last,
+                          let x = proxy.position(forX: last.id), let y = proxy.position(forY: last.close) {
+                    // symbolSize 150 and 40 in the chart's own units: a soft halo around a solid dot.
+                    Circle()
+                        .fill(tint.opacity(0.25))
+                        .frame(width: 14, height: 14)
+                        .overlay(Circle().fill(tint).frame(width: 7, height: 7))
+                        .position(x: plot.minX + x, y: plot.minY + y)
+                        .allowsHitTesting(false)
                 }
             }
             .gesture(ScrubGesture { location in update(location?.x, plot: plot) })
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: scrub.index != nil) { _, active in active }
+        .sensoryFeedback(.impact(weight: .light), trigger: scrub.active) { _, active in active }
     }
 
     private func update(_ location: CGFloat?, plot: CGRect) {
@@ -1661,11 +1690,10 @@ private struct ScrubOverlay: View {
         if location == nil, CommandLine.arguments.contains("-chartKeepSelection") { return }
         #endif
         guard let location, !chart.points.isEmpty else {
-            scrub.index = nil
+            scrub.set(nil)
             return
         }
         let raw = proxy.value(atX: location - plot.minX, as: Int.self) ?? 0
-        let index = min(max(raw, 0), chart.points.count - 1)
-        if scrub.index != index { scrub.index = index }
+        scrub.set(min(max(raw, 0), chart.points.count - 1))
     }
 }

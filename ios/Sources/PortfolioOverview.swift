@@ -233,7 +233,7 @@ struct PortfolioOverview: View {
     var liveToday: LiveDayChange?
     @State private var funding = PortfolioFundingStore.shared
     @State private var performance: PortfolioPerformance
-    @State private var selected: PerformancePoint?
+    @State private var scrub = PerformanceScrub()
     @State private var refreshing = false
     @State private var explainingHistory = false
     @Environment(\.scenePhase) private var phase
@@ -262,47 +262,17 @@ struct PortfolioOverview: View {
             return PerformancePoint(id: point.id, date: point.date, value: point.value + head + (tail - head) * progress)
         }, baseline: start, estimatedFromHoldings: day.estimatedFromHoldings)
     }
-    private var headline: (change: Double, percent: Double?)? {
-        if let selected, let series { return (series.change(at: selected), series.percent(at: selected)) }
-        if selected == nil, let live { return (live.change, live.percent) }
-        return series.map { ($0.change, $0.percent) }
-    }
     private var recorded: [PerformancePoint] { performance.recorded[range] ?? [] }
     private var confirmedFunding: AccountFunding? { funding.combined(for: accounts) }
-    /// Shown only when it says something the number alone doesn't: which kind of value is being scrubbed, or that
-    /// the total is built from holdings because the brokerage reported no balance.
-    private var eyebrow: String? {
-        if selected != nil { return series == nil ? "Recorded value" : "Estimated value" }
-        return snapshot.reportedValue == nil ? "Holdings + cash" : nil
-    }
 
     var body: some View {
+        // Built once per render: the 1D line is re-tilted from every intraday point, and several sections read it.
+        let series = self.series
+        let recorded = self.recorded
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let eyebrow {
-                        Text(eyebrow).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    // A live estimate (stocks and options repriced from current quotes) replaces the last synced balance while it is available.
-                    let shown = selected?.value ?? live?.value ?? (range == .day && series?.estimatedFromHoldings == true ? series?.last : nil) ?? snapshot.totalValue
-                    Text(Money.text(shown))
-                        .font(.system(.largeTitle, design: .rounded).weight(.bold)).monospacedDigit()
-                        .minimumScaleFactor(0.6).lineLimit(1)
-                        .numericTextTransition(value: shown)
-                    if let (change, percent) = headline {
-                        HStack(spacing: 4) {
-                            Text((selected == nil && live?.estimated == true ? "≈" : "") + Money.signed(change) + (percent.map { " (\(Money.percent($0)))" } ?? ""))
-                                .numericTextTransition(value: change)
-                            Text(selected.map { range == .day ? $0.date.formatted(date: .omitted, time: .shortened) : $0.date.formatted(.dateTime.month(.abbreviated).day().year()) } ?? (live?.partial == true ? range.caption + " · partial" : range.caption))
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.subheadline.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(Money.tint(change))
-                    } else if let selected {
-                        Text(selected.date.formatted(.dateTime.month(.abbreviated).day().year()))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
+                PortfolioOverviewHeadline(scrub: scrub, series: series, live: live, range: range,
+                                          reportedValue: snapshot.reportedValue, totalValue: snapshot.totalValue)
                 Spacer(minLength: 0)
                 Button { explainingHistory = true } label: {
                     Image(systemName: "info.circle").font(.body).foregroundStyle(.secondary)
@@ -330,7 +300,7 @@ struct PortfolioOverview: View {
                     metric("Recorded withdrawals", Money.text(flows.withdrawn))
                 }
             }
-            chart
+            chart(series: series, recorded: recorded)
             if let series {
                 Text(series.estimatedFromHoldings ? "Estimated from current holdings" : "Recorded balances")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -369,9 +339,9 @@ struct PortfolioOverview: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .onChange(of: range) { selected = nil }
-        .onChange(of: snapshot.positions) { selected = nil }
-        .onChange(of: snapshot.updated) { selected = nil }
+        .onChange(of: range) { scrub.point = nil }
+        .onChange(of: snapshot.positions) { scrub.point = nil }
+        .onChange(of: snapshot.updated) { scrub.point = nil }
     }
 
     private func refresh() async {
@@ -418,7 +388,7 @@ struct PortfolioOverview: View {
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder private var chart: some View {
+    @ViewBuilder private func chart(series: PerformanceSeries?, recorded: [PerformancePoint]) -> some View {
         let points = series?.points ?? recorded
         if points.count > 1 {
             let values = points.map(\.value) + (series.map { [$0.baseline] } ?? [])
@@ -441,10 +411,6 @@ struct PortfolioOverview: View {
                     RuleMark(y: .value("Baseline", series.baseline))
                         .foregroundStyle(.secondary.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
                 }
-                if let selected {
-                    RuleMark(x: .value("Selected time", selected.date)).foregroundStyle(.secondary)
-                    PointMark(x: .value("Date", selected.date), y: .value("Value", selected.value)).foregroundStyle(tint)
-                }
             }
             .chartYScale(domain: (low - pad)...(high + pad))
             .chartYAxis {
@@ -456,18 +422,10 @@ struct PortfolioOverview: View {
             .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { AxisValueLabel() } }
             .frame(height: 220)
             .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Rectangle().fill(.clear).contentShape(.rect)
-                        .gesture(LongPressGesture(minimumDuration: 0.15).sequenced(before: DragGesture(minimumDistance: 0))
-                            .onChanged { value in
-                                guard case .second(true, let drag?) = value, let frame = proxy.plotFrame,
-                                      let date: Date = proxy.value(atX: drag.location.x - geometry[frame].origin.x) else { return }
-                                selected = points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
-                            }
-                            .onEnded { _ in selected = nil })
+                PerformanceScrubOverlay(proxy: proxy, tint: tint, scrub: scrub, x: \.date) { date in
+                    points.nearest(to: date)
                 }
             }
-            .sensoryFeedback(.selection, trigger: selected?.id)
             .accessibilityLabel("\(series == nil ? "Recorded brokerage balances" : "Estimated portfolio value"), \(range.caption)")
         } else {
             VStack(spacing: 8) {
@@ -481,6 +439,58 @@ struct PortfolioOverview: View {
             .font(.subheadline).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, minHeight: 220)
         }
+    }
+}
+
+/// The value and change above the overview chart. It alone follows the held point, so scrubbing redraws only these lines.
+private struct PortfolioOverviewHeadline: View {
+    let scrub: PerformanceScrub
+    let series: PerformanceSeries?
+    let live: LiveDayChange?
+    let range: ChartRange
+    let reportedValue: Double?
+    let totalValue: Double
+
+    var body: some View {
+        let selected = scrub.point
+        // Shown only when it says something the number alone doesn't: which kind of value is being scrubbed, or that
+        // the total is built from holdings because the brokerage reported no balance.
+        let eyebrow: String? = selected != nil ? (series == nil ? "Recorded value" : "Estimated value") : (reportedValue == nil ? "Holdings + cash" : nil)
+        let headline: (change: Double, percent: Double?)? = {
+            if let selected, let series { return (series.change(at: selected), series.percent(at: selected)) }
+            if selected == nil, let live { return (live.change, live.percent) }
+            return series.map { ($0.change, $0.percent) }
+        }()
+        VStack(alignment: .leading, spacing: 5) {
+            if let eyebrow {
+                Text(eyebrow).font(.subheadline).foregroundStyle(.secondary)
+            }
+            // A live estimate (stocks and options repriced from current quotes) replaces the last synced balance while it is available.
+            let shown = selected?.value ?? live?.value ?? (range == .day && series?.estimatedFromHoldings == true ? series?.last : nil) ?? totalValue
+            Text(Money.text(shown))
+                .font(.system(.largeTitle, design: .rounded).weight(.bold)).monospacedDigit()
+                .minimumScaleFactor(0.6).lineLimit(1)
+                .numericTextTransition(value: shown, animated: selected == nil)
+            if let (change, percent) = headline {
+                HStack(spacing: 4) {
+                    Text((selected == nil && live?.estimated == true ? "≈" : "") + Money.signed(change) + (percent.map { " (\(Money.percent($0)))" } ?? ""))
+                        .numericTextTransition(value: change, animated: selected == nil)
+                    Text(selected.map { range == .day ? $0.date.formatted(date: .omitted, time: .shortened) : $0.date.formatted(.dateTime.month(.abbreviated).day().year()) } ?? (live?.partial == true ? range.caption + " · partial" : range.caption))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline.weight(.medium)).monospacedDigit()
+                .foregroundStyle(Money.tint(change))
+            } else if let selected {
+                Text(selected.date.formatted(.dateTime.month(.abbreviated).day().year()))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension Array where Element == PerformancePoint {
+    func nearest(to date: Date) -> PerformancePoint? {
+        self.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
     }
 }
 

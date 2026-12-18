@@ -331,7 +331,7 @@ struct PortfolioCard: View {
     let open: () -> Void
     @State private var store = PortfolioStore.shared
     @State private var performance = PortfolioPerformance.shared
-    @State private var selected: PerformancePoint?
+    @State private var scrub = PerformanceScrub()
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -362,8 +362,8 @@ struct PortfolioCard: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .onChange(of: performance.range) { selected = nil }
-        .onChange(of: store.snapshot.updated) { selected = nil }
+        .onChange(of: performance.range) { scrub.point = nil }
+        .onChange(of: store.snapshot.updated) { scrub.point = nil }
         .task(id: performance.range) { await performance.refresh(store.snapshot) }
         .task(id: store.snapshot.updated) { await performance.refresh(store.snapshot) }
         .task(id: store.snapshot.failedItemIDs) { await performance.refresh(store.snapshot) }
@@ -414,7 +414,7 @@ struct PortfolioCard: View {
             Group {
                 if connected {
                     VStack(alignment: .leading, spacing: 12) {
-                        summary
+                        PortfolioCardSummary(store: store, performance: performance, shown: shown, scrub: scrub)
                         chart
                         if expanded {
                             rangePicker.transition(.opacity)
@@ -440,50 +440,6 @@ struct PortfolioCard: View {
             }
     }
 
-    private var summary: some View {
-        let today = performance.series[.day]
-        let current = performance.series[shown]
-        let value = selected?.value ?? today?.last ?? store.snapshot.totalValue
-        return VStack(alignment: .leading, spacing: 3) {
-            if store.snapshot.itemIDs.contains(where: { store.snapshot.isStale($0) }) {
-                Text("Not fully synced · showing cached values").font(.caption).foregroundStyle(.orange)
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text(Money.text(value))
-                    .font(.system(.title, design: .rounded).weight(.bold).monospacedDigit())
-                    .numericTextTransition(value: value)
-                Spacer()
-                if let selected {
-                    Text(selected.date.formatted(shown.intraday ? .dateTime.month(.abbreviated).day().hour().minute() : .dateTime.month(.abbreviated).day().year()))
-                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                }
-            }
-            if let selected, let current {
-                changeLine(current.change(at: selected), percent: current.percent(at: selected), label: shown == .day ? "Today" : shown.caption)
-            } else {
-                if let today { changeLine(today.change, percent: today.percent, label: today.estimatedFromHoldings ? "Today · est." : "Today") }
-                if shown != .day, let current {
-                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est. from current holdings" : shown.caption)
-                }
-                if today == nil {
-                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded balances · Includes funding" : performance.errors[shown] ?? "Loading performance…")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func changeLine(_ change: Double, percent: Double?, label: String) -> some View {
-        HStack(spacing: 6) {
-            Text(Money.signed(change) + (percent.map { " (" + Money.percent($0) + ")" } ?? ""))
-                .foregroundStyle(Money.tint(change))
-                .numericTextTransition(value: change)
-            Text(label).foregroundStyle(.secondary)
-        }
-        .font(.subheadline.weight(.semibold).monospacedDigit())
-    }
-
     @ViewBuilder
     private var chart: some View {
         let current = performance.series[shown]
@@ -506,12 +462,6 @@ struct PortfolioCard: View {
                         .foregroundStyle(.secondary.opacity(0.5))
                         .lineStyle(StrokeStyle(lineWidth: 0.75, dash: [2, 3]))
                 }
-                if let selected {
-                    RuleMark(x: .value("Selected", selected.id)).foregroundStyle(.secondary.opacity(0.6))
-                    PointMark(x: .value("Selected", selected.id), y: .value("Value", selected.value)).foregroundStyle(tint).symbolSize(40)
-                } else if let last = points.last {
-                    PointMark(x: .value("Time", last.id), y: .value("Value", last.value)).foregroundStyle(tint).symbolSize(28)
-                }
             }
             .chartXScale(domain: 0...max(points.count - 1, 1))
             .chartYScale(domain: (low - pad)...(high + pad))
@@ -520,23 +470,10 @@ struct PortfolioCard: View {
             .chartLegend(.hidden)
             .frame(height: compact ? 54 : 86)
             .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Rectangle().fill(.clear).contentShape(.rect).allowsHitTesting(!compact)
-                        .gesture(
-                            LongPressGesture(minimumDuration: 0.15)
-                                .sequenced(before: DragGesture(minimumDistance: 0))
-                                .onChanged { value in
-                                    guard case .second(true, let drag?) = value, let frame = proxy.plotFrame else { return }
-                                    let x = drag.location.x - geometry[frame].origin.x
-                                    guard let index: Int = proxy.value(atX: x) else { return }
-                                    let point = points[min(max(index, 0), points.count - 1)]
-                                    if point != selected { selected = point }
-                                }
-                                .onEnded { _ in selected = nil }
-                        )
+                PerformanceScrubOverlay(proxy: proxy, tint: tint, scrub: scrub, enabled: !compact, dotSize: 7, resting: points.last, x: \.id) { index in
+                    points[min(max(index, 0), points.count - 1)]
                 }
             }
-            .sensoryFeedback(.selection, trigger: selected?.id) { _, new in new != nil }
             .accessibilityLabel("\(current == nil ? "Recorded brokerage balances, includes funding" : "Portfolio value chart"), \(shown.caption)")
         } else {
             if !points.isEmpty {
@@ -560,6 +497,59 @@ struct PortfolioCard: View {
         }
         .pickerStyle(.segmented)
         .sensoryFeedback(.selection, trigger: performance.range)
+    }
+}
+
+/// The value and change above the Home portfolio chart. It alone follows the held point, so scrubbing redraws only these lines.
+private struct PortfolioCardSummary: View {
+    let store: PortfolioStore
+    let performance: PortfolioPerformance
+    let shown: ChartRange
+    let scrub: PerformanceScrub
+
+    var body: some View {
+        let today = performance.series[.day]
+        let current = performance.series[shown]
+        let selected = scrub.point
+        let value = selected?.value ?? today?.last ?? store.snapshot.totalValue
+        return VStack(alignment: .leading, spacing: 3) {
+            if store.snapshot.itemIDs.contains(where: { store.snapshot.isStale($0) }) {
+                Text("Not fully synced · showing cached values").font(.caption).foregroundStyle(.orange)
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text(Money.text(value))
+                    .font(.system(.title, design: .rounded).weight(.bold).monospacedDigit())
+                    .numericTextTransition(value: value, animated: selected == nil)
+                Spacer()
+                if let selected {
+                    Text(selected.date.formatted(shown.intraday ? .dateTime.month(.abbreviated).day().hour().minute() : .dateTime.month(.abbreviated).day().year()))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+            }
+            if let selected, let current {
+                changeLine(current.change(at: selected), percent: current.percent(at: selected), label: shown == .day ? "Today" : shown.caption, animated: false)
+            } else {
+                if let today { changeLine(today.change, percent: today.percent, label: today.estimatedFromHoldings ? "Today · est." : "Today") }
+                if shown != .day, let current {
+                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est. from current holdings" : shown.caption)
+                }
+                if today == nil {
+                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded balances · Includes funding" : performance.errors[shown] ?? "Loading performance…")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func changeLine(_ change: Double, percent: Double?, label: String, animated: Bool = true) -> some View {
+        HStack(spacing: 6) {
+            Text(Money.signed(change) + (percent.map { " (" + Money.percent($0) + ")" } ?? ""))
+                .foregroundStyle(Money.tint(change))
+                .numericTextTransition(value: change, animated: animated)
+            Text(label).foregroundStyle(.secondary)
+        }
+        .font(.subheadline.weight(.semibold).monospacedDigit())
     }
 }
 
