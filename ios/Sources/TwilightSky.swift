@@ -14,8 +14,10 @@ struct TwilightSky: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var navigator = AppNavigator.shared
     @State private var start = Date.now
+    /// False while a pushed story or quote covers the feed, so the shader stops redrawing behind it.
+    @State private var onScreen = false
 
-    private var active: Bool { scenePhase == .active && navigator.tab == .today }
+    private var active: Bool { onScreen && scenePhase == .active && navigator.tab == .today }
 
     var body: some View {
         let offset = scroll.offset
@@ -27,6 +29,8 @@ struct TwilightSky: View {
             }
         }
         .background(colorScheme == .light ? .white : .black)
+        .onAppear { onScreen = true }
+        .onDisappear { onScreen = false }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
