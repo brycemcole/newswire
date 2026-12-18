@@ -598,7 +598,22 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
   if (path === '/v1/extract') {
     if (request.method !== 'GET') throw new ApiError(405, 'method_not_allowed', 'Method not allowed');
     query(url.searchParams, ['url']);
-    return json(await extract(url.searchParams.get('url')));
+    const raw = url.searchParams.get('url');
+    const cache = typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined;
+    const cacheKey = raw ? new Request(`https://extract-cache.internal/?url=${encodeURIComponent(raw)}`) : null;
+    if (cache && cacheKey) {
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    }
+    const result = await extract(raw);
+    const response = new Response(JSON.stringify(result), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=86400' },
+    });
+    if (cache && cacheKey) {
+      await cache.put(cacheKey, response.clone()).catch(() => {});
+    }
+    return response;
   }
   if (path === '/v1/market-pulse/impacts') {
     if (request.method !== 'POST') throw new ApiError(405, 'method_not_allowed', 'Method not allowed');

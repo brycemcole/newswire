@@ -129,6 +129,23 @@ const { failures, candidates, fresh, published, alerts, proposed, review, stale 
   failures.push(...review.failures);
   const chosen = pickAlert(review.approved.filter(story => freshForAlert(story)), lastAlert);
   const alerts = chosen ? [chosen] : [];
+  // Warm the Worker's /v1/extract cache for notified and breaking/urgent stories so tapping an alert or
+  // opening top stories hits a hot edge cache. Bounded to 2.5s before notify so alerts are never delayed.
+  const toWarm = [...new Map([
+    ...alerts,
+    ...published.filter(entry => entry.result === 'new' && ['breaking', 'urgent'].includes(entry.story.priority)).map(entry => entry.story),
+  ].filter(s => s?.url && /^https?:\/\//i.test(s.url)).map(s => [s.url, s.url])).values()].slice(0, 6);
+  if (toWarm.length && !dryRun) {
+    const origin = process.env.NEWSWIRE_URL ?? 'https://newswire-origin.brmkhe.com';
+    const bearer = await import('./publish.mjs').then(m => m.token()).catch(() => null);
+    if (bearer) {
+      await Promise.allSettled(toWarm.map(link => {
+        const u = new URL('/v1/extract', origin);
+        u.searchParams.set('url', link);
+        return fetch(u, { headers: { Authorization: `Bearer ${bearer}`, Accept: 'application/json' }, signal: AbortSignal.timeout(2500) }).catch(() => {});
+      }));
+    }
+  }
   failures.push(...await notify(alerts).catch(error => [`notify: ${error.message}`]));
   if (chosen && !dryRun) stateUpdates['alert:last'] = state['alert:last'] = { at: new Date().toISOString(), importance: importance(chosen), title: chosen.title };
   if (!noNotify && !alerts.length && published.some(entry => entry.result === 'new')) failures.push(...await wake().catch(error => [`wake: ${error.message}`]));
