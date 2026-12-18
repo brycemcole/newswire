@@ -898,10 +898,7 @@ nonisolated enum MarketClient {
 
 nonisolated enum Overnight {
     static func inSession(_ date: Date = .now) -> Bool {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/New_York")!
-        let hour = calendar.component(.hour, from: date)
-        return hour >= 20 || hour < 4
+        MarketClock.isOvernightTrading(date)
     }
 
     static func trade(_ symbol: String) async -> MarketTick? { await trades([symbol])[symbol] }
