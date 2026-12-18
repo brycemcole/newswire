@@ -341,22 +341,29 @@ import UIKit
         return Story(id: storyID ?? "external:\(url.absoluteString)", externalId: storyID ?? url.absoluteString, title: title, summary: "", body: "", source: source, url: url, publishedAt: publishedAt, receivedAt: .now, category: "markets", priority: "normal", tickers: [], tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)
     }
 
-    func open(storyID: String?, feed: FeedMode, fallback: URL?) async {
-        guard let fallback else { return }
+    func open(storyID: String?, feed: FeedMode, fallback: URL?, fallbackTitle: String? = nil) async {
+        guard (storyID != nil && !(storyID?.isEmpty ?? true)) || fallback != nil else { return }
         await ready()
+        let matches: (Story) -> Bool = { story in
+            if let storyID, !storyID.isEmpty, story.id == storyID { return true }
+            if let fallback, story.url == fallback { return true }
+            return false
+        }
         let known = stories + pending + Self.snapshots.values.flatMap(\.stories)
-        if let story = known.first(where: { $0.id == storyID || $0.url == fallback }) {
+        if let story = known.first(where: matches) {
             path = NavigationPath([story])
             return
         }
         if configured, let baseURL = NewswireAPI.validatedURL(serverURL),
            let page = try? await NewswireAPI(baseURL: baseURL).page(mode: feed, limit: 100, category: "", query: ""),
-           let story = page.stories.first(where: { $0.id == storyID || $0.url == fallback }) {
+           let story = page.stories.first(where: matches) {
             path = NavigationPath([story])
             return
         }
+        guard let fallback else { return }
+        let title = (fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallback.host() ?? "Market headline"
         path = NavigationPath([Story(id: storyID ?? "external:\(fallback.absoluteString)", externalId: storyID ?? fallback.absoluteString,
-                                     title: "Market headline", summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
+                                     title: title, summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
                                      publishedAt: .now, receivedAt: .now, category: "markets", priority: "normal", tickers: [],
                                      tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)])
     }

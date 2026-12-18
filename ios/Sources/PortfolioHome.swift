@@ -12,6 +12,7 @@ struct PortfolioHome: View {
     @State private var sampleRange = SamplePortfolio.Range.month
     @State private var selectedDate: Date?
     @State private var showingSettings = false
+    @State private var navigator = AppNavigator.shared
     @Environment(\.scenePhase) private var scenePhase
 
     private var accounts: [PortfolioAccount] { PortfolioAccount.group(store.snapshot) }
@@ -69,9 +70,10 @@ struct PortfolioHome: View {
             _ = store.snapshot.updated
             return PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now)
         }()
-        let allLiveAdjustment: Double = sample ? 0 : (account == nil
-            ? LiveDayChange.adjustment(computedRows, positions: store.snapshot.positions)
-            : liveAdjustment(store.snapshot.positions))
+        let allRows: [PositionMoversCard.Row] = sample ? [] : (account == nil
+            ? computedRows
+            : PositionMoversCard.rows(positions: store.snapshot.positions, quotes: board.quotes, options: held.quotes, now: .now))
+        let allLiveAdjustment: Double = sample ? 0 : LiveDayChange.adjustment(allRows, positions: store.snapshot.positions)
         let today = sample ? nil : liveToday(snapshot: scopeSnapshot, rows: computedRows)
         let lines = sample ? SamplePortfolio.lines(account: sampleAccount) : self.lines(from: computedRows, positions: positions)
         let stockLines = lines.filter { !$0.isOption }
@@ -83,7 +85,7 @@ struct PortfolioHome: View {
                     if sample { sampleBanner.padding(.bottom, 22) }
                     header(sample: sample, accounts: currentAccounts, snapshot: scopeSnapshot, liveToday: today)
                         .padding(.bottom, 22)
-                    accountStrip(sample: sample, accounts: currentAccounts, allAdjustment: allLiveAdjustment)
+                    accountStrip(sample: sample, accounts: currentAccounts, allAdjustment: allLiveAdjustment, allRows: allRows)
                         .padding(.bottom, 22)
                     cashRow(sample: sample, scope: account == nil ? store.snapshot : scopeSnapshot)
                         .padding(.bottom, 22)
@@ -150,7 +152,7 @@ struct PortfolioHome: View {
                 if !currentAccounts.isEmpty, (snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
                 await ProactiveAgentStore.shared.ensureLoaded()
             }
-            .task(id: "\(positions.map(\.id))-\(scenePhase == .active)-\(sample)") { await refreshQuotes() }
+            .task(id: "\(positions.map(\.id))-\(scenePhase == .active)-\(navigator.tab == .portfolio)-\(sample)") { await refreshQuotes() }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
@@ -227,7 +229,7 @@ struct PortfolioHome: View {
 
     // MARK: Accounts
 
-    private func accountStrip(sample: Bool, accounts: [PortfolioAccount], allAdjustment: Double) -> some View {
+    private func accountStrip(sample: Bool, accounts: [PortfolioAccount], allAdjustment: Double, allRows: [PositionMoversCard.Row]) -> some View {
         ScrollViewReader { proxy in
         ScrollView(.horizontal) {
             LazyHStack(spacing: 10) {
@@ -243,7 +245,8 @@ struct PortfolioHome: View {
                         .id("all")
                     ForEach(accounts) { entry in
                         let value = entry.reportedValue ?? entry.positions.compactMap(\.value).reduce(0, +)
-                        accountCard(title: entry.name, subtitle: entry.institution, value: value + liveAdjustment(entry.positions), selected: account == entry.id) { account = entry.id }
+                        let adjustment = accounts.count == 1 ? allAdjustment : liveAdjustment(entry.positions)
+                        accountCard(title: entry.name, subtitle: entry.institution, value: value + adjustment, selected: account == entry.id) { account = entry.id }
                             .id("\(entry.id.item)|\(entry.id.name)")
                     }
                 }
@@ -357,7 +360,7 @@ struct PortfolioHome: View {
     // MARK: Live prices
 
     private func refreshQuotes() async {
-        guard scenePhase == .active, !isSample else { return }
+        guard scenePhase == .active, navigator.tab == .portfolio, !isSample else { return }
         while !Task.isCancelled {
             await board.refresh(quotes: HomeSymbols.quoted, sparks: [])
             await held.refresh(store.snapshot.positions)

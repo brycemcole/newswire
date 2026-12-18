@@ -128,24 +128,8 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
-        if let route = info["data_route"] as? String,
-           let encoded = route.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let link = URL(string: "newswire://data?token=" + encoded) {
-            completionHandler()
-            Task { await UIApplication.shared.open(link) }
-            return
-        }
-        if let symbol = info["symbol"] as? String,
-           let link = URL(string: "newswire://quote/" + symbol.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!) {
-            completionHandler()
-            Task { await UIApplication.shared.open(link) }
-            return
-        }
-        let id = info["id"] as? String
-        let url = (info["url"] as? String).flatMap(URL.init(string:))
-        let feed = FeedMode(rawValue: info["feed"] as? String ?? "") ?? .wire
+        AppNavigator.shared.openNotification(userInfo: info)
         completionHandler()
-        Task { await FeedStore.shared.open(storyID: id, feed: feed, fallback: url) }
     }
 
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {

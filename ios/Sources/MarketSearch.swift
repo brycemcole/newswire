@@ -260,6 +260,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
     private(set) var quotes: [String: MarketQuote] = [:]
     private(set) var sparks: [String: Spark] = [:]
     private(set) var quoteStatus: [String: QuoteFetchStatus] = [:]
+    private(set) var upcomingEarnings: [MarketQuote] = []
     private var quotedAt: [String: Date] = [:]
     private var sparkedAt: [String: Date] = [:]
     private var earningsCheckedAt: Date?
@@ -291,16 +292,19 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
             DiskCache.load(namespace: "market-board", key: "snapshot", as: SavedSnapshot.self)
         }.value
         guard let saved = loaded?.value else { return }
+        var restoredEarnings = false
         for (sym, quote) in saved.quotes where quotes[sym] == nil {
             quotes[sym] = quote
             quotedAt[sym] = saved.quotedAt[sym]
             quoteStatus[sym] = .ok
+            if quote.earnings != nil { restoredEarnings = true }
         }
         for (sym, spark) in saved.sparks where sparks[sym] == nil {
             sparks[sym] = spark
             sparkedAt[sym] = saved.sparkedAt[sym]
         }
         if earningsCheckedAt == nil { earningsCheckedAt = saved.earningsCheckedAt }
+        if restoredEarnings { rebuildUpcomingEarnings() }
     }
 
     private func schedulePersist() {
@@ -363,26 +367,35 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         let needQuotes = Array(Set(wanted.filter { stale(quotedAt[$0], qLimit) }))
         let needSparks = Array(Set(sparkWanted.filter { stale(sparkedAt[$0], sLimit) }).prefix(20))
         guard !needQuotes.isEmpty || !needSparks.isEmpty else { return }
-        let quoteResult: Result<[MarketQuote], Error>
-        if needQuotes.isEmpty {
-            quoteResult = .success([])
-        } else {
-            do { quoteResult = .success(try await fetchQuotes(needQuotes)) } catch { quoteResult = .failure(error) }
+        let quoteTask: Task<Result<[MarketQuote], Error>, Never> = Task {
+            if needQuotes.isEmpty { return .success([]) }
+            do { return .success(try await fetchQuotes(needQuotes)) } catch { return .failure(error) }
         }
-        var s: [String: Spark]?
-        if !needSparks.isEmpty { s = try? await fetchSparks(needSparks) }
+        let sparkTask: Task<[String: Spark]?, Never> = Task {
+            needSparks.isEmpty ? nil : (try? await fetchSparks(needSparks))
+        }
+        let quoteResult = await quoteTask.value
+        let s = await sparkTask.value
         guard !Task.isCancelled else { return }
         var changed = false
+        var earningsChanged = false
         switch quoteResult {
         case .success(let found):
             let returned = Set(found.map(\.symbol))
             let stamp = clock()
-            for quote in found { quotes[quote.symbol] = quote; quotedAt[quote.symbol] = stamp; quoteStatus[quote.symbol] = .ok; changed = true }
+            for quote in found {
+                if quotes[quote.symbol]?.earnings != quote.earnings { earningsChanged = true }
+                quotes[quote.symbol] = quote
+                quotedAt[quote.symbol] = stamp
+                quoteStatus[quote.symbol] = .ok
+                changed = true
+            }
             for symbol in needQuotes where !returned.contains(symbol) { quoteStatus[symbol] = .missing }
         case .failure:
             for symbol in needQuotes { quoteStatus[symbol] = .failed }
         }
         for (symbol, spark) in s ?? [:] { sparks[symbol] = spark; sparkedAt[symbol] = clock(); changed = true }
+        if earningsChanged { rebuildUpcomingEarnings() }
         if changed { schedulePersist() }
     }
 
@@ -395,14 +408,15 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
             let stamp = clock()
             for quote in found { quotes[quote.symbol] = quote; quotedAt[quote.symbol] = stamp; quoteStatus[quote.symbol] = .ok }
             earningsCheckedAt = stamp
+            rebuildUpcomingEarnings()
             schedulePersist()
         } catch {}
     }
 
-    var upcomingEarnings: [MarketQuote] {
-        let start = Calendar.current.startOfDay(for: .now)
+    private func rebuildUpcomingEarnings() {
+        let start = Calendar.current.startOfDay(for: clock())
         let end = start.addingTimeInterval(45 * 86_400)
-        return quotes.values.filter { quote in
+        upcomingEarnings = quotes.values.filter { quote in
             guard let date = quote.earnings else { return false }
             return date >= start && date < end
         }
@@ -415,14 +429,12 @@ struct MarketSearchSheet: View, Equatable {
     static let financeSymbols: [(String, String)] = [("^KS11", "KOSPI"), ("^N225", "NIKKEI"), ("^HSI", "HANG SENG"), ("^GDAXI", "DAX"), ("^FTSE", "FTSE"),
                                                      ("^TNX", "US 10Y"), ("DX-Y.NYB", "DOLLAR"), ("JPY=X", "USD/JPY"), ("CL=F", "WTI"), ("GC=F", "GOLD")]
 
-    /// Preloads Search tab data (quotes, sparks, earnings, pinned screeners, institutional feeds) so opening Search is instant and doesn't jump.
+    /// Preloads Search tab quotes and institutional cache so opening Search is fast without saturating launch bandwidth.
     static func preloadOverview() async {
         let pinned = MarketRecents.popular + MarketRecents.all + financeSymbols.map(\.0) + Watchlist.shared.symbols
         async let quotes: Void = MarketBoard.shared.refresh(quotes: pinned, sparks: pinned)
-        async let earnings: Void = MarketBoard.shared.refreshEarningsWatch()
-        async let screeners: Void = ScreenerStore.shared.preloadPinned()
         async let inst: Void = InstitutionalDiscoveryStore.shared.refreshIfNeeded()
-        _ = await (quotes, earnings, screeners, inst)
+        _ = await (quotes, inst)
     }
     @Binding var detent: DockDetent
     /// A full page in the Search tab: the system search field replaces the sheet's own.
@@ -449,6 +461,7 @@ struct MarketSearchSheet: View, Equatable {
     @State private var selection: TextSelection?
     @FocusState private var searching: Bool
     @Environment(\.scenePhase) private var phase
+    @State private var navigator = AppNavigator.shared
 
     /// In the Search tab the query comes from the tab bar's search field.
     private var query: String {
@@ -476,7 +489,6 @@ struct MarketSearchSheet: View, Equatable {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .onChange(of: pageSearch.submissions) { if page { submit() } }
-        .animation(.easeOut(duration: 0.18), value: trimmed.isEmpty)
         #if DEBUG
         .onAppear {
             if let index = CommandLine.arguments.firstIndex(of: "-searchQuery"), let text = CommandLine.arguments.dropFirst(index + 1).first {
@@ -506,21 +518,49 @@ struct MarketSearchSheet: View, Equatable {
                 institutionMatches = []
             }
             searchFailed = false
-            loading = !text.isEmpty
-            guard !text.isEmpty else { return }
+            guard !text.isEmpty else { loading = false; return }
 #if DEBUG
             let fixture = MarketSearchFixture.launch
+#else
+            let fixture: Never? = nil
 #endif
+            // Instant hit from in-memory search cache: skip debounce and spinner completely.
+            if fixture == nil, searchRetry == 0, let cached = MarketClient.peekSearch(text) {
+                matches = cached
+                matchesQuery = text
+                loading = false
+                let symbols = cached.map(\.symbol)
+                await withTaskGroup(of: Void.self) { group in
+                    if text.count >= 3 {
+                        group.addTask {
+                            let found = await institutional.searchManagers(text)
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run { institutionMatches = found }
+                        }
+                    }
+                    group.addTask {
+                        await board.refresh(quotes: symbols, sparks: symbols)
+                    }
+                }
+                return
+            }
+
+            loading = true
             defer { if !Task.isCancelled { loading = false } }
 #if DEBUG
-            do { try await Task.sleep(for: fixture?.delay ?? .milliseconds(250)) } catch { return }
+            do { try await Task.sleep(for: fixture?.delay ?? .milliseconds(120)) } catch { return }
 #else
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
 #endif
             guard !Task.isCancelled else { return }
-            async let managerSearch: [DataPayload.Row] = text.count >= 3
-                ? institutional.searchManagers(text)
-                : []
+            let managerTask: Task<[DataPayload.Row], Never>? = text.count >= 3 ? Task {
+                await institutional.searchManagers(text)
+            } : nil
+            defer { managerTask?.cancel() }
+
+            var quoteTask: Task<Void, Never>?
+            defer { quoteTask?.cancel() }
+
             do {
                 let found: [TickerMatch]
 #if DEBUG
@@ -529,25 +569,33 @@ struct MarketSearchSheet: View, Equatable {
 #else
                 found = try await MarketClient.search(text)
 #endif
-                let managersFound = await managerSearch
                 guard !Task.isCancelled else { return }
                 matches = found
                 matchesQuery = text
-                institutionMatches = managersFound
+                loading = false
                 let symbols = found.map(\.symbol)
-                await board.refresh(quotes: symbols, sparks: symbols)
+                quoteTask = Task { await board.refresh(quotes: symbols, sparks: symbols) }
+                if let managerTask {
+                    let managersFound = await managerTask.value
+                    guard !Task.isCancelled else { return }
+                    institutionMatches = managersFound
+                }
+                await quoteTask?.value
             } catch {
-                let managersFound = await managerSearch
-                guard !Task.isCancelled else { return }
-                institutionMatches = managersFound
+                loading = false
                 searchFailed = true
+                if let managerTask {
+                    let managersFound = await managerTask.value
+                    guard !Task.isCancelled else { return }
+                    institutionMatches = managersFound
+                }
             }
         }
         .sheet(item: $screenerPreset) { preset in
             ScreenerSheet(preset: preset, store: screeners) { choose($0) }
         }
-        .task(id: phase == .active) {
-            guard phase == .active else { return }
+        .task(id: "\(phase == .active)-\(!page || navigator.tab == .search)") {
+            guard phase == .active, (!page || navigator.tab == .search) else { return }
             while !Task.isCancelled {
                 if trimmed.isEmpty {
                     let pinned = MarketRecents.popular + recents + Self.financeSymbols.map(\.0) + watchlist.symbols
@@ -773,7 +821,8 @@ struct MarketSearchSheet: View, Equatable {
                         }
                         .padding(12)
                         .contentShape(.rect(cornerRadius: 18))
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+                        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+                        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
                     }
                     .buttonStyle(PressSpringStyle())
                     .padding(.horizontal, 16)
@@ -813,17 +862,15 @@ struct MarketSearchSheet: View, Equatable {
 
     private var indices: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 10) {
-                LazyHStack(spacing: 10) {
-                    ForEach(MarketRecents.popular, id: \.self) { symbol in
-                        Button { choose(symbol) } label: {
-                            IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol])
-                        }
-                        .buttonStyle(PressSpringStyle())
+            LazyHStack(spacing: 10) {
+                ForEach(MarketRecents.popular, id: \.self) { symbol in
+                    Button { choose(symbol) } label: {
+                        IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol])
                     }
+                    .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -831,17 +878,15 @@ struct MarketSearchSheet: View, Equatable {
 
     private var financeCards: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 10) {
-                LazyHStack(spacing: 10) {
-                    ForEach(Self.financeSymbols, id: \.0) { symbol, label in
-                        Button { choose(symbol) } label: {
-                            IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol], label: label)
-                        }
-                        .buttonStyle(PressSpringStyle())
+            LazyHStack(spacing: 10) {
+                ForEach(Self.financeSymbols, id: \.0) { symbol, label in
+                    Button { choose(symbol) } label: {
+                        IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol], label: label)
                     }
+                    .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -921,7 +966,8 @@ struct MarketSearchSheet: View, Equatable {
         Button { screenerPreset = ScreenerPreset.all[0] } label: {
             Label("All screeners", systemImage: "slider.horizontal.3").font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 16).frame(height: 40).contentShape(.capsule)
-                .glassEffect(.regular.interactive(), in: .capsule)
+                .background(Color(.secondarySystemGroupedBackground), in: .capsule)
+                .overlay { Capsule().strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         }
         .buttonStyle(PressSpringStyle())
         .padding(.horizontal, 16)
@@ -936,17 +982,15 @@ struct MarketSearchSheet: View, Equatable {
                 .font(.caption.weight(.semibold)).foregroundStyle(Color.wireAccent)
         }) {
             ScrollView(.horizontal) {
-                GlassEffectContainer(spacing: 10) {
-                    LazyHStack(spacing: 10) {
-                        ForEach(items) { manager in
-                            Button { choose(manager.route.token) } label: {
-                                InstitutionCard(manager: manager, followed: followedInstitutions.contains(manager.cik))
-                            }
-                            .buttonStyle(PressSpringStyle())
+                LazyHStack(spacing: 10) {
+                    ForEach(items) { manager in
+                        Button { choose(manager.route.token) } label: {
+                            InstitutionCard(manager: manager, followed: followedInstitutions.contains(manager.cik))
                         }
+                        .buttonStyle(PressSpringStyle())
                     }
-                    .padding(.horizontal, 16)
                 }
+                .padding(.horizontal, 16)
             }
             .scrollIndicators(.hidden)
             .scrollClipDisabled()
@@ -1235,7 +1279,8 @@ struct IndexCard: View {
         .padding(12)
         .frame(width: 142, alignment: .leading)
         .contentShape(.rect(cornerRadius: 18))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(quote.map { "\(symbol), \($0.name), \(QuoteFormat.price($0.price)), \(QuoteFormat.percent($0.changePercent))" } ?? symbol)
     }
@@ -1297,15 +1342,13 @@ private struct InstitutionalMoveRows: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 8) {
-                LazyHGrid(rows: [GridItem(.fixed(54), spacing: 8), GridItem(.fixed(54), spacing: 8)], spacing: 8) {
-                    ForEach(moves) { move in
-                        Button { onSelect(move.symbol) } label: { InstitutionalMoveCard(move: move) }
-                            .buttonStyle(PressSpringStyle())
-                    }
+            LazyHGrid(rows: [GridItem(.fixed(54), spacing: 8), GridItem(.fixed(54), spacing: 8)], spacing: 8) {
+                ForEach(moves) { move in
+                    Button { onSelect(move.symbol) } label: { InstitutionalMoveCard(move: move) }
+                        .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -1356,7 +1399,8 @@ private struct InstitutionalMoveCard: View {
         .padding(.horizontal, 12)
         .frame(width: 220, height: 54)
         .contentShape(.rect(cornerRadius: 15))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 15))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 15))
+        .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
     }
@@ -1561,7 +1605,8 @@ private struct InstitutionCard: View {
         .padding(12)
         .frame(width: 156, height: 92, alignment: .topLeading)
         .contentShape(.rect(cornerRadius: 18))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(manager.name), \(followed ? "followed " : "")13F institutional filer")
     }
