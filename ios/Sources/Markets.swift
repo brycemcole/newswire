@@ -645,24 +645,65 @@ nonisolated enum MarketClient {
         return result
     }
 
+    private final class SearchBox: @unchecked Sendable {
+        let matches: [TickerMatch]
+        let fetchedAt: Date
+        init(matches: [TickerMatch], fetchedAt: Date) { self.matches = matches; self.fetchedAt = fetchedAt }
+    }
+
+    nonisolated(unsafe) private static let searchMemory: NSCache<NSString, SearchBox> = {
+        let cache = NSCache<NSString, SearchBox>()
+        cache.countLimit = 120
+        return cache
+    }()
+
+    /// Dedicated session for interactive search so typing never waits behind background warmups or screener sweeps.
+    private static let searchSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 10
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    static func peekSearch(_ query: String) -> [TickerMatch]? {
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, let hit = searchMemory.object(forKey: key as NSString),
+              Date.now.timeIntervalSince(hit.fetchedAt) < 12 * 3600 else { return nil }
+        return hit.matches
+    }
+
     @concurrent static func search(_ query: String) async throws -> [TickerMatch] {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let hit = searchMemory.object(forKey: key as NSString), Date.now.timeIntervalSince(hit.fetchedAt) < 12 * 3600 {
+            return hit.matches
+        }
         let cached = DiskCache.load(namespace: "ticker-search", key: key)
         if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 12 * 3600,
            let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+            searchMemory.setObject(SearchBox(matches: matches, fetchedAt: cached.fetchedAt), forKey: key as NSString)
             return matches
         }
         do {
-            let data = try await get("/v1/finance/search", [
+            var request = URLRequest(url: try url("query1.finance.yahoo.com", "/v1/finance/search", [
                 URLQueryItem(name: "q", value: query), URLQueryItem(name: "quotesCount", value: "30"),
                 URLQueryItem(name: "newsCount", value: "0"), URLQueryItem(name: "listsCount", value: "0"),
                 URLQueryItem(name: "enableFuzzyQuery", value: "false"),
-            ])
+            ]), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await searchSession.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else { throw code == 404 ? MarketError.notFound(query) : MarketError.status(code) }
             let matches = try JSONDecoder().decode(SearchEnvelope.self, from: data).quotes
-            DiskCache.save(namespace: "ticker-search", key: key, payload: data)
+            let now = Date.now
+            searchMemory.setObject(SearchBox(matches: matches, fetchedAt: now), forKey: key as NSString)
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "ticker-search", key: key, payload: data, at: now)
+            }
             return matches
         } catch {
             if let cached, let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+                searchMemory.setObject(SearchBox(matches: matches, fetchedAt: cached.fetchedAt), forKey: key as NSString)
                 return matches
             }
             throw error

@@ -316,6 +316,20 @@ private struct ConditionalWireSearch: ViewModifier {
     }
 }
 
+private struct ConditionalDockGesture: ViewModifier {
+    let enabled: Bool
+    let excludedFrame: DockFrame
+    let onInteraction: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content.gesture(DockBackgroundInteraction(excludedFrame: excludedFrame, onInteraction: onInteraction))
+        } else {
+            content
+        }
+    }
+}
+
 struct FeedView: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.marketSearchTab) private var marketSearchTab
@@ -635,13 +649,21 @@ struct FeedView: View {
 
     var body: some View {
         navigation
-        .gesture(DockBackgroundInteraction(excludedFrame: dockFrame) {
+        .modifier(ConditionalDockGesture(enabled: !marketSearchTab, excludedFrame: dockFrame) {
             if dock != .peek {
                 withAnimation(selectionAnimation) { dock = .peek }
             }
         })
         .onChange(of: settings) { _, _ in dock = .peek }
         .onChange(of: portfolio) { _, _ in dock = .peek }
+        .onChange(of: AppNavigator.shared.dismissModalsCount) { _, _ in
+            settings = false
+            showingSaved = false
+            portfolio = false
+            alertSymbol = nil
+            asking = nil
+            dock = .peek
+        }
         .overlay {
             if marketSearchTab {
                 StorySuggestionsReader(source: storySuggestions) { suggestedSymbols in
@@ -677,39 +699,6 @@ struct FeedView: View {
         }
         .environment(\.feedStore, store)
         .environment(\.openURL, OpenURLAction { InAppWeb.handle($0) })
-        .onOpenURL { url in
-            guard url.scheme == "newswire" || url.scheme == "newswire-beta" else { return }
-            settings = false
-            dock = .peek
-            switch url.host() {
-            case "portfolio": AppNavigator.shared.select(.portfolio)
-            case "quote":
-                portfolio = false
-                guard let symbol = url.pathComponents.dropFirst().first else { return }
-                open(quote: symbol)
-            case "data":
-                portfolio = false
-                if let token = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "token" })?.value,
-                   token.hasPrefix("data:") {
-                    open(quote: token)
-                }
-            case "story":
-                portfolio = false
-                guard let id = url.pathComponents.dropFirst().first else { return }
-                if let story = store.story(id: id) {
-                    store.path = NavigationPath([story])
-                } else if let link = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value,
-                          let web = URL(string: link), web.scheme == "https" {
-                    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-                    let title = items.first(where: { $0.name == "title" })?.value ?? web.host() ?? "Market story"
-                    store.path = NavigationPath([Story(id: id, externalId: id, title: title, summary: "", body: "",
-                                                        source: web.host() ?? "News", url: web, publishedAt: .now, receivedAt: .now,
-                                                        category: "markets", priority: "normal", tickers: [], tags: ["headlines", "markets"],
-                                                        agent: "market-feed", imageUrl: nil)])
-                }
-            default: break
-            }
-        }
         #if DEBUG
         .task {
             if HomeBriefingDemo.active {

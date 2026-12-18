@@ -360,7 +360,7 @@ struct AskSheet: View {
         Text(text)
             .textSelection(.enabled)
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
+            .background(.fill.tertiary, in: .rect(cornerRadius: 20, style: .continuous))
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.leading, 48)
     }
@@ -371,24 +371,22 @@ struct AskSheet: View {
                 .environment(\.openURL, OpenURLAction { open($0, sources: message.sources) })
             if !message.sources.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    GlassEffectContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(message.sources.enumerated()), id: \.element.id) { index, source in
-                                Button {
-                                    _ = open(source.url, sources: message.sources)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Text("\(index + 1)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.tint)
-                                        Text(source.title).lineLimit(1)
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12).frame(minHeight: 32).frame(maxWidth: 240)
-                                    .contentShape(.capsule)
+                    HStack(spacing: 8) {
+                        ForEach(Array(message.sources.enumerated()), id: \.element.id) { index, source in
+                            Button {
+                                _ = open(source.url, sources: message.sources)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("\(index + 1)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.tint)
+                                    Text(source.title).lineLimit(1)
                                 }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.primary)
-                                .glassEffect(.regular.interactive(), in: .capsule)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12).frame(minHeight: 32).frame(maxWidth: 240)
+                                .contentShape(.capsule)
                             }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.primary)
+                            .background(.fill.tertiary, in: .capsule)
                         }
                     }
                 }

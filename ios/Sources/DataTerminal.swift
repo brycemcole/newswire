@@ -1997,15 +1997,13 @@ struct TerminalFunctionsRow: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 10) {
-                LazyHStack(spacing: 10) {
-                    ForEach(functions) { function in
-                        Button { onSelect(function.route.token) } label: { TerminalCard(function: function) }
-                            .buttonStyle(PressSpringStyle())
-                    }
+            LazyHStack(spacing: 10) {
+                ForEach(functions) { function in
+                    Button { onSelect(function.route.token) } label: { TerminalCard(function: function) }
+                        .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -2026,7 +2024,8 @@ struct TerminalCard: View {
         .padding(12)
         .frame(width: 124, alignment: .leading)
         .contentShape(.rect(cornerRadius: 18))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(function.title), \(function.code)")
     }
