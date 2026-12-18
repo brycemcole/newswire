@@ -436,15 +436,20 @@ struct QuoteNewsSection: View {
     let instrument: String?
     let move: Double?
     let price: String?
+    /// Shows only the first few headlines and hands "see all" to the caller.
+    let preview: Int?
+    let onShowAll: (() -> Void)?
     @State private var model: QuoteNewsModel
     @State private var reading: Story?
-    @State private var expanded = false
 
-    init(symbol: String, name: String, instrument: String?, move: Double?, price: String?, model: QuoteNewsModel? = nil) {
+    init(symbol: String, name: String, instrument: String?, move: Double?, price: String?, model: QuoteNewsModel? = nil,
+         preview: Int? = nil, onShowAll: (() -> Void)? = nil) {
         self.name = name
         self.instrument = instrument
         self.move = move
         self.price = price
+        self.preview = preview
+        self.onShowAll = onShowAll
         _model = State(initialValue: model ?? QuoteNewsModel(symbol: symbol))
     }
 
@@ -460,17 +465,15 @@ struct QuoteNewsSection: View {
             } else if let stories = model.stories, !stories.isEmpty {
                 QuoteSection("News") {
                     VStack(spacing: 0) {
-                        ForEach(Array(stories.prefix(expanded ? 14 : 5).enumerated()), id: \.element.id) { index, story in
+                        ForEach(Array(stories.prefix(preview ?? 14).enumerated()), id: \.element.id) { index, story in
                             if index > 0 { Divider() }
                             row(story)
                         }
                     }
-                    if stories.count > 5 {
-                        Button(expanded ? "Show less" : "Show \(stories.count - 5) more") {
-                            withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .tint(Color.wireAccent)
+                    if let preview, let onShowAll, stories.count > preview {
+                        Button("All \(min(stories.count, 14)) stories", action: onShowAll)
+                            .font(.subheadline.weight(.semibold))
+                            .tint(Color.wireAccent)
                     }
                 }
                 .transition(.opacity)
