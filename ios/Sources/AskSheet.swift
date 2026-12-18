@@ -195,9 +195,6 @@ struct AskSheet: View {
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isAtLatest)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) { composer }
-                .onChange(of: AppNavigator.shared.askReselections) {
-                    if embedded { jumpToLatest(reader) }
-                }
                 .task {
                     guard embedded, chat.messages.isEmpty, !chat.busy else { return }
                     await history.preload()

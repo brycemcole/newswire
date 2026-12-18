@@ -207,6 +207,9 @@ struct QuoteDetail: View {
     @State private var pagesPinned = false
     @State private var navigationBottom: CGFloat = 0
     @State private var watchlist = Watchlist.shared
+    /// The chart event whose dot was tapped; independent of scrubbing.
+    @State private var pickedCatalyst: ChartCatalyst.Marker.ID?
+    @State private var openedStory: Story?
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -216,11 +219,10 @@ struct QuoteDetail: View {
     }
 
     private var summary: QuoteSummary? { model.summary }
-    /// Everything that could be plotted, before news is narrowed to the headlines behind large moves.
-    private func chartEvents(_ chart: MarketChart) -> [ChartCatalyst] {
-        var seen: Set<String> = []
-        let stories = ((news.stories ?? []) + news.history).filter { seen.insert($0.id).inserted }
-        return ChartCatalyst.earnings(summary) + chart.events + stories.map(ChartCatalyst.init)
+    private func chartMarkers(_ chart: MarketChart) -> [ChartCatalyst.Marker] {
+        let events = ChartCatalyst.earnings(summary) + chart.events + news.catalysts
+        let curated = ChartCatalyst.curated(events, chart: chart, range: model.range)
+        return ChartCatalyst.mapped(curated.events, chart: chart, range: model.range)
     }
     private var symbol: String { model.symbol }
     private var dayMove: Double? {
@@ -235,8 +237,7 @@ struct QuoteDetail: View {
     }
 
     var body: some View {
-        // Curated and placed once per render, then shared by the chart and the readout under it.
-        let markers = model.chart.map { ChartCatalyst.mapped(ChartCatalyst.curated(chartEvents($0), chart: $0, range: model.range).events, chart: $0, range: model.range) } ?? []
+        let markers = model.chart.map(chartMarkers) ?? []
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
@@ -256,8 +257,9 @@ struct QuoteDetail: View {
                             hero(markers: markers)
                             rangePicker
                         }
-                        if let chart = model.chart {
-                            CatalystReadout(chart: chart, markers: markers, scrub: scrub)
+                        if let chart = model.chart, let picked = markers.first(where: { $0.id == pickedCatalyst }) {
+                            CatalystCard(events: markers.filter { $0.index == picked.index }.map(\.event), zone: chart.timeZone,
+                                         open: { openedStory = $0 }, close: { pickedCatalyst = nil })
                         }
                         actions
                     }
@@ -333,9 +335,10 @@ struct QuoteDetail: View {
             AskSheet(context: AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) }))
         }
         .onAppear { MarketRecents.add(symbol) }
-        .task(id: "\(model.range.rawValue)|\(symbol)|\(model.chart?.points.first?.date.timeIntervalSince1970 ?? 0)") {
-            guard let chart = model.chart else { return }
-            await news.loadHistory(name: name, moves: ChartCatalyst.moves(chart: chart), range: model.range)
+        .task(id: symbol) { await news.loadCatalysts() }
+        .onChange(of: model.range) { pickedCatalyst = nil }
+        .navigationDestination(item: $openedStory) { story in
+            StoryDetail(story: story).environment(\.feedStore, FeedStore.shared)
         }
         .asksAbout(AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) },
                               screen: "The quote page for \(symbol) (\(name))" + (model.live.map { ", showing a price of \($0.money($0.price))" } ?? "") + "."))
@@ -392,7 +395,8 @@ struct QuoteDetail: View {
     private func hero(markers: [ChartCatalyst.Marker]) -> some View {
         Group {
             if let chart = model.chart {
-                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, markers: markers)
+                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, markers: markers,
+                           picked: pickedCatalyst) { pickedCatalyst = $0 == pickedCatalyst ? nil : $0 }
                     .id(model.range)
                     .transition(.opacity)
             } else if let error = model.error {
@@ -1345,42 +1349,56 @@ extension MarketChart {
     }
 }
 
-/// The dated events at the held chart point. Only shown during a hold, and the only part of the page below the chart that follows it.
-private struct CatalystReadout: View {
-    let chart: MarketChart
-    let markers: [ChartCatalyst.Marker]
-    let scrub: Scrub
+/// Several events can share one bar in longer ranges. One tap reveals all of them.
+private struct CatalystCard: View {
+    let events: [ChartCatalyst]
+    let zone: TimeZone
+    let open: (Story) -> Void
+    let close: () -> Void
 
     var body: some View {
-        if let index = scrub.index {
-            let calendar: Calendar = {
-                var calendar = Calendar(identifier: .gregorian)
-                calendar.timeZone = chart.timeZone
-                return calendar
-            }()
-            let selected = markers.filter {
-                $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
-            }.map(\.event)
-            VStack(alignment: .leading, spacing: 8) {
-                if selected.isEmpty {
-                    Text("No dated events available at this point")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(selected) { event in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(event.title, systemImage: event.kind.icon)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
-                        if let detail = event.detail { Text(detail).font(.caption) }
-                        Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
-                            .font(.caption2).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 4) {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(events) { event in
+                    if let story = event.story {
+                        Button { open(story) } label: {
+                            HStack {
+                                details(event)
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens the story")
+                    } else {
+                        details(event)
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .glassEffect(.regular, in: .rect(cornerRadius: 22))
+            .padding(.vertical, 14)
+            Button(action: close) {
+                Image(systemName: "xmark").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
         }
+        .padding(.leading, 14)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+
+    private func details(_ event: ChartCatalyst) -> some View {
+        let date = event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: zone))
+        let severity = event.story.map { $0.priority.capitalized + " · " } ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            Label(event.title, systemImage: event.kind.icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
+            if let detail = event.detail { Text(detail).font(.caption) }
+            Text(severity + event.source + " · " + date).font(.caption2).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1495,6 +1513,8 @@ private struct PriceChart: View {
     let live: Bool
     let scrub: Scrub
     let markers: [ChartCatalyst.Marker]
+    let picked: ChartCatalyst.Marker.ID?
+    let pick: (ChartCatalyst.Marker.ID) -> Void
 
     var body: some View {
         let points = chart.points
@@ -1533,13 +1553,14 @@ private struct PriceChart: View {
                         .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 }
             }
-            // News dots mark only the headline picked for a large move, so they stay small and quiet; earnings, dividends and splits keep a lettered badge.
+            // Earnings, dividends and splits keep a lettered badge.
             ForEach(markers) { marker in
                 let news = marker.event.kind == .news
+                let selected = marker.id == picked
                 PointMark(x: .value("Event", marker.index), y: .value("Price", points[marker.index].close))
-                    .symbolSize(news ? 30 : 44)
-                    .foregroundStyle(marker.event.kind == .earnings ? Color.orange : Color.secondary)
-                    .opacity(news ? 0.8 : 1)
+                    .symbolSize(selected ? 90 : news ? 40 : 44)
+                    .foregroundStyle(marker.event.kind == .earnings ? Color.orange : news ? Color.primary : Color.secondary)
+                    .opacity(news && !selected ? 0.75 : 1)
                     .annotation(position: .bottom, spacing: 4) {
                         if !news {
                             Text(marker.event.kind.badge)
@@ -1606,7 +1627,12 @@ private struct PriceChart: View {
         .chartLegend(.hidden)
         .chartOverlay { proxy in
             ScrubOverlay(proxy: proxy, chart: chart, range: range, tint: tint, scrub: scrub,
-                         liveDot: live && overnight == nil, markers: Set(markers.map(\.index)))
+                         liveDot: live && overnight == nil, markers: markers, pick: pick)
+        }
+        .accessibilityActions {
+            ForEach(markers) { marker in
+                Button(marker.event.title) { pick(marker.id) }
+            }
         }
         .accessibilityLabel("\(chart.symbol) price chart, \(range.caption)")
         .accessibilityValue(overnight.map { "Overnight \(chart.money($0.price)), \($0.date.formatted(range.stampStyle(chart.timeZone)))" } ?? "")
@@ -1640,8 +1666,9 @@ private struct ScrubOverlay: View {
     let scrub: Scrub
     /// The streaming price's dot at the latest bar, hidden while a point is held.
     let liveDot: Bool
-    /// Bars with a plotted event; the held dot grows on them the way the event marks used to.
-    let markers: Set<Int>
+    /// Plotted events; a tap near one picks it. Scrubbing ignores them.
+    let markers: [ChartCatalyst.Marker]
+    let pick: (ChartCatalyst.Marker.ID) -> Void
 
     var body: some View {
         GeometryReader { geometry in
@@ -1655,10 +1682,9 @@ private struct ScrubOverlay: View {
                         .fill(.secondary.opacity(0.6))
                         .frame(width: 1, height: plot.height)
                         .position(x: plot.minX + x, y: plot.midY)
-                    let size: CGFloat = markers.contains(index) ? 14 : 11
                     Circle()
                         .fill(tint)
-                        .frame(width: size, height: size)
+                        .frame(width: 11, height: 11)
                         .overlay(Circle().stroke(.background, lineWidth: 2))
                         .position(x: plot.minX + x, y: plot.minY + y)
                     Text(chart.money(point.close) + "  " + point.date.formatted(range.stampStyle(chart.timeZone)))
@@ -1681,8 +1707,22 @@ private struct ScrubOverlay: View {
                 }
             }
             .gesture(ScrubGesture { location in update(location?.x, plot: plot) })
+            .gesture(SpatialTapGesture().onEnded { tap in
+                if let marker = nearestMarker(to: tap.location, plot: plot) { pick(marker.id) }
+            })
         }
         .sensoryFeedback(.impact(weight: .light), trigger: scrub.active) { _, active in active }
+    }
+
+    /// The event dot within a fingertip of the tap, nearest first.
+    private func nearestMarker(to location: CGPoint, plot: CGRect) -> ChartCatalyst.Marker? {
+        markers.compactMap { marker -> (ChartCatalyst.Marker, CGFloat)? in
+            guard chart.points.indices.contains(marker.index), let x = proxy.position(forX: marker.index),
+                  let y = proxy.position(forY: chart.points[marker.index].close) else { return nil }
+            let distance = hypot(plot.minX + x - location.x, plot.minY + y - location.y)
+            return distance <= 24 ? (marker, distance) : nil
+        }
+        .min { $0.1 < $1.1 }?.0
     }
 
     private func update(_ location: CGFloat?, plot: CGRect) {

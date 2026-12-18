@@ -395,6 +395,10 @@ struct FeedView: View {
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 5, trailing: 16))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
+                        HomePortfolioCard(now: homeClock)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                     }
                     if !store.configured && store.stories.isEmpty {
                         state("Connect to Newswire", message: "Add your server address in Settings to load stories.", icon: "antenna.radiowaves.left.and.right.slash")
@@ -433,7 +437,6 @@ struct FeedView: View {
                                         WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
                                     }
                                     .buttonStyle(.plain)
-                                    .id("top:\(story.id)")
                                     .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.visible)
@@ -453,7 +456,6 @@ struct FeedView: View {
                                         WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
                                     }
                                     .buttonStyle(.plain)
-                                    .id(story.id)
                                     .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.visible)
@@ -470,7 +472,6 @@ struct FeedView: View {
                                     WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
                                 }
                                 .buttonStyle(.plain)
-                                .id(story.id)
                                 .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.visible)
@@ -487,7 +488,6 @@ struct FeedView: View {
                                 StoryRow(story: story, showSummary: !headlinesOnly, isYours: store.yourStoryIDs.contains(story.id))
                             }
                             .buttonStyle(.plain)
-                            .id(story.id)
                             .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.visible)
@@ -624,7 +624,8 @@ struct FeedView: View {
             let age = store.lastUpdated.map { -$0.timeIntervalSinceNow } ?? .infinity
             let needsFeedSync = store.hasLoaded && age > 5
             let needsPortfolioSync = (PortfolioStore.shared.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300
-            PortfolioStore.shared.reloadFromKeychain()
+            await PortfolioStore.shared.reloadFromKeychain()
+            guard !Task.isCancelled else { return }
             GoalStore.shared.kick()
             await withTaskGroup(of: Void.self) { group in
                 if needsFeedSync {

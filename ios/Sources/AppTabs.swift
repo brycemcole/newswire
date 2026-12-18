@@ -1,19 +1,14 @@
 import SwiftUI
 import UIKit
 
-enum AppTab: Hashable { case today, portfolio, ask, search }
+enum AppTab: Hashable { case today, portfolio, search }
 
-/// The tab selection and what the reader was last looking at, so Ask can answer questions about it.
+/// The tab selection and what the reader is looking at in each tab, so Ask can answer questions about it.
 @Observable final class AppNavigator {
     static let shared = AppNavigator()
     var tab = AppTab.today
     @ObservationIgnored private(set) var screens: [AppTab: AskContext] = [:]
-    @ObservationIgnored private(set) var lastBrowsed = AppTab.today
-    private(set) var askReselections = 0
     private(set) var dismissModalsCount = 0
-
-    /// The context Ask opens with: whatever was on screen in the tab the reader left.
-    var askContext: AskContext { screens[lastBrowsed] ?? .markets }
 
     func setScreen(_ context: AskContext, for tab: AppTab) {
         guard screens[tab] != context else { return }
@@ -21,8 +16,8 @@ enum AppTab: Hashable { case today, portfolio, ask, search }
     }
 
     func select(_ next: AppTab) {
-        if tab != .ask { lastBrowsed = tab } else if next == .ask { askReselections += 1 }
         guard tab != next else { return }
+        if tab == .search { PageSearchState.shared.presented = false }
         tab = next
     }
 
@@ -113,20 +108,9 @@ enum AppTab: Hashable { case today, portfolio, ask, search }
     }
 }
 
-private struct EmbeddedAskTab: View {
-    @State private var context = AppNavigator.shared.askContext
-
-    var body: some View {
-        AskSheet(context: context, embedded: true)
-            .onAppear {
-                let latest = AppNavigator.shared.askContext
-                if latest != context { context = latest }
-            }
-    }
-}
-
 struct AppTabs: View {
     @State private var navigator = AppNavigator.shared
+    // Cancel restores the previous tab. Rejecting that selection reactivates Search.
     private var selection: Binding<AppTab> { Binding(get: { navigator.tab }, set: { navigator.select($0) }) }
 
     var body: some View {
@@ -137,13 +121,12 @@ struct AppTabs: View {
             Tab(value: AppTab.portfolio) {
                 PortfolioHome().environment(\.askTab, .portfolio)
             } label: { outlined("Portfolio", "chart.pie") }
-            Tab(value: AppTab.ask) {
-                EmbeddedAskTab()
-            } label: { outlined("Ask", "text.bubble") }
             Tab(value: AppTab.search, role: .search) {
                 MarketSearchTab().environment(\.askTab, .search)
             }
         }
+        // Search-tab activation is what puts Search in its own button at the trailing end of the tab bar.
+        .tabViewSearchActivation(.searchTabSelection)
         .environment(navigator)
         .environment(\.marketSearchTab, true)
         .onOpenURL { navigator.open(url: $0) }
@@ -153,7 +136,6 @@ struct AppTabs: View {
                let name = CommandLine.arguments.dropFirst(index + 1).first {
                 switch name {
                 case "portfolio": navigator.select(.portfolio)
-                case "ask": navigator.select(.ask)
                 case "search": navigator.select(.search)
                 default: navigator.select(.today)
                 }
@@ -199,4 +181,34 @@ private struct AsksAbout: ViewModifier {
 extension View {
     /// Tells Ask what this screen shows, so it can answer questions about it when the reader switches tabs.
     func asksAbout(_ context: AskContext) -> some View { modifier(AsksAbout(context: context)) }
+
+    /// Runs `action` while the app is active and `tab` (when specified) is selected, without making the enclosing view observe tab changes.
+    func tabActiveTask<ID: Equatable>(tab: AppTab?, id: ID, action: @escaping @MainActor () async -> Void) -> some View {
+        background { TabActiveTaskHost(tab: tab, id: id, action: action) }
+    }
+}
+
+private struct TabActiveTaskHost<ID: Equatable>: View {
+    let tab: AppTab?
+    let id: ID
+    let action: @MainActor () async -> Void
+    @State private var navigator = AppNavigator.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct Trigger: Equatable {
+        let active: Bool
+        let id: ID
+    }
+
+    var body: some View {
+        let active = scenePhase == .active && (tab == nil || navigator.tab == tab)
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: Trigger(active: active, id: id)) {
+                guard active else { return }
+                await action()
+            }
+    }
 }

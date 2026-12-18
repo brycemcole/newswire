@@ -138,7 +138,7 @@ nonisolated enum StoryRanking {
         options: [.caseInsensitive]
     )
 
-    private static func isRoutine(_ story: Story) -> Bool {
+    static func isRoutine(_ story: Story) -> Bool {
         if story.tags.contains("systemic-event") || story.tags.contains("material-company-event") { return false }
         if story.tags.contains("routine-company-update") || story.tags.contains("feature") { return true }
         let title = story.title

@@ -231,6 +231,9 @@ struct PortfolioOverview: View {
     var accounts: [PortfolioAccount] = []
     /// Today's move summed from the holdings rows, so options count even when the intraday series can't price them.
     var liveToday: LiveDayChange?
+    var showsFundingLink = true
+    /// The margin loan, added back so the page shows what the holdings and cash are worth rather than the equity left after the loan.
+    var marginAddBack: Double = 0
     @State private var funding = PortfolioFundingStore.shared
     @State private var performance: PortfolioPerformance
     @State private var scrub = PerformanceScrub()
@@ -238,8 +241,10 @@ struct PortfolioOverview: View {
     @State private var explainingHistory = false
     @Environment(\.scenePhase) private var phase
 
-    init(snapshot: PortfolioSnapshot, title: String = "All accounts", accounts: [PortfolioAccount] = [], liveToday: LiveDayChange? = nil, allAccounts: Bool = false) {
+    init(snapshot: PortfolioSnapshot, title: String = "All accounts", accounts: [PortfolioAccount] = [], liveToday: LiveDayChange? = nil, allAccounts: Bool = false, showsFundingLink: Bool = true, marginAddBack: Double = 0) {
         self.snapshot = snapshot
+        self.showsFundingLink = showsFundingLink
+        self.marginAddBack = marginAddBack
         self.title = title
         self.accounts = accounts
         self.liveToday = liveToday
@@ -252,7 +257,7 @@ struct PortfolioOverview: View {
     // The 1D line keeps its intraday shape but is tilted to start at yesterday's close and end at the live value, so the line,
     // its baseline and the number above it all describe the same move. Until the intraday prices load there is no line.
     private var series: PerformanceSeries? {
-        guard let live else { return performance.series[range] }
+        guard let live else { return performance.series[range].map(grossed) }
         guard let day = performance.series[.day], let first = day.points.first, let lastPoint = day.points.last, day.points.count > 1 else { return nil }
         let start = live.value - live.change
         let span = max(lastPoint.date.timeIntervalSince(first.date), 1)
@@ -262,7 +267,18 @@ struct PortfolioOverview: View {
             return PerformancePoint(id: point.id, date: point.date, value: point.value + head + (tail - head) * progress)
         }, baseline: start, estimatedFromHoldings: day.estimatedFromHoldings)
     }
-    private var recorded: [PerformancePoint] { performance.recorded[range] ?? [] }
+    private var recorded: [PerformancePoint] { (performance.recorded[range] ?? []).map(grossed) }
+    // Brokerage balances are equity, so a loan that is constant over the range shifts every point by the same amount.
+    // Dollar gains, and transaction-based rates, describe the same money either way and are kept as they are.
+    private func grossed(_ point: PerformancePoint) -> PerformancePoint {
+        guard marginAddBack != 0 else { return point }
+        return PerformancePoint(id: point.id, date: point.date, value: point.value + marginAddBack, gain: point.gain, rate: point.rate)
+    }
+    private func grossed(_ series: PerformanceSeries) -> PerformanceSeries {
+        guard marginAddBack != 0 else { return series }
+        return PerformanceSeries(points: series.points.map(grossed), baseline: series.baseline + marginAddBack,
+                                 transactionBased: series.transactionBased, estimatedFromHoldings: series.estimatedFromHoldings)
+    }
     private var confirmedFunding: AccountFunding? { funding.combined(for: accounts) }
 
     var body: some View {
@@ -272,7 +288,7 @@ struct PortfolioOverview: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 PortfolioOverviewHeadline(scrub: scrub, series: series, live: live, range: range,
-                                          reportedValue: snapshot.reportedValue, totalValue: snapshot.totalValue)
+                                          reportedValue: snapshot.reportedValue.map { $0 + marginAddBack }, totalValue: snapshot.totalValue + marginAddBack)
                 Spacer(minLength: 0)
                 Button { explainingHistory = true } label: {
                     Image(systemName: "info.circle").font(.body).foregroundStyle(.secondary)
@@ -305,28 +321,27 @@ struct PortfolioOverview: View {
                 Text(series.estimatedFromHoldings ? "Estimated from current holdings" : "Recorded balances")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
-            Picker("Performance range", selection: $performance.range) {
-                ForEach(PortfolioPerformance.ranges) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            NavigationLink {
-                if accounts.count == 1, let account = accounts.first, let history = account.history {
-                    PortfolioHistoryView(account: account, history: history)
-                } else { PortfolioFundingView(accounts: accounts) }
-            } label: {
-                Label("Funding & trades", systemImage: "arrow.down.arrow.up")
-                    .font(.subheadline)
-            }
-            .alert("About this chart", isPresented: $explainingHistory) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                if series == nil, !recorded.isEmpty {
-                    Text("These are brokerage-reported account values saved during successful syncs, including cash and options. Plaid's underlying values may be delayed. Only recorded observations are shown; missing earlier dates are not reconstructed. Deposits and withdrawals affect these values, so this is not an investment-return chart.\n\n" + (performance.errors[range] ?? "Complete trade-based performance is unavailable."))
-                } else if series?.estimatedFromHoldings == true {
-                    Text("Exact trade-based history is unavailable, so this values your current non-option holdings at past prices plus current cash and options. It ignores past trades, deposits and withdrawals.")
-                } else {
-                    Text("Daily values reconstruct holdings and cash from recorded trades, including positions sold in full. Dollar gain excludes external deposits and withdrawals and includes income and fees. Percentage uses Modified Dietz, weighting funding by time invested. Order dates are used when available, otherwise posting dates; flows are treated as end-of-day. Values end at the latest brokerage sync. Missing history, option prices or unresolved corporate actions make performance unavailable.")
+            GlassSegmentedPicker(options: PortfolioPerformance.ranges, selection: $performance.range, title: \.rawValue, accessibilityTitle: \.caption)
+            if showsFundingLink {
+                NavigationLink {
+                    if accounts.count == 1, let account = accounts.first, let history = account.history {
+                        PortfolioHistoryView(account: account, history: history)
+                    } else { PortfolioFundingView(accounts: accounts) }
+                } label: {
+                    Label("Funding & trades", systemImage: "arrow.down.arrow.up")
+                        .font(.subheadline)
                 }
+            }
+        }
+        .alert("About this chart", isPresented: $explainingHistory) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if series == nil, !recorded.isEmpty {
+                Text("These are brokerage-reported account values saved during successful syncs, including cash and options. Plaid's underlying values may be delayed. Only recorded observations are shown; missing earlier dates are not reconstructed. Deposits and withdrawals affect these values, so this is not an investment-return chart.\n\n" + (performance.errors[range] ?? "Complete trade-based performance is unavailable."))
+            } else if series?.estimatedFromHoldings == true {
+                Text("Exact trade-based history is unavailable, so this values your current non-option holdings at past prices plus current cash and options. It ignores past trades, deposits and withdrawals.")
+            } else {
+                Text("Daily values reconstruct holdings and cash from recorded trades, including positions sold in full. Dollar gain excludes external deposits and withdrawals and includes income and fees. Percentage uses Modified Dietz, weighting funding by time invested. Order dates are used when available, otherwise posting dates; flows are treated as end-of-day. Values end at the latest brokerage sync. Missing history, option prices or unresolved corporate actions make performance unavailable.")
             }
         }
         .task(id: range) { await refresh() }
@@ -420,7 +435,7 @@ struct PortfolioOverview: View {
                 }
             }
             .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { AxisValueLabel() } }
-            .frame(height: 220)
+            .frame(height: 190)
             .chartOverlay { proxy in
                 PerformanceScrubOverlay(proxy: proxy, tint: tint, scrub: scrub, x: \.date) { date in
                     points.nearest(to: date)
@@ -437,7 +452,7 @@ struct PortfolioOverview: View {
                 } else { ProgressView() }
             }
             .font(.subheadline).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 220)
+            .frame(maxWidth: .infinity, minHeight: 190)
         }
     }
 }

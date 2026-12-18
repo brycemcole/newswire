@@ -565,9 +565,11 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
 @Observable final class PortfolioStore {
     static let shared = PortfolioStore()
 
-    var credentials: PlaidCredentials
-    var items: [PlaidItem] = []
-    var snapshot = PortfolioSnapshot()
+    // A sync, account edit or cost correction can finish while the Keychain and snapshot are being read.
+    @ObservationIgnored private var revision = 0
+    var credentials: PlaidCredentials { didSet { revision &+= 1 } }
+    var items: [PlaidItem] = [] { didSet { revision &+= 1 } }
+    var snapshot = PortfolioSnapshot() { didSet { revision &+= 1 } }
     var syncing = false
     var linking = false
     var error: String?
@@ -620,7 +622,7 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
     var activeItems: [PlaidItem] { items.filter { $0.environment == credentials.environment } }
     var client: PlaidClient { PlaidClient(credentials: credentials) }
 
-    private static func loadItems() -> [PlaidItem] {
+    nonisolated private static func loadItems() -> [PlaidItem] {
         PlaidKeychain.data("items").flatMap { try? JSONDecoder().decode([PlaidItem].self, from: $0) } ?? []
     }
 
@@ -635,13 +637,18 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
         } catch {}
     }
 
-    func reloadFromKeychain() {
-        credentials = PlaidCredentials.load()
-        items = Self.loadItems()
-        if let data = try? Data(contentsOf: cacheURL),
-           let cached = try? JSONDecoder().decode(PortfolioSnapshot.self, from: data) {
-            snapshot = applyingOverrides(cached)
-        }
+    func reloadFromKeychain() async {
+        let initial = revision
+        let (keys, linked, cached) = await Self.readPortfolio(at: cacheURL)
+        guard !Task.isCancelled, revision == initial else { return }
+        credentials = keys
+        items = linked
+        if let cached { snapshot = applyingOverrides(cached) }
+    }
+
+    @concurrent nonisolated private static func readPortfolio(at url: URL) async -> (PlaidCredentials, [PlaidItem], PortfolioSnapshot?) {
+        let cached = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(PortfolioSnapshot.self, from: $0) }
+        return (PlaidCredentials.load(), loadItems(), cached)
     }
 
     func save(_ new: PlaidCredentials) throws {
