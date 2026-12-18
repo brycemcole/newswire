@@ -19,5 +19,5 @@ ios/scripts/.build-number
 ios/Newswire.xcodeproj/
 
 # Local UI screenshots (see AGENTS.md)
-screenshots/
+/screenshots/
 backend/node/worker.mjs
