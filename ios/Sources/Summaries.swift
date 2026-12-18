@@ -374,6 +374,23 @@ nonisolated struct ArticlePage: Sendable {
         await flush()
     }
 
+    /// Prefetches a single notified story immediately and flushes to disk so tapping the alert opens instantly.
+    func prefetchNotification(userInfo: [AnyHashable: Any]) async {
+        guard let raw = userInfo["url"] as? String, let url = URL(string: raw),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        let story = Story(id: userInfo["id"] as? String ?? url.absoluteString, externalId: url.absoluteString,
+                          title: "", summary: "", body: "", source: "", url: url,
+                          publishedAt: .now, receivedAt: .now, category: "markets", priority: "urgent",
+                          tickers: [], tags: ["headlines"], agent: "push", imageUrl: nil)
+        await prepare([story], summarize: false)
+    }
+
+    func markUnextractable(_ story: Story) {
+        let key = story.url.absoluteString
+        guard texts[key] == nil, unextractable.insert(key).inserted else { return }
+        changed(key)
+    }
+
     /// `reload` is the reader asking for a fresh copy: it replaces the text outright and rewrites the digest.
     private func apply(_ page: ArticlePage, for story: Story, reload: Bool = false) {
         let key = story.url.absoluteString
@@ -499,22 +516,6 @@ nonisolated struct ArticlePage: Sendable {
         saving?.cancel()
         saving = nil
         await Self.write(snapshot)
-    }
-
-    func prefetchNotification(userInfo: [AnyHashable: Any]) async {
-        guard let raw = userInfo["url"] as? String, let url = URL(string: raw),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
-        let story = Story(id: userInfo["id"] as? String ?? url.absoluteString, externalId: url.absoluteString,
-                          title: "", summary: "", body: "", source: "", url: url,
-                          publishedAt: .now, receivedAt: .now, category: "markets", priority: "urgent",
-                          tickers: [], tags: ["headlines"], agent: "push", imageUrl: nil)
-        await prepare([story], summarize: false)
-    }
-
-    func markUnextractable(_ story: Story) {
-        let key = story.url.absoluteString
-        guard texts[key] == nil, unextractable.insert(key).inserted else { return }
-        changed(key)
     }
 
     private var snapshot: Cache {

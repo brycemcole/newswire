@@ -1098,6 +1098,7 @@ struct StoryDetail: View {
             summaryTick += 1
         }
         .task(id: attempt) {
+            await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) {
                 loading = true
                 await pending.value
