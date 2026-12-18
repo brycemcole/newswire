@@ -109,10 +109,15 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
                 }
             }
         }
-        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 1800
+        let now = Date.now
+        let ttl: TimeInterval = MarketClock.is24HourTrading(now) ? 300 : 1800
+        let sessionStart = MarketClock.tradingDayStart(for: now)
         let wantedRanges = Array(Set([ChartRange.day, range])).filter { wanted in
             if inFlightRanges.contains(wanted) { return false }
-            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < ttl { return false }
+            if let stamp = fetchedAt[wanted] {
+                if wanted == .day, stamp < sessionStart { return true }
+                if now.timeIntervalSince(stamp) < ttl { return false }
+            }
             return true
         }
         guard !wantedRanges.isEmpty else {
@@ -143,11 +148,11 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             case .success(let value):
                 series[wanted] = value
                 errors[wanted] = nil
+                fetchedAt[wanted] = .now
                 updatedDisk = true
             case .failure(let error):
                 if series[wanted] == nil { errors[wanted] = error.localizedDescription }
             }
-            fetchedAt[wanted] = .now
             if wanted == .day { changed = true }
         }
         if publishesWidgets, updatedDisk, let key {
@@ -198,13 +203,12 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
         let night = await nightBars
         guard charts.count == symbols.count else { return nil }
         guard let grid = charts.values.map(\.points).max(by: { $0.count < $1.count }), grid.count > 2 else { return nil }
-        // The line runs from midnight New York time on the latest day with any trade, overnight ones included.
-        let calendar = PortfolioLedger.calendar
+        // The line runs from 8:00 PM ET the evening before (when overnight trading opens) through the latest trade.
         let nightDates = night.values.flatMap { $0.map(\.date) }
         guard let latestTrade = (nightDates + grid.map(\.date)).max() else { return nil }
-        let midnight = calendar.startOfDay(for: latestTrade)
+        let sessionStart = MarketClock.tradingDayStart(for: latestTrade)
         let outsideGrid = nightDates.filter { $0 < grid[0].date || $0 > grid[grid.count - 1].date }
-        let times = Set(grid.map(\.date) + outsideGrid).filter { $0 >= midnight }.sorted()
+        let times = Set(grid.map(\.date) + outsideGrid).filter { $0 >= sessionStart }.sorted()
         let tracks = Dictionary(uniqueKeysWithValues: charts.map { symbol, chart in
             let regular = chart.points.map { (date: $0.date, close: $0.close) }
             let extra = (night[symbol] ?? []).filter { bar in
@@ -213,10 +217,10 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             }
             return (symbol, (regular + extra).sorted { $0.date < $1.date })
         })
-        // Before the first trade of a new day, the chart source still describes the previous one, so its price is the prior close.
+        // Before pre-market opens for the new trading day, the chart source still describes the previous one, so its price is the prior close.
         func previousClose(_ symbol: String) -> Double? {
             guard let chart = charts[symbol] else { return nil }
-            if let last = chart.points.last?.date, last < midnight { return chart.price }
+            if let last = chart.points.last?.date, last <= sessionStart { return chart.price }
             return chart.previousClose
         }
 
@@ -252,9 +256,13 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             }
             return sum.isFinite ? sum : nil
         }
+        guard !times.isEmpty, let baseline = total(at: times[0], prior: true) else { return nil }
         var values: [(Date, Double)] = []
         for time in times { if let value = total(at: time, prior: false) { values.append((time, value)) } }
-        guard values.count > 1, let baseline = total(at: times[0], prior: true) else { return nil }
+        if values.count == 1, values[0].0 > sessionStart {
+            values.insert((sessionStart, baseline), at: 0)
+        }
+        guard values.count > 1 else { return nil }
         let points = values.enumerated().map { PerformancePoint(id: $0.offset, date: $0.element.0, value: $0.element.1) }
         return PerformanceSeries(points: points, baseline: baseline, estimatedFromHoldings: true)
     }

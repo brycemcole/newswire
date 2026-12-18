@@ -404,7 +404,9 @@ struct PortfolioOverview: View {
     }
 
     @ViewBuilder private func chart(series: PerformanceSeries?, recorded: [PerformancePoint]) -> some View {
-        let points = series?.points ?? recorded
+        // On 1D with live quotes, never substitute stale prior-day recorded balance dots for the intraday curve.
+        let fallback = (range == .day && live != nil) ? [] : recorded
+        let points = series?.points ?? fallback
         if points.count > 1 {
             let values = points.map(\.value) + (series.map { [$0.baseline] } ?? [])
             let low = values.min() ?? 0
@@ -444,7 +446,7 @@ struct PortfolioOverview: View {
             .accessibilityLabel("\(series == nil ? "Recorded brokerage balances" : "Estimated portfolio value"), \(range.caption)")
         } else {
             VStack(spacing: 8) {
-                if series == nil, !recorded.isEmpty {
+                if series == nil, !fallback.isEmpty {
                     Image(systemName: "chart.xyaxis.line")
                     Text("Recording account values. A graph will appear after another successful sync.")
                 } else if let error = performance.errors[range], !refreshing {
