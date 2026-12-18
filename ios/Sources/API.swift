@@ -201,7 +201,7 @@ nonisolated struct NewswireAPI: Sendable {
         var components = URLComponents(url: baseURL.appending(path: "v1/extract"), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "url", value: article.absoluteString)]
         guard let url = components?.url else { throw WireError.configuration }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }

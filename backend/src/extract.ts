@@ -41,7 +41,7 @@ async function download(url: URL, agent: string): Promise<{ html: string; url: s
   const response = await fetch(url, {
     headers: { 'User-Agent': agent, Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', 'Accept-Language': 'en-US,en;q=0.9' },
     redirect: 'follow',
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) throw new ExtractError(502, `Publisher returned ${response.status}`);
   const type = response.headers.get('content-type') ?? '';

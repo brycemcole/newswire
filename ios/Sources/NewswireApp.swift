@@ -519,7 +519,7 @@ struct FeedView: View {
                     let partition = store.wirePartition
                     let queue = partition.top.isEmpty ? Array(store.stories.prefix(35)) : (partition.top + Array(partition.wire.prefix(30)))
                     WireHeadlineRewriter.shared.enqueue(queue, limit: 35)
-                    Summarizer.shared.preload(store.stories)
+                    Summarizer.shared.preload(store.stories, prioritized: partition.top)
                 }
                 .modifier(ConditionalWireSearch(presented: $searchPresented, text: $search, filters: $store.filters))
                 .navigationDestination(for: Story.self) { story in
@@ -940,6 +940,7 @@ struct StoryDetail: View {
     @State private var loading = false
     @State private var attempt = 0
     @State private var rerender = false
+    @State private var didAutoOpenSafari = false
     @State private var moreDetail = false
     @State private var interaction: String?
     @State private var savedStories = SavedStories.shared
@@ -1068,19 +1069,44 @@ struct StoryDetail: View {
         .navigationDestination(item: $selectedQuote) { QuoteDetail(symbol: $0.symbol).dockClearance() }
         .sheet(isPresented: $asking) { AskSheet() }
         .task(id: attempt) {
+            await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) {
                 loading = true
                 await pending.value
                 loading = false
             }
-            guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
-            loading = true
-            defer { loading = false; rerender = false }
-            // Let the navigation push finish first: extraction can create a web view, which would drop frames mid-transition.
-            if attempt == 0 {
-                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            if !rerender, story.opensInReader,
+               Summarizer.shared.unextractable.contains(key),
+               self.excerpt.isEmpty,
+               !(story.hasDistinctSummary && !story.isBrain) {
+                if !didAutoOpenSafari {
+                    didAutoOpenSafari = true
+                    InAppWeb.open(story.url)
+                }
+                return
             }
-            if let page = await Summarizer.page(story.url, force: rerender) { Summarizer.shared.remember(page, for: story, reload: rerender) }
+            if story.opensInReader, Summarizer.shared.needsArticle(story) || rerender {
+                loading = true
+                let useBrowser = rerender
+                defer { loading = false; rerender = false }
+                if useBrowser {
+                    do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                }
+                if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser),
+                   ArticleQuality.assess(page.text) != .invalid {
+                    Summarizer.shared.remember(page, for: story, reload: useBrowser)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if story.opensInReader,
+               self.excerpt.isEmpty,
+               !(story.hasDistinctSummary && !story.isBrain) {
+                Summarizer.shared.markUnextractable(story)
+                if !didAutoOpenSafari {
+                    didAutoOpenSafari = true
+                    InAppWeb.open(story.url)
+                }
+            }
         }
         .task(id: excerpt.count) {
             if savedStories.contains(story), let article = Summarizer.shared.texts[key] {
@@ -1501,7 +1527,6 @@ struct SafariView: UIViewControllerRepresentable {
         let configuration = SFSafariViewController.Configuration()
         configuration.entersReaderIfAvailable = true
         let controller = SFSafariViewController(url: url, configuration: configuration)
-        controller.preferredControlTintColor = .tintColor
         return controller
     }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}

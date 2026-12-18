@@ -311,9 +311,10 @@ import UIKit
         await WireHeadlineRewriter.shared.prepare(top, limit: 24)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
         guard !Task.isCancelled else { _ = await secondary; return }
-        // Article pages give images to stories without one; fetch a few, then warm those images too.
-        let lead = Array(stories.prefix(12))
-        await Summarizer.shared.prepare(lead, summarize: false)
+        // Prioritize Top Today stories first, then the top of the feed, so the most likely opens are warm.
+        var leadSeen: Set<String> = []
+        let lead = (wirePartition.top + Array(stories.prefix(12))).filter { leadSeen.insert($0.url.absoluteString).inserted }
+        await Summarizer.shared.prepare(Array(lead.prefix(16)), summarize: false)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: lead))
         publishWidget()
         _ = await secondary
