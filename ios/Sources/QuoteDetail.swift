@@ -194,10 +194,13 @@ struct QuoteDetail: View {
     @State private var showingQuestions = false
     @State private var showingAlert = false
     @State private var aboutExpanded = false
+    @State private var statsExpanded = false
+    @State private var page = QuotePage.overview
+    @State private var pagesPinned = false
+    @State private var navigationBottom: CGFloat = 0
     @State private var watchlist = Watchlist.shared
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var rangeNamespace
 
     init(symbol: String) {
         _model = State(initialValue: QuoteModel(symbol: symbol.uppercased()))
@@ -224,44 +227,64 @@ struct QuoteDetail: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        tagLine
-                        Spacer()
-                        if model.streaming { liveBadge.transition(.opacity) }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                tagLine
+                                Spacer()
+                                if model.streaming { liveBadge.transition(.opacity) }
+                            }
+                            .animation(.easeOut(duration: 0.2), value: model.streaming)
+                            if let chart = model.chart {
+                                QuoteHeader(chart: chart, live: model.live, range: model.range, scrub: scrub)
+                            }
+                        }
+                        VStack(spacing: 12) {
+                            hero
+                            rangePicker
+                        }
+                        catalystReadout
+                        actions
                     }
-                    .animation(.easeOut(duration: 0.2), value: model.streaming)
-                    if let chart = model.chart {
-                        QuoteHeader(chart: chart, live: model.live, range: model.range, scrub: scrub)
+                    VStack(spacing: 0) {
+                        // Once scrolled past, the switcher moves into a top bar; this copy keeps its space so nothing jumps.
+                        pagePicker
+                            .padding(.vertical, 6)
+                            .opacity(pagesPinned ? 0 : 1)
+                            .accessibilityHidden(pagesPinned)
+                        Color.clear.frame(height: 0).id("pageTop")
                     }
-                    if let byline {
-                        Text(byline).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+                        pagesPinned = top <= navigationBottom + 0.5
+                    }
+                    pageContent
+                    Link(destination: yahooURL) {
+                        Label("Data from Yahoo Finance", systemImage: "arrow.up.right")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                VStack(spacing: 12) {
-                    rangePicker
-                    hero
-                }
-                catalystReadout
-                StockDigestCard(name: name, move: dayMove, price: model.live.map { $0.money($0.price) }, model: news)
-                HoldingSection(symbol: symbol, chart: model.live)
-                optionsLink
-                tradingSection
-                QuoteNewsSection(symbol: symbol, name: name, instrument: summary?.text("price", "quoteType") ?? model.live?.instrument,
-                                 move: dayMove, price: model.live.map { $0.money($0.price) }, model: news)
-                researchSections
-                SimulatorSection(symbol: symbol, price: model.live?.price, currency: model.live?.currency ?? "USD")
-                Link(destination: yahooURL) {
-                    Label("Data from Yahoo Finance", systemImage: "arrow.up.right")
-                        .font(.caption).foregroundStyle(.secondary)
+                .padding(20)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .safeAreaBar(edge: .top) {
+                if pagesPinned {
+                    pagePicker
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: 760)
                 }
             }
-            .padding(20)
-            .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .onChange(of: page) {
+                // Keep the switcher where it was so a new page starts at its top instead of mid-scroll.
+                if pagesPinned { proxy.scrollTo("pageTop", anchor: .top) }
+            }
         }
+        // Measured outside the switcher's own bar, so showing that bar can't move the line it's compared against.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { navigationBottom = $0 }
         .scrollDisabled(scrub.index != nil)
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         .animation(.easeOut(duration: 0.2), value: summary != nil)
@@ -284,8 +307,6 @@ struct QuoteDetail: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button("Ask about \(symbol)", systemImage: "bubble.left.and.text.bubble.right") { showingQuestions = true }
-                    Button("Set Price Alert…", systemImage: "bell.badge") { showingAlert = true }
                     NavigationLink { PriceWatchView(initialSymbol: symbol) } label: { Label("Live price and target", systemImage: "waveform.path") }
                     ShareLink(item: yahooURL)
                 } label: { Image(systemName: "ellipsis") }
@@ -309,6 +330,12 @@ struct QuoteDetail: View {
         #if DEBUG
         .task {
             if let index = CommandLine.arguments.firstIndex(of: "-chartRange"), let raw = CommandLine.arguments.dropFirst(index + 1).first, let range = ChartRange(rawValue: raw) { model.range = range }
+            if let index = CommandLine.arguments.firstIndex(of: "-quotePage"), let raw = CommandLine.arguments.dropFirst(index + 1).first,
+               let found = QuotePage.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) {
+                try? await Task.sleep(for: .seconds(2))
+                page = found
+            }
+            if CommandLine.arguments.contains("-allStats") { statsExpanded = true }
             if let index = CommandLine.arguments.firstIndex(of: "-filing"), let raw = CommandLine.arguments.dropFirst(index + 1).first {
                 try? await Task.sleep(for: .seconds(1))
                 previewFiling = URL(string: raw)
@@ -402,56 +429,85 @@ struct QuoteDetail: View {
     }
 
     private var rangePicker: some View {
-        GlassEffectContainer {
-            HStack(spacing: 0) {
-                ForEach(ChartRange.allCases) { range in
-                    let selected = model.range == range
-                    Button {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18)) { model.range = range }
-                    } label: {
-                        Text(range.rawValue)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .background {
-                                if selected {
-                                    Capsule().fill(.fill.secondary)
-                                        .matchedGeometryEffect(id: "range", in: rangeNamespace)
-                                }
-                            }
-                            .contentShape(.capsule)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(range.caption)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+        GlassSegments(items: ChartRange.allCases, selection: $model.range, title: \.rawValue, accessibility: \.caption)
+    }
+
+    private var pagePicker: some View {
+        GlassSegments(items: pages, selection: $page, title: \.rawValue, accessibility: \.rawValue)
+    }
+
+    /// Pages that have something to show for this instrument; Financials and Profile appear once the summary arrives.
+    private var pages: [QuotePage] {
+        var pages: [QuotePage] = [.overview, .news]
+        guard let summary else { return pages }
+        if summary.value("earnings", "earningsChart") != nil || summary.raw("summaryDetail", "trailingPE") != nil
+            || summary.raw("financialData", "totalRevenue") != nil || summary.raw("summaryDetail", "dividendRate") != nil {
+            pages.append(.financials)
+        }
+        if summary.text("assetProfile", "longBusinessSummary") != nil || summary.text("assetProfile", "description") != nil
+            || summary.text("assetProfile", "sector") != nil || summary.value("fundProfile", "family") != nil
+            || !(summary.value("topHoldings", "holdings")?.array ?? []).isEmpty {
+            pages.append(.profile)
+        }
+        return pages
+    }
+
+    private var visiblePage: QuotePage { pages.contains(page) ? page : .overview }
+
+    @ViewBuilder private var pageContent: some View {
+        let price = model.live.map { $0.money($0.price) }
+        let instrument = summary?.text("price", "quoteType") ?? model.live?.instrument
+        switch visiblePage {
+        case .overview:
+            HoldingSection(symbol: symbol, chart: model.live)
+            StockDigestCard(name: name, move: dayMove, price: price, model: news)
+            QuoteNewsSection(symbol: symbol, name: name, instrument: instrument, move: dayMove, price: price, model: news,
+                             preview: 3, onShowAll: { page = .news })
+            keyStats
+            if let summary { analysts(summary) }
+            SimulatorSection(symbol: symbol, price: model.live?.price, currency: model.live?.currency ?? "USD")
+        case .news:
+            QuoteNewsSection(symbol: symbol, name: name, instrument: instrument, move: dayMove, price: price, model: news)
+        case .financials:
+            if let summary { financialSections(summary) }
+        case .profile:
+            if let summary {
+                about(summary)
+                fund(summary)
+            }
+        }
+    }
+
+    private var actions: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if let contract = OptionSymbol(symbol) {
+                    actionTile(contract.underlying, systemImage: "arrow.up.forward") { holding = MarketSymbol(id: contract.underlying) }
+                        .accessibilityLabel("Open underlying \(contract.underlying)")
+                } else if ["EQUITY", "ETF", "INDEX"].contains(summary?.text("price", "quoteType") ?? model.live?.instrument) {
+                    actionTile("Options", systemImage: "list.bullet.rectangle") { showingOptions = true }
                 }
+                if summary?.text("price", "quoteType") == "EQUITY", !symbol.contains(".") {
+                    actionTile("Filings", systemImage: "doc.text.magnifyingglass") { showingFilings = true }
+                }
+                actionTile("Alert", systemImage: "bell") { showingAlert = true }
+                    .accessibilityLabel("Set price alert")
+                actionTile("Ask", systemImage: "bubble.left.and.text.bubble.right") { showingQuestions = true }
+                    .accessibilityLabel("Ask about \(symbol)")
             }
-            .padding(3)
-            .glassEffect(.regular.interactive(), in: .capsule)
         }
-        .sensoryFeedback(.selection, trigger: model.range)
+        .animation(.easeOut(duration: 0.2), value: summary != nil)
     }
 
-    @ViewBuilder
-    private var optionsLink: some View {
-        if let contract = OptionSymbol(symbol) {
-            linkRow("Underlying \(contract.underlying)") { holding = MarketSymbol(id: contract.underlying) }
-        } else if ["EQUITY", "ETF", "INDEX"].contains(summary?.text("price", "quoteType") ?? model.live?.instrument) {
-            linkRow("Options chain") { showingOptions = true }
-        }
-    }
-
-    private func linkRow(_ title: String, action: @escaping () -> Void) -> some View {
+    private func actionTile(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
-                Text(title).font(.body.weight(.semibold))
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            VStack(spacing: 4) {
+                Image(systemName: systemImage).font(.body.weight(.medium)).frame(height: 22)
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .contentShape(.rect(cornerRadius: 22))
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .contentShape(.rect(cornerRadius: 18))
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
         }
         .buttonStyle(.plain)
     }
@@ -481,51 +537,61 @@ struct QuoteDetail: View {
         case "MUTUALFUND": "Fund"
         case let other: other?.capitalized
         }
-        return Text([exchange, kind, model.live?.currency].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+        let detail = summary?.text("assetProfile", "industryDisp") ?? summary?.text("assetProfile", "industry")
+            ?? summary?.text("defaultKeyStatistics", "category") ?? kind
+        let currency = model.live?.currency == "USD" ? nil : model.live?.currency
+        return Text([detail, exchange, currency].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
             .font(.footnote)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
     }
 
-    private var byline: String? {
-        guard let summary else { return nil }
-        let parts = [summary.text("assetProfile", "sectorDisp") ?? summary.text("assetProfile", "sector"),
-                     summary.text("assetProfile", "industryDisp") ?? summary.text("assetProfile", "industry"),
-                     summary.text("defaultKeyStatistics", "category")].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
+    /// The numbers people check first lead; everything else waits behind "Show all".
     @ViewBuilder
-    private var tradingSection: some View {
+    private var keyStats: some View {
         let summary = summary
         let day = model.live
-        let trading = stats([
+        let all = stats([
             ("Open", summary?.text("summaryDetail", "open") ?? day?.open.map { day!.money($0) }),
-            ("Prev close", summary?.text("summaryDetail", "previousClose") ?? day?.previousClose.map { day!.money($0) }),
-            ("Day range", span(summary?.text("summaryDetail", "dayLow"), summary?.text("summaryDetail", "dayHigh"))
-                ?? span(day?.dayLow.map { day!.money($0) }, day?.dayHigh.map { day!.money($0) })),
+            ("High", summary?.text("summaryDetail", "dayHigh") ?? day?.dayHigh.map { day!.money($0) }),
+            ("Low", summary?.text("summaryDetail", "dayLow") ?? day?.dayLow.map { day!.money($0) }),
             ("Volume", summary?.text("summaryDetail", "volume") ?? day?.volume.map { $0.formatted(.number.notation(.compactName)) }),
-            ("Avg volume", summary?.text("summaryDetail", "averageVolume")),
             ("Market cap", summary?.text("summaryDetail", "marketCap") ?? summary?.text("price", "marketCap")),
+            ("P/E", summary?.text("summaryDetail", "trailingPE")),
+            ("Open interest", summary?.text("summaryDetail", "openInterest")),
+            ("Expires", summary?.day("summaryDetail", "expireDate")),
+            ("24h volume", summary?.text("summaryDetail", "volume24Hr")),
+            ("Circulating", summary?.text("summaryDetail", "circulatingSupply")),
+            ("Prev close", summary?.text("summaryDetail", "previousClose") ?? day?.previousClose.map { day!.money($0) }),
+            ("Avg volume", summary?.text("summaryDetail", "averageVolume")),
+            ("Yield", summary?.text("summaryDetail", "dividendYield") ?? summary?.text("summaryDetail", "yield")),
             ("Bid", quote("bid", "bidSize")),
             ("Ask", quote("ask", "askSize")),
             ("Beta", summary?.text("summaryDetail", "beta")),
             ("52W change", summary?.text("defaultKeyStatistics", "52WeekChange")),
             ("50-day avg", summary?.text("summaryDetail", "fiftyDayAverage")),
             ("200-day avg", summary?.text("summaryDetail", "twoHundredDayAverage")),
-            ("Open interest", summary?.text("summaryDetail", "openInterest")),
-            ("Expires", summary?.day("summaryDetail", "expireDate")),
-            ("Circulating", summary?.text("summaryDetail", "circulatingSupply")),
             ("Max supply", summary?.text("summaryDetail", "maxSupply")),
-            ("24h volume", summary?.text("summaryDetail", "volume24Hr")),
             ("All-time high", summary?.text("summaryDetail", "allTimeHigh")),
         ])
         let low = summary?.raw("summaryDetail", "fiftyTwoWeekLow") ?? day?.yearLow
         let high = summary?.raw("summaryDetail", "fiftyTwoWeekHigh") ?? day?.yearHigh
-        QuoteSection("Trading") {
-            if let low, let high, let price = day?.price, let day {
-                RangeBar(title: "52-week range", low: low, high: high, value: price, format: day.money)
+        if !all.isEmpty || low != nil {
+            QuoteSection("Key stats") {
+                StatGrid(stats: statsExpanded ? all : Array(all.prefix(6)), notes: tradingNotes, columns: 3)
+                if let low, let high, let price = day?.price, let day {
+                    RangeBar(title: "52-week range", low: low, high: high, value: price, format: day.money)
+                        .padding(.top, 4)
+                }
+                if all.count > 6 {
+                    Button(statsExpanded ? "Show fewer" : "Show all \(all.count) stats") {
+                        withAnimation(.easeOut(duration: 0.2)) { statsExpanded.toggle() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .tint(Color.wireAccent)
+                    .frame(minHeight: 36)
+                }
             }
-            StatGrid(stats: trading, notes: tradingNotes)
         }
     }
 
@@ -570,11 +636,9 @@ struct QuoteDetail: View {
     }
 
     @ViewBuilder
-    private var researchSections: some View {
-        if let summary {
-            analysts(summary)
+    private func financialSections(_ summary: QuoteSummary) -> some View {
+        Group {
             earnings(summary)
-            filings(summary)
             let valuation = stats([
                 ("P/E (TTM)", summary.text("summaryDetail", "trailingPE")),
                 ("Forward P/E", summary.text("summaryDetail", "forwardPE") ?? summary.text("defaultKeyStatistics", "forwardPE")),
@@ -608,7 +672,6 @@ struct QuoteDetail: View {
                 ("Return on assets", summary.text("financialData", "returnOnAssets")),
             ])
             if !financials.isEmpty { QuoteSection("Financials") { StatGrid(stats: financials) } }
-            fund(summary)
             let dividends = stats([
                 ("Dividend", summary.text("summaryDetail", "dividendRate")),
                 ("Yield", summary.text("summaryDetail", "dividendYield")),
@@ -634,7 +697,6 @@ struct QuoteDetail: View {
                 ("Short as of", summary.day("defaultKeyStatistics", "dateShortInterest")),
             ])
             if !ownership.isEmpty { QuoteSection("Ownership & short interest") { StatGrid(stats: ownership) } }
-            about(summary)
         }
     }
 
@@ -699,27 +761,6 @@ struct QuoteDetail: View {
                                                 revenue: calendar?["revenueAverage"]?.text)
         return quarters + [EarningsQuarter(id: "Next", actual: nil, estimate: estimate, surprise: nil, fiscalQuarter: nil,
                                            reported: nil, revenue: nil, earnings: nil, upcoming: upcoming)]
-    }
-
-    @ViewBuilder
-    private func filings(_ summary: QuoteSummary) -> some View {
-        if summary.text("price", "quoteType") == "EQUITY", !symbol.contains(".") {
-            Button { showingFilings = true } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "doc.text.magnifyingglass").font(.title3).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Reported results and filings").font(.subheadline.weight(.semibold))
-                        Text("Revenue as filed, earnings releases, 10-Qs and 10-Ks").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 14)
-                .contentShape(.rect)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-            }
-            .buttonStyle(.plain)
-        }
     }
 
     @ViewBuilder
@@ -910,6 +951,54 @@ struct QuoteSection<Content: View>: View {
     }
 }
 
+enum QuotePage: String, CaseIterable, Identifiable {
+    case overview = "Overview", news = "News", financials = "Financials", profile = "Profile"
+    var id: Self { self }
+}
+
+/// A capsule segmented control on glass, with the selection sliding between segments.
+private struct GlassSegments<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    let accessibility: (Item) -> String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var namespace
+
+    var body: some View {
+        GlassEffectContainer {
+            HStack(spacing: 0) {
+                ForEach(items, id: \.self) { item in
+                    let selected = selection == item
+                    Button {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18)) { selection = item }
+                    } label: {
+                        Text(title(item))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .background {
+                                if selected {
+                                    Capsule().fill(.fill.secondary)
+                                        .matchedGeometryEffect(id: "selection", in: namespace)
+                                }
+                            }
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accessibility(item))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .sensoryFeedback(.selection, trigger: selection)
+    }
+}
+
 struct StatNote {
     let text: String
     let tint: Color
@@ -918,9 +1007,10 @@ struct StatNote {
 struct StatGrid: View {
     let stats: [(String, String)]
     var notes: [String: StatNote] = [:]
+    var columns = 2
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 16, alignment: .topLeading), GridItem(.flexible(), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 14) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .topLeading), count: columns), alignment: .leading, spacing: 14) {
             ForEach(stats, id: \.0) { label, value in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label).font(.caption).foregroundStyle(.secondary)

@@ -66,13 +66,6 @@ struct OptionChainView: View {
                 sideSwitch
                     .padding(.bottom, 8)
                     .frame(maxWidth: .infinity)
-                    .background {
-                        Rectangle().fill(.regularMaterial)
-                            .mask(LinearGradient(stops: [.init(color: .black, location: 0.6), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-                            .padding(.bottom, -16)
-                            .ignoresSafeArea(edges: .top)
-                            .allowsHitTesting(false)
-                    }
             }
             .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
             .dockClearance()
