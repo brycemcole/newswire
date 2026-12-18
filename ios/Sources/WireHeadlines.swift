@@ -39,7 +39,7 @@ nonisolated enum WireHeadline {
 
         // Strip trailing " - Source" or " | Source" matching either the story's source or a known wire publisher.
         let candidates = (source.isEmpty ? [] : [source]) + trailingPublishers
-        for separator in [" - ", " — ", " – ", " | "] {
+        for separator in [" - ", " — ", " – ", " | "] where text.contains(separator) {
             for publisher in candidates where !publisher.isEmpty {
                 let suffix = separator + publisher
                 if text.count > suffix.count + 12,
@@ -172,6 +172,11 @@ nonisolated enum WireHeadline {
 @Observable final class WireHeadlineRewriter {
     static let shared = WireHeadlineRewriter()
 
+    @ObservationIgnored private let cleaned: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 512
+        return cache
+    }()
     @ObservationIgnored private var headlines: [String: String] = [:]
     @ObservationIgnored private var stamps: [String: Date] = [:]
     @ObservationIgnored private var rowUpdates: [String: PassthroughSubject<Void, Never>] = [:]
@@ -251,7 +256,13 @@ nonisolated enum WireHeadline {
     /// Returns the cached AI wire flash if available, otherwise the instant locally cleaned headline.
     func headline(for story: Story) -> String {
         let key = WireHeadline.fingerprint(story)
-        return headlines[key] ?? WireHeadline.clean(story)
+        if let rewritten = headlines[key] { return rewritten }
+        // List can construct the same row many times during a transition. Keep local text separate from rewrites.
+        let input = "\(story.source)\u{0}\(story.title)" as NSString
+        if let cached = cleaned.object(forKey: input) { return cached as String }
+        let text = WireHeadline.clean(story)
+        cleaned.setObject(text as NSString, forKey: input)
+        return text
     }
 
     /// Returns true if a concise AI wire rewrite is already cached for this story.

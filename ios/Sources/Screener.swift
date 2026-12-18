@@ -173,10 +173,10 @@ nonisolated struct ScreenerRow: Codable, Identifiable, Hashable, Sendable {
 
     var id: String { symbol }
 
-    /// Exchange test symbols (Nasdaq's ZVZZT family, NYSE's "test" issues) trade huge volume and top Most active,
+    /// Exchange test symbols (Nasdaq's ZVZZT family, YTESTQ-style tickers, NYSE's "test" issues) trade huge volume and top Most active,
     /// but they are not real companies, so screens drop them.
     var isTestIssue: Bool {
-        symbol.wholeMatch(of: /Z[A-Z]ZZT/) != nil || name.firstMatch(of: /(?i)\b(test|tst)\b/) != nil
+        symbol.wholeMatch(of: /Z[A-Z]ZZT/) != nil || symbol.hasPrefix("YTEST") || name.firstMatch(of: /(?i)\b(test|tst)\b/) != nil
     }
 
     var relativeVolume: Double? {
@@ -348,7 +348,10 @@ extension MarketClient {
     func refresh(_ preset: ScreenerPreset, force: Bool = false) async {
         if fetched[preset.id] == nil {
             let loaded = await Task.detached(priority: .utility) {
-                DiskCache.load(namespace: "screener", key: preset.id, as: [ScreenerRow].self)
+                // Older saved screens can still contain test issues. Filter once, off the UI thread.
+                DiskCache.load(namespace: "screener", key: preset.id, as: [ScreenerRow].self).map { entry in
+                    (value: entry.value.filter { !$0.isTestIssue }, fetchedAt: entry.fetchedAt)
+                }
             }.value
             if let loaded, fetched[preset.id] == nil {
                 fetched[preset.id] = loaded.value

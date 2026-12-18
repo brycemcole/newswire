@@ -229,7 +229,8 @@ struct PortfolioView: View {
                 #if DEBUG
                 if CommandLine.arguments.contains("-portfolioPreview") || CommandLine.arguments.contains("-portfolioAudit") { return }
                 #endif
-                store.reloadFromKeychain()
+                await store.reloadFromKeychain()
+                guard !Task.isCancelled else { return }
                 if store.snapshot.accountBalances == nil || store.snapshot.accountBalances?.contains(where: { $0.cashMethodVersion != 1 }) == true || store.snapshot.histories == nil || store.snapshot.histories?.contains(where: { $0.cashSecurityIDs == nil || $0.version != 1 }) == true || store.snapshot.costMethodVersion != 2 || store.snapshot.itemSyncedAt == nil || (store.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 { await store.sync() }
             }
             .onOpenURL { url in

@@ -36,6 +36,20 @@ struct PortfolioPreview: View {
             PlaidClient.Transactions.Transaction(accountId: "individual", securityId: nil, type: "cash", quantity: 0, amount: 1000, date: "2026-04-01", subtype: "withdrawal", name: "Account withdrawal")
         ])]
         PortfolioStore.shared.snapshot = preview
+        // Options near and far from expiry, and a holding without a price, so every state of the Portfolio tab shows.
+        preview.positions.append(Position(id: "individual|preview-spy-call", itemID: "fidelity", institution: "Fidelity", account: "Individual ••1234", symbol: "SPY", name: "SPY Call",
+            option: OptionDetail(isCall: true, strike: 690, expiration: Date.now.addingTimeInterval(86400 * 4), contracts: 1), quantity: 100, price: 1.2, value: 120, reportedCost: 210))
+        if CommandLine.arguments.contains("-portfolioMargin") {
+            // SoFi reports a margin account's balance as equity, with the loan as negative cash.
+            preview.cashByItem["sofi"] = -6_000
+            preview.accountBalances = preview.accountBalances?.map { balance in
+                guard balance.itemID == "sofi" else { return balance }
+                return BrokerageBalance(accountID: balance.accountID, itemID: balance.itemID, institution: balance.institution, name: balance.name,
+                                        value: (balance.value ?? 0) - 1_250 - 6_000, cashValue: -6_000, holdingsComplete: true)
+            }
+        }
+        PortfolioStore.shared.snapshot = preview
+        if CommandLine.arguments.contains("-portfolioHome") { AppNavigator.shared.select(.portfolio) }
         if CommandLine.arguments.contains("-portfolioFunded") {
             PortfolioFundingStore.shared.preview(accounts: PortfolioAccount.group(preview))
         }
@@ -65,6 +79,8 @@ struct PortfolioPreview: View {
                 .navigationTitle("Holdings").navigationBarTitleDisplayMode(.inline)
                 .navigationDestination(for: MarketSymbol.self) { QuoteDetail(symbol: $0.id) }
             }
+        } else if CommandLine.arguments.contains("-portfolioHome") {
+            PortfolioHome()
         } else { PortfolioView() }
     }
 }

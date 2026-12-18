@@ -8,6 +8,8 @@ import SwiftUI
 
 struct TwilightSky: View {
     var scroll: SkyScroll
+    /// The tab this sky sits behind; it animates only while that tab is selected.
+    var tab: AppTab = .today
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
@@ -17,7 +19,7 @@ struct TwilightSky: View {
     /// False while a pushed story or quote covers the feed, so the shader stops redrawing behind it.
     @State private var onScreen = false
 
-    private var active: Bool { onScreen && scenePhase == .active && navigator.tab == .today }
+    private var active: Bool { onScreen && scenePhase == .active && navigator.tab == tab }
 
     var body: some View {
         let offset = scroll.offset
