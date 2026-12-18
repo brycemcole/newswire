@@ -22,7 +22,28 @@ def api(method, path, body = nil)
   req['Authorization'] = "Bearer #{token}"
   req['Content-Type'] = 'application/json'
   req.body = body.to_json if body
-  res = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 15, read_timeout: 30) { |http| http.request(req) }
-  abort "#{method.upcase} #{path} -> #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
-  JSON.parse(res.body)
+  attempts = 4
+  attempts.times do |attempt|
+    sleep(5 * attempt) if attempt.positive?
+    begin
+      res = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 15, read_timeout: 30) { |http| http.request(req) }
+    rescue Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError => e
+      # The request never reached Apple, so retrying is safe for every method.
+      raise if attempt == attempts - 1
+      warn "#{method.upcase} #{path}: #{e.class} (#{e.message}); retrying"
+      next
+    rescue Net::ReadTimeout, Errno::ECONNRESET, OpenSSL::SSL::SSLError, EOFError => e
+      # The request may have been applied; only repeat reads and idempotent updates.
+      raise if attempt == attempts - 1 || method == :post
+      warn "#{method.upcase} #{path}: #{e.class} (#{e.message}); retrying"
+      next
+    end
+    retryable = res.code == '429' || res.code.to_i >= 500
+    if retryable && method != :post && attempt < attempts - 1
+      warn "#{method.upcase} #{path} -> #{res.code}; retrying"
+      next
+    end
+    abort "#{method.upcase} #{path} -> #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    return res.body.to_s.empty? ? {} : JSON.parse(res.body)
+  end
 end
