@@ -19,7 +19,6 @@ struct HomePortfolioCard: View {
         }
 
         var incomplete: Bool { count > 0 && count < expected }
-        var coverage: String { "\(count) of \(expected) priced" }
 
         func percent(base: Double?) -> String? {
             guard count > 0, !incomplete, let base, base > 0 else { return nil }
@@ -33,8 +32,6 @@ struct HomePortfolioCard: View {
         var regular = Move()
         var extended = Move()
         var extendedLabel: String?
-        var quotedStocks = 0
-        var stocksOnly: Bool { regular.incomplete && quotedStocks == extended.expected && quotedStocks == regular.count }
 
         var close: Double? {
             guard let value, extended.count == 0 || extended.count == extended.expected else { return nil }
@@ -55,6 +52,7 @@ struct HomePortfolioCard: View {
         let positions = HomeSymbols.positions
         guard !positions.isEmpty || snapshot.cash != 0 || snapshot.reportedValue != nil else { return nil }
         let rows = PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: now)
+        let marginAddBack = -(snapshot.marginLoan ?? 0)
         let value: Double?
         if snapshot.positions.isEmpty && !positions.isEmpty {
             // The briefing demo doesn't write positions to the brokerage store.
@@ -62,7 +60,7 @@ struct HomePortfolioCard: View {
         } else if snapshot.reportedValue == nil && snapshot.positions.contains(where: { $0.value == nil }) {
             value = nil
         } else {
-            value = snapshot.totalValue + LiveDayChange.adjustment(rows, positions: positions)
+            value = snapshot.totalValue + marginAddBack + LiveDayChange.adjustment(rows, positions: positions)
         }
         let caption: String
         if snapshot.itemIDs.contains(where: snapshot.isStale) {
@@ -70,7 +68,7 @@ struct HomePortfolioCard: View {
         } else if let sync = snapshot.aggregateSyncedAt, now.timeIntervalSince(sync) > 6 * 3600 {
             caption = "Portfolio · Synced \(HomeFormat.since(sync, now: now))"
         } else {
-            caption = rows.contains(where: \.valueEstimated) ? "Est. portfolio" : "Portfolio"
+            caption = "Portfolio"
         }
         var result = Glance(value: value, caption: caption)
         guard let session = lastSession else { return result }
@@ -95,16 +93,15 @@ struct HomePortfolioCard: View {
                   quote.regularPrice > 0 else { continue }
             if let previous = quote.regularPreviousClose, previous > 0 {
                 result.regular.add(position.quantity * (quote.regularPrice - previous))
-                result.quotedStocks += 1
             }
             guard now >= session.end, quote.extendedLabel != nil, let trade = quote.observedAt,
                   trade >= session.end, trade > regularAt, trade <= now.addingTimeInterval(60), quote.price > 0 else { continue }
             result.extended.add(position.quantity * (quote.price - quote.regularPrice))
             let label = quote.extendedDescription
-            if now.timeIntervalSince(trade) > QuoteFreshness.liveWindow || (result.extendedLabel != nil && result.extendedLabel != label) {
-                result.extendedLabel = "Since close"
-            } else {
+            if result.extendedLabel == nil || result.extendedLabel == label {
                 result.extendedLabel = label
+            } else {
+                result.extendedLabel = "Overnight"
             }
         }
         return result
@@ -178,9 +175,8 @@ struct HomePortfolioCard: View {
     @ViewBuilder private func dayChange(_ glance: Glance) -> some View {
         let move = glance.regular
         if move.count > 0 {
-            let detail = move.incomplete ? (glance.stocksOnly ? "Stocks only" : move.coverage)
-                : move.percent(base: glance.value.map { $0 - move.dollars })
-            Text(HomeFormat.dollars(move.dollars) + (detail.map { " (\($0))" } ?? ""))
+            let percent = move.percent(base: glance.value.map { $0 - move.dollars })
+            Text(HomeFormat.dollars(move.dollars) + (percent.map { " (\($0))" } ?? ""))
                 .font(.system(.subheadline, design: .rounded, weight: .medium))
                 .foregroundStyle(HomeFormat.tint(move.dollars))
                 .numericTextTransition(value: move.dollars)
@@ -192,8 +188,7 @@ struct HomePortfolioCard: View {
         // Keep both rows in dollars when there isn't a comparable percentage for each session.
         let base = glance.regular.incomplete || glance.regular.count == 0 ? nil : glance.close
         return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-            row(glance.stocksOnly ? "Stocks at close" : "Market hours", glance.regular,
-                base: base.map { $0 - glance.regular.dollars }, showCoverage: !glance.stocksOnly)
+            row("Today", glance.regular, base: base.map { $0 - glance.regular.dollars })
             if let label = glance.extendedLabel {
                 row(label, glance.extended, base: base)
             }
@@ -202,13 +197,10 @@ struct HomePortfolioCard: View {
         .privacySensitive()
     }
 
-    private func row(_ label: String, _ move: Move, base: Double?, showCoverage: Bool = true) -> some View {
+    private func row(_ label: String, _ move: Move, base: Double?) -> some View {
         GridRow {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(label)
-                if showCoverage && move.incomplete { Text(move.coverage).font(.caption2) }
-            }
-            .foregroundStyle(.secondary)
+            Text(label)
+                .foregroundStyle(.secondary)
             Text(move.count > 0 ? HomeFormat.dollars(move.dollars) : "—")
                 .font(.system(.subheadline, design: .rounded, weight: .semibold))
                 .foregroundStyle(HomeFormat.tint(move.dollars))
