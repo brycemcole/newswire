@@ -242,29 +242,23 @@ nonisolated struct ArticlePage: Sendable {
         }
     }
 
-    /// Warms article text without creating hidden browser pages while the app is in use.
-    /// Top/breaking/urgent stories go first with no artificial stagger; lower-priority items pace gently.
+    /// True when this story already has readable native content ready (cached article text,
+    /// offline saved text, non-reader body/tweet, or a distinct summary) and can open directly
+    /// in `StoryDetail` with zero loading wait.
+    func hasNativeContent(for story: Story) -> Bool {
+        guard story.opensInReader else { return true }
+        let key = story.url.absoluteString
+        if let text = texts[key], !text.isEmpty { return true }
+        if story.hasDistinctSummary && !story.isBrain { return true }
+        if let saved = SavedStories.shared.items.first(where: { $0.story.id == story.id })?.articleText, !saved.isEmpty { return true }
+        return false
+    }
+
+    /// Warms article text for the top 5 stories without creating hidden browser pages while the app is in use.
     func preload(_ stories: [Story], prioritized: [Story] = []) {
-        func rank(_ story: Story) -> Int {
-            if story.priority == "breaking" { return 0 }
-            if story.priority == "urgent" { return 1 }
-            return 2
-        }
         var seen: Set<String> = []
-        var ordered: [Story] = []
-        for story in prioritized + Array(stories.prefix(40)) {
-            let key = story.url.absoluteString
-            if seen.insert(key).inserted { ordered.append(story) }
-        }
-        let prioritizedKeys = Set(prioritized.map(\.url.absoluteString))
-        preloadQueue = ordered.enumerated()
-            .filter { wantsPreload($0.element) }
-            .sorted { lhs, rhs in
-                let lTop = prioritizedKeys.contains(lhs.element.url.absoluteString) ? 0 : 1
-                let rTop = prioritizedKeys.contains(rhs.element.url.absoluteString) ? 0 : 1
-                return (rank(lhs.element), lTop, lhs.offset) < (rank(rhs.element), rTop, rhs.offset)
-            }
-            .map(\.element)
+        let candidates = (prioritized + Array(stories.prefix(5))).filter { seen.insert($0.url.absoluteString).inserted }
+        preloadQueue = Array(candidates.prefix(5)).filter(wantsPreload)
         preloadBurstCount = 0
         guard preloadRunner == nil, !preloadQueue.isEmpty else { return }
         preloadRunner = Task {

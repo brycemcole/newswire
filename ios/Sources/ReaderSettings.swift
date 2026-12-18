@@ -311,10 +311,10 @@ import UIKit
         await WireHeadlineRewriter.shared.prepare(top, limit: 24)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
         guard !Task.isCancelled else { _ = await secondary; return }
-        // Prioritize Top Today stories first, then the top of the feed, so the most likely opens are warm.
+        // Only prefetch the top 5 stories so they open natively with zero wait; everything else opens directly in Safari.
         var leadSeen: Set<String> = []
-        let lead = (wirePartition.top + Array(stories.prefix(12))).filter { leadSeen.insert($0.url.absoluteString).inserted }
-        await Summarizer.shared.prepare(Array(lead.prefix(16)), summarize: false)
+        let lead = Array((wirePartition.top + Array(stories.prefix(5))).filter { leadSeen.insert($0.url.absoluteString).inserted }.prefix(5))
+        await Summarizer.shared.prepare(lead, summarize: false)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: lead))
         publishWidget()
         _ = await secondary
@@ -342,9 +342,19 @@ import UIKit
         return Story(id: storyID ?? "external:\(url.absoluteString)", externalId: storyID ?? url.absoluteString, title: title, summary: "", body: "", source: source, url: url, publishedAt: publishedAt, receivedAt: .now, category: "markets", priority: "normal", tickers: [], tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)
     }
 
+    private func openResolved(_ story: Story) {
+        if Summarizer.shared.hasNativeContent(for: story) {
+            path = NavigationPath([story])
+        } else {
+            ReadState.shared.mark(story)
+            InAppWeb.open(story.url)
+        }
+    }
+
     func open(storyID: String?, feed: FeedMode, fallback: URL?, fallbackTitle: String? = nil) async {
         guard (storyID != nil && !(storyID?.isEmpty ?? true)) || fallback != nil else { return }
         await ready()
+        await Summarizer.shared.load()
         let matches: (Story) -> Bool = { story in
             if let storyID, !storyID.isEmpty, story.id == storyID { return true }
             if let fallback, story.url == fallback { return true }
@@ -352,21 +362,22 @@ import UIKit
         }
         let known = stories + pending + Self.snapshots.values.flatMap(\.stories)
         if let story = known.first(where: matches) {
-            path = NavigationPath([story])
+            openResolved(story)
             return
         }
         if configured, let baseURL = NewswireAPI.validatedURL(serverURL),
            let page = try? await NewswireAPI(baseURL: baseURL).page(mode: feed, limit: 100, category: "", query: ""),
            let story = page.stories.first(where: matches) {
-            path = NavigationPath([story])
+            openResolved(story)
             return
         }
         guard let fallback else { return }
         let title = (fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallback.host() ?? "Market headline"
-        path = NavigationPath([Story(id: storyID ?? "external:\(fallback.absoluteString)", externalId: storyID ?? fallback.absoluteString,
-                                     title: title, summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
-                                     publishedAt: .now, receivedAt: .now, category: "markets", priority: "normal", tickers: [],
-                                     tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)])
+        let story = Story(id: storyID ?? "external:\(fallback.absoluteString)", externalId: storyID ?? fallback.absoluteString,
+                          title: title, summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
+                          publishedAt: .now, receivedAt: .now, category: "markets", priority: "normal", tickers: [],
+                          tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)
+        openResolved(story)
     }
 
     var configured: Bool { NewswireAPI.validatedURL(serverURL) != nil }

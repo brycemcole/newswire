@@ -359,6 +359,15 @@ struct FeedView: View {
 
     private var isWireLayout: Bool { feedLayout != "editorial" }
 
+    private func openStory(_ story: Story) {
+        if Summarizer.shared.hasNativeContent(for: story) {
+            store.path.append(story)
+        } else {
+            ReadState.shared.mark(story)
+            InAppWeb.open(story.url)
+        }
+    }
+
     private var hidesMarketDock: Bool {
         TerminalExploreVisibility.shared.isVisible || DataScreen.designedPaths.contains(dataRoute?.path ?? "")
     }
@@ -420,20 +429,15 @@ struct FeedView: View {
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                                 ForEach(Array(partition.top.enumerated()), id: \.element.id) { index, story in
-                                    WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
-                                        .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
-                                        .id("top:\(story.id)")
-                                        .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
-                                        .listRowBackground(Color.clear)
-                                        .listRowSeparator(.visible)
-                                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                                        .onAppear {
-                                            Summarizer.shared.request(story)
-                                            for next in partition.top.dropFirst(index + 1).prefix(4).reversed() {
-                                                Summarizer.shared.request(next, ahead: true)
-                                            }
-                                        }
-                                        .onDisappear { Summarizer.shared.withdraw(story) }
+                                    Button { openStory(story) } label: {
+                                        WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id("top:\(story.id)")
+                                    .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.visible)
+                                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                                 }
                             }
                             ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
@@ -445,63 +449,52 @@ struct FeedView: View {
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                                 ForEach(day.stories) { story in
-                                    WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
-                                        .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
-                                        .id(story.id)
-                                        .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
-                                        .listRowBackground(Color.clear)
-                                        .listRowSeparator(.visible)
-                                        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                                        .onAppear {
-                                            if story.id == wireTrigger { Task { await store.loadOlder() } }
-                                            Summarizer.shared.request(story)
-                                            if let index = day.stories.firstIndex(where: { $0.id == story.id }) {
-                                                for next in day.stories.dropFirst(index + 1).prefix(4).reversed() {
-                                                    Summarizer.shared.request(next, ahead: true)
-                                                }
-                                            }
-                                        }
-                                        .onDisappear { Summarizer.shared.withdraw(story) }
-                                }
-                            }
-                        } else {
-                            let olderTrigger = store.olderTriggerID
-                            ForEach(store.stories) { story in
-                                WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
-                                    .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
+                                    Button { openStory(story) } label: {
+                                        WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
+                                    }
+                                    .buttonStyle(.plain)
                                     .id(story.id)
                                     .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.visible)
                                     .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                                     .onAppear {
-                                        if story.id == olderTrigger { Task { await store.loadOlder() } }
-                                        Summarizer.shared.request(story)
-                                        if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
-                                            for next in store.stories.dropFirst(index + 1).prefix(4).reversed() {
-                                                Summarizer.shared.request(next, ahead: true)
-                                            }
-                                        }
+                                        if story.id == wireTrigger { Task { await store.loadOlder() } }
                                     }
-                                    .onDisappear { Summarizer.shared.withdraw(story) }
+                                }
+                            }
+                        } else {
+                            let olderTrigger = store.olderTriggerID
+                            ForEach(store.stories) { story in
+                                Button { openStory(story) } label: {
+                                    WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
+                                }
+                                .buttonStyle(.plain)
+                                .id(story.id)
+                                .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.visible)
+                                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                .onAppear {
+                                    if story.id == olderTrigger { Task { await store.loadOlder() } }
+                                }
                             }
                         }
                     } else {
                         let olderTrigger = store.olderTriggerID
                         ForEach(store.stories) { story in
-                            StoryRow(story: story, showSummary: !headlinesOnly, isYours: store.yourStoryIDs.contains(story.id))
-                                .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
-                                .id(story.id)
-                                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.visible)
-                                .onAppear {
-                                    // Start the next page well before the end so scrolling never waits on the network.
-                                    if story.id == olderTrigger { Task { await store.loadOlder() } }
-                                    if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
-                                        for next in store.stories.dropFirst(index + 1).prefix(6).reversed() { Summarizer.shared.request(next, ahead: true) }
-                                    }
-                                }
+                            Button { openStory(story) } label: {
+                                StoryRow(story: story, showSummary: !headlinesOnly, isYours: store.yourStoryIDs.contains(story.id))
+                            }
+                            .buttonStyle(.plain)
+                            .id(story.id)
+                            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.visible)
+                            .onAppear {
+                                // Start the next page well before the end so scrolling never waits on the network.
+                                if story.id == olderTrigger { Task { await store.loadOlder() } }
+                            }
                         }
                     }
                     if store.cursor != nil {
@@ -866,12 +859,6 @@ struct StoryRow: View {
             }
             ShareLink(item: story.url)
         }
-        .task(id: story.id) {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            Summarizer.shared.request(story)
-        }
-        .onDisappear { Summarizer.shared.withdraw(story) }
         .onReceive(Summarizer.shared.updates(for: story.url.absoluteString)) {
             let key = story.url.absoluteString
             withAnimation(.easeOut(duration: 0.2)) {
@@ -965,7 +952,6 @@ struct StoryDetail: View {
     @State private var loading = false
     @State private var attempt = 0
     @State private var rerender = false
-    @State private var didAutoOpenSafari = false
     @State private var moreDetail = false
     @State private var interaction: String?
     @State private var savedStories = SavedStories.shared
@@ -1104,36 +1090,17 @@ struct StoryDetail: View {
                 await pending.value
                 loading = false
             }
-            if !rerender, story.opensInReader,
-               Summarizer.shared.unextractable.contains(key),
-               excerpt.isEmpty,
-               !(story.hasDistinctSummary && !story.isBrain) {
-                if !didAutoOpenSafari {
-                    didAutoOpenSafari = true
-                    InAppWeb.open(story.url)
-                }
-                return
-            }
-            if story.opensInReader, Summarizer.shared.needsArticle(story) || rerender {
-                loading = true
-                let useBrowser = rerender
-                defer { loading = false; rerender = false }
-                let target = story
-                if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser, onPartial: { partial in
-                    await MainActor.run { Summarizer.shared.applyPartial(partial, for: target) }
-                }), ArticleQuality.assess(page.text) != .invalid {
-                    Summarizer.shared.remember(page, for: story, reload: useBrowser)
-                }
-            }
-            guard !Task.isCancelled else { return }
-            if story.opensInReader,
-               excerpt.isEmpty,
-               !(story.hasDistinctSummary && !story.isBrain) {
+            guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
+            loading = true
+            let useBrowser = rerender
+            defer { loading = false; rerender = false }
+            let target = story
+            if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser, onPartial: { partial in
+                await MainActor.run { Summarizer.shared.applyPartial(partial, for: target) }
+            }), ArticleQuality.assess(page.text) != .invalid {
+                Summarizer.shared.remember(page, for: story, reload: useBrowser)
+            } else if self.excerpt.isEmpty {
                 Summarizer.shared.markUnextractable(story)
-                if !didAutoOpenSafari {
-                    didAutoOpenSafari = true
-                    InAppWeb.open(story.url)
-                }
             }
         }
         .task(id: excerpt.count) {
@@ -1337,7 +1304,14 @@ struct StoryDetail: View {
                 Text(related.title).font(.title3.weight(.semibold)).padding(.bottom, 6)
                 ForEach(Array(related.stories.enumerated()), id: \.element.id) { index, other in
                     if index > 0 { Divider() }
-                    NavigationLink(value: other) {
+                    Button {
+                        if Summarizer.shared.hasNativeContent(for: other) {
+                            feedStore?.path.append(other)
+                        } else {
+                            ReadState.shared.mark(other)
+                            InAppWeb.open(other.url)
+                        }
+                    } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(other.source) · \(other.publishedAt.wireAge)")
                                 .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
