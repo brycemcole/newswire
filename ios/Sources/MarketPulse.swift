@@ -241,6 +241,7 @@ extension NewswireAPI {
     @ObservationIgnored private let fetch: (String) async throws -> MarketPulse
     @ObservationIgnored private let clock: () -> Date
     @ObservationIgnored private let persistsToDisk: Bool
+    @ObservationIgnored private var inFlight: [String: Task<Void, Never>] = [:]
 
     init(
         fetch: @escaping (String) async throws -> MarketPulse = { symbol in
@@ -289,16 +290,22 @@ extension NewswireAPI {
         await restoreFromDisk(symbol: symbol)
         let now = clock()
         if !force, let at = loadedAt[symbol], now.timeIntervalSince(at) < 55 { return }
-        do {
-            let pulse = try await fetch(symbol)
-            guard !Task.isCancelled else { return }
-            snapshots[symbol] = pulse
-            loadedAt[symbol] = clock()
-            failedSymbols.remove(symbol)
-        } catch {
-            guard !Task.isCancelled else { return }
-            failedSymbols.insert(symbol)
+        if !force, let existing = inFlight[symbol] { await existing.value; return }
+        let task = Task {
+            do {
+                let pulse = try await fetch(symbol)
+                guard !Task.isCancelled else { return }
+                snapshots[symbol] = pulse
+                loadedAt[symbol] = clock()
+                failedSymbols.remove(symbol)
+            } catch {
+                guard !Task.isCancelled else { return }
+                failedSymbols.insert(symbol)
+            }
         }
+        inFlight[symbol] = task
+        await task.value
+        if inFlight[symbol] == task { inFlight[symbol] = nil }
     }
 
     func fetchedAt(_ symbol: String) -> Date? { loadedAt[symbol] }
@@ -465,10 +472,10 @@ struct PulseCard: View {
             #if DEBUG
             if CommandLine.arguments.contains("-pulseLoading") { return }
             #endif
-            await macro.refresh()
             while !Task.isCancelled {
-                await store.refresh()
-                await macro.refresh()
+                async let s: Void = store.refresh()
+                async let m: Void = macro.refresh()
+                _ = await (s, m)
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
@@ -636,8 +643,9 @@ struct PulseDetail: View {
             .task(id: "\(store.symbol)-\(phase == .active)") {
                 guard phase == .active, !FinancialFreshnessPreview.active else { return }
                 while !Task.isCancelled {
-                    await store.refresh()
-                    await macro.refresh()
+                    async let s: Void = store.refresh()
+                    async let m: Void = macro.refresh()
+                    _ = await (s, m)
                     do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 }
             }

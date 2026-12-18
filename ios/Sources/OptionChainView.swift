@@ -8,6 +8,7 @@ struct OptionChainView: View {
     @State private var error: String?
     @State private var contract: MarketSymbol?
     @State private var watchlist = Watchlist.shared
+    @State private var hasScrolledToSpot = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -39,8 +40,11 @@ struct OptionChainView: View {
                             .frame(maxWidth: .infinity)
                             .id("spot")
                             .task(id: "\(page.expiration?.timeIntervalSince1970 ?? 0)|\(calls)") {
-                                // A scroll issued during the push transition is dropped.
-                                try? await Task.sleep(for: .milliseconds(400))
+                                if !hasScrolledToSpot {
+                                    // A scroll issued during the push transition is dropped.
+                                    try? await Task.sleep(for: .milliseconds(350))
+                                    hasScrolledToSpot = true
+                                }
                                 reader.scrollTo("spot", anchor: .center)
                             }
                         if !above.isEmpty { card(above) }
@@ -72,7 +76,6 @@ struct OptionChainView: View {
             }
             .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
             .dockClearance()
-            .animation(.easeOut(duration: 0.2), value: contracts)
         }
         .navigationTitle("\(symbol) Options")
         .navigationSubtitle(subtitle)
@@ -85,8 +88,13 @@ struct OptionChainView: View {
         .sensoryFeedback(.selection, trigger: expiration)
         .task(id: "\(expiration?.timeIntervalSince1970 ?? 0)|\(phase == .active)") {
             guard phase == .active else { return }
-            if page == nil, let cached = await OptionChain.cachedPage(symbol: symbol, expiration: expiration) {
-                page = cached
+            let needsCacheLookup = page == nil || (expiration != nil && page?.expiration != expiration)
+            if needsCacheLookup {
+                if let hit = OptionChain.peekPage(symbol: symbol, expiration: expiration) {
+                    page = hit
+                } else if let cached = await OptionChain.cachedPage(symbol: symbol, expiration: expiration) {
+                    page = cached
+                }
             }
             while !Task.isCancelled {
                 do {
@@ -146,7 +154,7 @@ struct OptionChainView: View {
     }
 
     private func card(_ options: [OptionContract]) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                 if index > 0 { Divider().padding(.leading, 16) }
                 row(option)

@@ -161,10 +161,9 @@ struct AppTabs: View {
         }
         #endif
         .task {
-            // Preload ChatHistory off the main thread at launch; defer secondary tab network warmup so launch
-            // scrolling, tab switching, and user-initiated searches never contend with background fetches.
+            // Preload ChatHistory off the main thread immediately; warm secondary tabs shortly after first paint.
             await ChatHistory.shared.preload()
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
             await FeedStore.warmAppData(quoteLimit: 3)
         }
     }

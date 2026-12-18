@@ -385,6 +385,8 @@ extension NewswireAPI {
         return NewswireAPI(baseURL: baseURL)
     }
 
+    @ObservationIgnored private var inFlight: Task<Void, Never>?
+
     func refresh(syncPositions: Bool = false) async {
         #if DEBUG
         if CommandLine.arguments.contains("-proactiveAgentPreview") {
@@ -393,31 +395,44 @@ extension NewswireAPI {
             return
         }
         #endif
-        await restoreIfNeeded()
-        loading = true
-        defer { loading = false }
-        do {
-            let client = try api()
-            if syncPositions {
-                UserDefaults.standard.set(true, forKey: "proactiveAgentEnabled")
-                let positions = Self.plaidContextPayload()
-                let deviceToken = UserDefaults.standard.string(forKey: "pushDevice")
-                if !positions.isEmpty {
-                    try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken)
+        if !syncPositions, let existing = inFlight { await existing.value; return }
+        let task = Task {
+            await restoreIfNeeded()
+            loading = true
+            defer { loading = false }
+            do {
+                let client = try api()
+                if syncPositions {
+                    UserDefaults.standard.set(true, forKey: "proactiveAgentEnabled")
+                    let positions = Self.plaidContextPayload()
+                    let deviceToken = UserDefaults.standard.string(forKey: "pushDevice")
+                    let followed = FollowedInstitutionStore.shared.institutions
+                    let ctx = Task { @MainActor in
+                        if !positions.isEmpty { try? await client.syncProactiveContext(positions: positions, deviceToken: deviceToken) }
+                    }
+                    let inst = Task { @MainActor in
+                        try? await client.syncFollowedInstitutions(followed)
+                    }
+                    _ = await (ctx.value, inst.value)
                 }
-                let followed = FollowedInstitutionStore.shared.institutions
-                try? await client.syncFollowedInstitutions(followed)
-            }
-            let raw = try await client.proactiveOverviewRaw()
-            overview = try NewswireAPI.decoder().decode(ProactiveOverviewResponse.self, from: raw)
-            lastLoadedAt = Date()
-            error = nil
-            Task.detached(priority: .utility) {
+                let raw = try await client.proactiveOverviewRaw()
+                let decoded = try await Task.detached(priority: .userInitiated) {
+                    try NewswireAPI.decoder().decode(ProactiveOverviewResponse.self, from: raw)
+                }.value
+                guard !Task.isCancelled else { return }
+                overview = decoded
+                lastLoadedAt = Date()
+                error = nil
                 DiskCache.save(namespace: "proactive", key: "overview", payload: raw)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
             }
-        } catch {
-            self.error = error.localizedDescription
         }
+        inFlight = task
+        await task.value
+        if inFlight == task { inFlight = nil }
     }
 
     func label(gateID: String, value: String) async {
@@ -703,7 +718,7 @@ struct ProactiveAgentView: View {
         .navigationTitle("Proactive Agent")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.refresh(syncPositions: true) }
-        .task { await store.refresh(syncPositions: true) }
+        .task { await store.ensureLoaded() }
         .sheet(isPresented: $addingThesis) {
             ThesisEditorSheet(
                 initialSymbol: store.overview?.portfolio.heldSymbols.first ?? "",

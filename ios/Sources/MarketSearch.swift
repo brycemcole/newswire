@@ -264,6 +264,9 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
     private var quotedAt: [String: Date] = [:]
     private var sparkedAt: [String: Date] = [:]
     private var earningsCheckedAt: Date?
+    @ObservationIgnored private var inFlightQuotes: Set<String> = []
+    @ObservationIgnored private var inFlightSparks: Set<String> = []
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
     @ObservationIgnored private var persistTask: Task<Void, Never>?
     @ObservationIgnored private let persistsToDisk: Bool
     @ObservationIgnored private let fetchQuotes: ([String]) async throws -> [MarketQuote]
@@ -281,7 +284,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         self.clock = clock
         self.persistsToDisk = persistsToDisk
         if persistsToDisk {
-            Task { [weak self] in
+            restoreTask = Task { [weak self] in
                 await self?.restoreFromDisk()
             }
         }
@@ -362,11 +365,18 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
     }
 
     func refresh(quotes wanted: [String], sparks sparkWanted: [String]) async {
+        if let restoreTask { await restoreTask.value; self.restoreTask = nil }
         let qLimit = quoteTTL
         let sLimit = sparkTTL
-        let needQuotes = Array(Set(wanted.filter { stale(quotedAt[$0], qLimit) }))
-        let needSparks = Array(Set(sparkWanted.filter { stale(sparkedAt[$0], sLimit) }).prefix(20))
+        let needQuotes = Array(Set(wanted.filter { stale(quotedAt[$0], qLimit) && !inFlightQuotes.contains($0) }))
+        let needSparks = Array(Set(sparkWanted.filter { stale(sparkedAt[$0], sLimit) && !inFlightSparks.contains($0) }).prefix(20))
         guard !needQuotes.isEmpty || !needSparks.isEmpty else { return }
+        inFlightQuotes.formUnion(needQuotes)
+        inFlightSparks.formUnion(needSparks)
+        defer {
+            inFlightQuotes.subtract(needQuotes)
+            inFlightSparks.subtract(needSparks)
+        }
         let quoteTask: Task<Result<[MarketQuote], Error>, Never> = Task {
             if needQuotes.isEmpty { return .success([]) }
             do { return .success(try await fetchQuotes(needQuotes)) } catch { return .failure(error) }
@@ -929,7 +939,7 @@ struct MarketSearchSheet: View, Equatable {
     }
 
     private func refreshScreeners() async {
-        for preset in screeners.pinnedPresets { Task { await screeners.refresh(preset) } }
+        await screeners.preloadPinned()
     }
 
     @ViewBuilder
@@ -1457,9 +1467,11 @@ private struct InstitutionalMoveCard: View {
     }
 
     private func restoreCached() async {
-        for side in ["buying", "selling"] {
-            let route = activityRoute(side: side)
-            if let cached = await DataCache.load(route) {
+        async let buyCached = DataCache.load(activityRoute(side: "buying"))
+        async let sellCached = DataCache.load(activityRoute(side: "selling"))
+        let (buy, sell) = await (buyCached, sellCached)
+        for (side, cached) in [("buying", buy), ("selling", sell)] {
+            if let cached {
                 let parsed = Self.parseActivity(cached.payload, buying: side == "buying")
                 if !parsed.moves.isEmpty {
                     apply(moves: parsed.moves, quarter: parsed.quarter, state: .loaded, side: side)
@@ -1502,6 +1514,9 @@ private struct InstitutionalMoveCard: View {
     func searchManagers(_ query: String) async -> [DataPayload.Row] {
         guard let api = apiClient() else { return [] }
         let route = DataRoute("sec/institution-search", ["q": query, "limit": "4"])
+        if let cached = DataCache.peek(route), cached.age < 300 {
+            return cached.payload.sections.first?.rows.filter { $0.destination != nil } ?? []
+        }
         do {
             let payload = try await api.data(route)
             return payload.sections.first?.rows.filter { $0.destination != nil } ?? []

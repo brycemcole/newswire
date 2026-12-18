@@ -14,7 +14,7 @@ struct HoldingSection: View {
 
     var body: some View {
         content.task(id: phase == .active) {
-            guard phase == .active, !store.syncing, (store.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -60 else { return }
+            guard phase == .active, !store.syncing, (store.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 else { return }
             await store.sync()
         }
     }

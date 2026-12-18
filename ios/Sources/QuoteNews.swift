@@ -247,8 +247,10 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
         instrument == nil || instrument == "EQUITY" ? 0.04 : 0.02
     }
 
+    private static var inFlight: [String: Task<[TickerStory], Never>] = [:]
+
     func load(name: String) async {
-        let key = symbol + "|" + name
+        let key = symbol.uppercased()
         if let cached = Self.loaded[key], Date.now.timeIntervalSince(cached.at) < 300 { stories = cached.stories; return }
         if stories == nil {
             let disk = await Task.detached(priority: .utility) {
@@ -260,14 +262,21 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
                 if Date.now.timeIntervalSince(disk.fetchedAt) < 300 { return }
             }
         }
-        let found = await TickerNews.stories(symbol: symbol, name: name)
+        let found: [TickerStory]
+        if let existing = Self.inFlight[key] {
+            found = await existing.value
+        } else {
+            let sym = symbol
+            let task = Task { await TickerNews.stories(symbol: sym, name: name) }
+            Self.inFlight[key] = task
+            found = await task.value
+            if Self.inFlight[key] == task { Self.inFlight[key] = nil }
+        }
         guard !Task.isCancelled else { return }
         let now = Date.now
         Self.loaded[key] = (now, found)
         stories = found
-        Task.detached(priority: .utility) {
-            DiskCache.save(namespace: "quote-news", key: key, value: found, at: now)
-        }
+        DiskCache.save(namespace: "quote-news", key: key, value: found, at: now)
     }
 
     private var cacheKey: String {
@@ -468,7 +477,7 @@ struct QuoteNewsSection: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: model.stories?.count)
-        .task(id: name) {
+        .task(id: model.symbol) {
             model.restore()
             await model.load(name: name)
         }

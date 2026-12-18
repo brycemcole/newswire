@@ -47,8 +47,8 @@ nonisolated final class ThumbnailLoader: Sendable {
         return image
     }
 
-    @concurrent func image(_ url: URL, size: CGFloat) async -> UIImage? {
-        if let hit = await stored(url, size: size) { return hit }
+    @concurrent func image(_ url: URL, size: CGFloat, checkDisk: Bool = true) async -> UIImage? {
+        if checkDisk, let hit = await stored(url, size: size) { return hit }
         let name = Self.key(url, size) as String
         return await inflight.run(name) { [self] in
             let key = name as NSString
@@ -57,7 +57,9 @@ nonisolated final class ThumbnailLoader: Sendable {
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let (image, encoded) = Self.downsample(data, size: size) else { return nil }
             memory.setObject(image, forKey: key, cost: image.cost)
-            await disk.write(encoded, for: key as String)
+            let disk = self.disk
+            let writeKey = name
+            Task.detached(priority: .utility) { await disk.write(encoded, for: writeKey) }
             return image
         }
     }
@@ -215,7 +217,7 @@ struct ThumbnailImage: View {
                     image = stored
                     return
                 }
-                guard let loaded = await loader.image(url, size: size), !Task.isCancelled else { return }
+                guard let loaded = await loader.image(url, size: size, checkDisk: false), !Task.isCancelled else { return }
                 if image == nil {
                     withAnimation(.easeOut(duration: 0.2)) { image = loaded }
                 } else {

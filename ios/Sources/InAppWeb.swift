@@ -26,7 +26,6 @@ enum InAppWeb {
         let configuration = SFSafariViewController.Configuration()
         configuration.entersReaderIfAvailable = true
         let controller = SFSafariViewController(url: url, configuration: configuration)
-        controller.preferredControlTintColor = .tintColor
         top.present(controller, animated: true)
     }
 

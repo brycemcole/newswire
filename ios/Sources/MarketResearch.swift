@@ -1159,6 +1159,14 @@ struct PredictionHistorySection: View {
         #endif
         guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { failed = true; return }
         let requestedSymbol = symbol
+        if let cached = MarketResearchCache.peek(symbol: requestedSymbol) {
+            response = cached.response
+            if Date.now.timeIntervalSince(cached.fetchedAt) < 60 { return }
+        } else if let cached = await MarketResearchCache.load(symbol: requestedSymbol) {
+            guard !Task.isCancelled, requestedSymbol == symbol else { return }
+            response = cached.response
+            if Date.now.timeIntervalSince(cached.fetchedAt) < 60 { return }
+        }
         do {
             let result = try await NewswireAPI(baseURL: baseURL).marketResearch(symbol: requestedSymbol)
             guard !Task.isCancelled, requestedSymbol == symbol else { return }

@@ -62,15 +62,22 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
         }
     }
 
+    private static let reportDateLock = NSLock()
+    private static let reportDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .gmt
+        return f
+    }()
+
     private static func reportDate(_ value: YValue?) -> Date? {
         if let date = value?.date { return date }
         guard let text = value?.text else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .gmt
+        reportDateLock.lock()
+        defer { reportDateLock.unlock() }
         for format in ["yyyy-MM-dd", "MMM d, yyyy", "MM/dd/yyyy"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: text) { return date }
+            reportDateFormatter.dateFormat = format
+            if let date = reportDateFormatter.date(from: text) { return date }
         }
         return nil
     }

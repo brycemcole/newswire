@@ -2,7 +2,7 @@ import PDFKit
 import SwiftUI
 import Vision
 
-nonisolated struct HousePTRTransaction: Identifiable, Hashable, Sendable {
+nonisolated struct HousePTRTransaction: Identifiable, Hashable, Codable, Sendable {
     let asset: String
     let owner: String
     let type: String
@@ -32,7 +32,7 @@ private nonisolated struct PTRTradeRecord: Sendable {
     let amount: String
 }
 
-private nonisolated struct PTRParseResult: Sendable {
+private nonisolated struct PTRParseResult: Codable, Sendable {
     let transactions: [HousePTRTransaction]
     let recognizedText: String
 }
@@ -462,10 +462,25 @@ struct HousePTRDetailView: View {
     }
 
     private func load() async {
-        isLoading = true
         error = nil
         guard source.scheme == "https", source.host == "disclosures-clerk.house.gov" else {
             error = "The filing link is not an official House Clerk document."
+            isLoading = false
+            return
+        }
+        let cacheKey = source.absoluteString
+        if let cached = DiskCache.peek(namespace: "house-ptr-v1", key: cacheKey, as: PTRParseResult.self)?.value {
+            transactions = cached.transactions
+            recognizedText = cached.recognizedText
+            isLoading = false
+            return
+        }
+        isLoading = true
+        if let cached = await Task.detached(priority: .userInitiated, operation: {
+            DiskCache.load(namespace: "house-ptr-v1", key: cacheKey, as: PTRParseResult.self)?.value
+        }).value {
+            transactions = cached.transactions
+            recognizedText = cached.recognizedText
             isLoading = false
             return
         }
@@ -480,6 +495,7 @@ struct HousePTRDetailView: View {
             let result = try await Task.detached(priority: .userInitiated) {
                 try PTRDocumentParser.parse(data)
             }.value
+            DiskCache.save(namespace: "house-ptr-v1", key: cacheKey, value: result)
             transactions = result.transactions
             recognizedText = result.recognizedText
         } catch PTRDocumentError.tooManyPages {

@@ -27,11 +27,19 @@ nonisolated struct PortfolioLedger: Sendable {
         let flow: Double
     }
 
-    static var calendar: Calendar {
+    static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/New_York")!
         return calendar
-    }
+    }()
+
+    private static let isoLock = NSLock()
+    private nonisolated(unsafe) static let isoFormatter = ISO8601DateFormatter()
+    private nonisolated(unsafe) static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions.insert(.withFractionalSeconds)
+        return f
+    }()
 
     static func day(_ value: String) -> Date? {
         let parts = value.prefix(10).split(separator: "-").compactMap { Int($0) }
@@ -42,11 +50,10 @@ nonisolated struct PortfolioLedger: Sendable {
     static func transactionDay(_ record: PlaidClient.Transactions.Transaction) -> Date? {
         guard let timestamp = record.transactionDatetime else { return day(record.date) }
         if timestamp.contains("T00:00:00") { return day(timestamp) }
-        let formatter = ISO8601DateFormatter()
-        if let parsed = formatter.date(from: timestamp) { return calendar.startOfDay(for: parsed) }
-        formatter.formatOptions.insert(.withFractionalSeconds)
-        if let parsed = formatter.date(from: timestamp) { return calendar.startOfDay(for: parsed) }
-        return nil
+        isoLock.lock()
+        let parsed = isoFormatter.date(from: timestamp) ?? isoFractionalFormatter.date(from: timestamp)
+        isoLock.unlock()
+        return parsed.map { calendar.startOfDay(for: $0) }
     }
 
     static func start(for range: ChartRange, at end: Date) -> Date {

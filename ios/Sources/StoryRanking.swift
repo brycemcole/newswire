@@ -55,7 +55,7 @@ nonisolated enum StoryRanking {
             guard isRoutine(story) else { return true }
             let text = "\(story.title)\n\(story.summary)"
             let searchable = " \(normalized(text)) "
-            let tickers = Set((story.tickers + TickerScanner.symbols(in: text)).map { $0.uppercased() })
+            let tickers = Set((story.tickers + story.textSymbols).map { $0.uppercased() })
             return !tickers.isDisjoint(with: interests) || names.contains { searchable.contains($0.1) }
         } : stories
         let words = stories.map(keywords)
@@ -66,10 +66,12 @@ nonisolated enum StoryRanking {
             return index
         }
         for a in stories.indices where words[a].count >= 3 {
+            let countA = words[a].count
             for b in stories.indices where b > a && words[b].count >= 3 {
                 let shared = words[a].intersection(words[b]).count
-                let union = words[a].union(words[b]).count
-                if shared >= 3 && Double(shared) / Double(union) >= 0.3 { cluster[root(b)] = root(a) }
+                guard shared >= 3 else { continue }
+                let union = countA + words[b].count - shared
+                if Double(shared) / Double(union) >= 0.3 { cluster[root(b)] = root(a) }
             }
         }
         let groups = Dictionary(grouping: stories.indices, by: root)
@@ -79,7 +81,7 @@ nonisolated enum StoryRanking {
             let hours = max(now.timeIntervalSince(story.publishedAt), 0) / 3600
             let freshness = pow(0.5, hours / 8)
             let text = "\(story.title)\n\(story.summary)"
-            var tickers = Set((story.tickers + TickerScanner.symbols(in: text)).map { $0.uppercased() })
+            var tickers = Set((story.tickers + story.textSymbols).map { $0.uppercased() })
             let searchable = " \(normalized(text)) "
             for (symbol, name) in names where searchable.contains(name) { tickers.insert(symbol) }
             let held = !tickers.isDisjoint(with: holdings)
@@ -127,13 +129,23 @@ nonisolated enum StoryRanking {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
     }
 
+    private static let payoutChangePattern = try! NSRegularExpression(
+        pattern: #"\b(cuts?|cutting|suspend\w*|slash\w*|halt\w*|scrap\w*|eliminat\w*|rais\w*|hik\w*|increas\w*|reduc\w*|special)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let routineHeadlinePattern = try! NSRegularExpression(
+        pattern: #"\b(declares? .{0,60}dividend|ex.dividend|dividend reminder|dividend picks|dividend stocks|what(?:'s| is) next for .{0,50}stock|stocks? to buy|should you buy)\b"#,
+        options: [.caseInsensitive]
+    )
+
     private static func isRoutine(_ story: Story) -> Bool {
         if story.tags.contains("systemic-event") || story.tags.contains("material-company-event") { return false }
         if story.tags.contains("routine-company-update") || story.tags.contains("feature") { return true }
-        let title = story.title.lowercased()
+        let title = story.title
+        let range = NSRange(title.startIndex..., in: title)
         // Older headlines predate significance tags. A payout change must not be treated as a routine declaration.
-        if title.range(of: #"\b(cuts?|cutting|suspend\w*|slash\w*|halt\w*|scrap\w*|eliminat\w*|rais\w*|hik\w*|increas\w*|reduc\w*|special)\b"#, options: .regularExpression) != nil { return false }
-        return title.range(of: #"\b(declares? .{0,60}dividend|ex.dividend|dividend reminder|dividend picks|dividend stocks|what(?:'s| is) next for .{0,50}stock|stocks? to buy|should you buy)\b"#, options: .regularExpression) != nil
+        if payoutChangePattern.firstMatch(in: title, range: range) != nil { return false }
+        return routineHeadlinePattern.firstMatch(in: title, range: range) != nil
     }
 
     private static func keywords(_ story: Story) -> Set<String> {

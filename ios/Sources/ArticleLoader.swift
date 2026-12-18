@@ -19,12 +19,17 @@ nonisolated enum ArticleQuality {
 }
 
 nonisolated enum ArticleLoader {
+    /// Races direct extraction against the server extractor (hedged by `hedgeMs` on normal sites so fast
+    /// direct fetches never hit the server, or immediately in parallel on JS-heavy `rendersFirst` sites).
+    /// Hidden browser rendering is only used when `render` is true (e.g. explicit reload).
     static func load(
         render: Bool,
         rendersFirst: Bool,
-        fetch: @Sendable (Bool) async -> ArticleExtractor.Result?,
-        rendered: @Sendable () async -> ArticlePage?,
-        extracted: @Sendable () async -> ArticlePage? = { nil }
+        hedgeMs: Int = 350,
+        fetch: @escaping @Sendable (Bool) async -> ArticleExtractor.Result?,
+        rendered: @escaping @Sendable () async -> ArticlePage?,
+        extracted: @escaping @Sendable () async -> ArticlePage? = { nil },
+        onPartial: (@Sendable (ArticlePage) async -> Void)? = nil
     ) async -> ArticlePage? {
         var best: ArticlePage?
         func consider(_ candidate: ArticlePage?) {
@@ -36,43 +41,84 @@ nonisolated enum ArticleLoader {
                 candidate.image = image
                 candidate.video = video
                 best = candidate
-            } else {
-                if var previous = best {
-                    previous.image = previous.image ?? image
-                    previous.video = previous.video ?? video
-                    best = previous
-                }
+            } else if var previous = best {
+                previous.image = previous.image ?? image
+                previous.video = previous.video ?? video
+                best = previous
             }
         }
-        let initial = await fetch(false)
+
+        // Phase 1: Hedged/parallel race between direct HTML fetch and server Defuddle extraction.
+        let delayMs = rendersFirst ? 0 : max(0, hedgeMs)
+        let raced: (best: ArticlePage?, direct: ArticleExtractor.Result?, usable: Bool) = await withTaskGroup(of: (isDirect: Bool, direct: ArticleExtractor.Result?, page: ArticlePage?).self) { group in
+            group.addTask {
+                let initial = await fetch(false)
+                guard !Task.isCancelled else { return (true, nil, nil) }
+                let page: ArticlePage? = if let initial, !rendersFirst || initial.targeted { ArticlePage(initial) } else { nil }
+                return (true, initial, page)
+            }
+            group.addTask {
+                if delayMs > 0 {
+                    do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return (false, nil, nil) }
+                }
+                guard !Task.isCancelled else { return (false, nil, nil) }
+                return (false, nil, await extracted())
+            }
+
+            var localBest: ArticlePage?
+            var localDirect: ArticleExtractor.Result?
+            for await (isDirect, directResult, candidate) in group {
+                if isDirect { localDirect = directResult }
+                if var cand = candidate {
+                    let image = cand.image ?? localBest?.image
+                    let video = cand.video ?? localBest?.video
+                    let quality = ArticleQuality.assess(cand.text)
+                    if quality == .usable {
+                        cand.image = image
+                        cand.video = video
+                        cand.validated = true
+                        group.cancelAll()
+                        return (cand, localDirect, true)
+                    }
+                    if quality == .invalid { cand.text = "" }
+                    if cand.text.count > (localBest?.text.count ?? 0) || localBest == nil {
+                        cand.image = image
+                        cand.video = video
+                        localBest = cand
+                        if let onPartial, !cand.text.isEmpty { await onPartial(cand) }
+                    } else if var prev = localBest {
+                        prev.image = prev.image ?? image
+                        prev.video = prev.video ?? video
+                        localBest = prev
+                    }
+                }
+                // If direct fetch finished before the hedge timer expired with no usable content,
+                // don't wait for the hedge sleep—cancel the sleeping server task and start it immediately.
+                if isDirect && delayMs > 0 {
+                    // The server task is still running/sleeping; let it finish naturally (at most `delayMs`).
+                }
+            }
+            return (localBest, localDirect, false)
+        }
+
         guard !Task.isCancelled else { return nil }
-        if let initial, !rendersFirst || initial.targeted { consider(ArticlePage(initial)) }
-        if let initial, initial.complete, (!rendersFirst || initial.targeted),
-           ArticleQuality.assess(initial.text) == .usable {
+        consider(raced.best)
+        if raced.usable {
             best?.validated = true
             return best
         }
-        // The server's extractor is cheaper than a hidden web view, so it goes first except on sites
-        // whose article only exists after rendering; those get it as the last attempt.
-        if !rendersFirst || !render {
-            let server = await extracted()
-            guard !Task.isCancelled else { return nil }
-            if var server, ArticleQuality.assess(server.text) == .usable {
-                server.image = server.image ?? best?.image
-                server.video = best?.video
-                server.validated = true
-                return server
-            }
-            consider(server)
-        }
+
         guard render else { return best }
+
+        // Phase 2: Optional hidden WKWebView fallback (used for explicit reload or callers that request rendering).
         let browserPage = await rendered()
         if let browserPage, ArticleQuality.assess(browserPage.text) != .invalid,
-           initial?.complete != true, initial?.targeted != true {
+           raced.direct?.complete != true, raced.direct?.targeted != true {
             best?.text = ""
         }
         consider(browserPage)
         guard !Task.isCancelled else { return nil }
+
         if ArticleQuality.assess(best?.text ?? "") != .usable {
             let retry = await fetch(true)
             guard !Task.isCancelled else { return nil }
@@ -81,11 +127,7 @@ nonisolated enum ArticleLoader {
                 consider(ArticlePage(retry))
             }
         }
-        if rendersFirst, ArticleQuality.assess(best?.text ?? "") != .usable {
-            consider(await extracted())
-            guard !Task.isCancelled else { return nil }
-        }
-        // Short news briefs remain readable after the bounded recovery attempts.
+
         if !(best?.text.isEmpty ?? true) { best?.validated = true }
         return best
     }

@@ -201,7 +201,7 @@ nonisolated struct NewswireAPI: Sendable {
         var components = URLComponents(url: baseURL.appending(path: "v1/extract"), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "url", value: article.absoluteString)]
         guard let url = components?.url else { throw WireError.configuration }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else { throw WireError.status(response.statusCode) }
@@ -331,9 +331,11 @@ nonisolated enum DiskCache {
         let entry = Entry(fetchedAt: date, payload: payload)
         memory.setObject(Box(entry), forKey: memoryKey(namespace: namespace, key: key), cost: payload.count)
         let url = fileURL(namespace: namespace, key: key)
-        guard let encoded = try? JSONEncoder().encode(entry) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? encoded.write(to: url, options: .atomic)
+        Task.detached(priority: .utility) {
+            guard let encoded = try? JSONEncoder().encode(entry) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? encoded.write(to: url, options: .atomic)
+        }
     }
 
     static func load<T: Decodable>(namespace: String, key: String, as type: T.Type, decoder: JSONDecoder = JSONDecoder()) -> (value: T, fetchedAt: Date)? {
