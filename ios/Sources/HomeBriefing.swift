@@ -464,6 +464,8 @@ struct PositionMoversCard: View {
         var valueEstimated = false
         /// An estimated contract's move since its last trade, in dollars, when it hasn't traded today.
         var estimatedMove: Double? = nil
+        /// True when `dollars` / `percent` include an estimate (proxy ETF, local baseline, or modeled option value).
+        var dayEstimated = false
     }
 
     /// The contract's move in the current regular session, per share. Before the open, or until the contract trades,
@@ -474,11 +476,23 @@ struct PositionMoversCard: View {
         return change
     }
 
-    static func rows(positions: [Position], quotes: [String: MarketQuote], options: [String: OptionQuote], now: Date) -> [Row] {
-        var stocks: [String: (quantity: Double, value: Double?, proxy: String?)] = [:]
+    static func rows(positions: [Position], quotes: [String: MarketQuote], options: [String: OptionQuote], now: Date, snapshot: PortfolioSnapshot? = nil) -> [Row] {
+        struct StockAccumulator {
+            var quantity = 0.0
+            var value: Double?
+            var hasValue = false
+            var proxy: String?
+            var dollars = 0.0
+            var base = 0.0
+            var anyBasis = false
+            var allHaveDollars = true
+            var anyEstimated = false
+        }
+        var stocks: [String: StockAccumulator] = [:]
         var result: [Row] = []
         for position in positions {
             let symbol = HomeSymbols.normalize(position.symbol)
+            let basis = snapshot.flatMap { IntradayPositionBasis.resolve(for: position, in: $0, now: now) }
             if let option = position.option {
                 guard option.daysLeft >= 0 else { continue }
                 let multiplier = 100 * option.contracts
@@ -498,26 +512,96 @@ struct PositionMoversCard: View {
                 parts.append("\(option.daysLeft) DTE")
                 let previous = contract.map { $0.last - (move ?? 0) }
                 let gain = value.flatMap { value in position.costBasis.map { value - $0 } } ?? position.gain
+                var rowDollars = move.map { $0 * multiplier }
+                var rowPercent = move.flatMap { move in previous.flatMap { $0 > 0 ? move / $0 * 100 : nil } }
+                var dayEstimated = false
                 // Without a trade today, the contract's move is modelled from the underlying's move since its last close, so it
                 // covers today only (a last trade can be days old) and has the right sign for a put.
-                let todayEstimate: Double? = move != nil ? nil : {
+                var todayEstimate: Double? = move != nil ? nil : {
                     guard let contract, let underlying, underlying.price - underlying.dayChange > 0,
                           let model = OptionEstimate(quote: contract, option: option) else { return nil }
                     let delta = (model.perShare(at: underlying.price) - model.perShare(at: underlying.price - underlying.dayChange)) * multiplier
                     return delta.isFinite ? delta : nil
                 }()
+                if let basis {
+                    // Units opened today are measured from entry cost rather than yesterday's contract close.
+                    if abs(basis.priorQuantity) <= 1e-9 {
+                        rowDollars = value.map { $0 - basis.todayCost }
+                        rowPercent = rowDollars.flatMap { basis.todayCost != 0 ? $0 / abs(basis.todayCost) * 100 : nil }
+                        dayEstimated = basis.estimated || estimated != nil || contract?.liveMarket != true
+                        todayEstimate = nil
+                    } else if let value, option.contracts != 0 {
+                        let todayLotMove = value * (basis.todayQuantity / option.contracts) - basis.todayCost
+                        if let move {
+                            let priorMove = move * 100 * basis.priorQuantity
+                            let total = priorMove + todayLotMove
+                            rowDollars = total.isFinite ? total : nil
+                            let prevClose = contract.map { $0.last - move }
+                            let base = prevClose.map { abs(basis.priorQuantity * 100 * $0) + abs(basis.todayCost) }
+                            rowPercent = base.flatMap { $0 > 0 && total.isFinite ? total / $0 * 100 : nil }
+                            dayEstimated = basis.estimated || estimated != nil
+                            todayEstimate = nil
+                        } else if let contract, let underlying, underlying.price - underlying.dayChange > 0,
+                                  let model = OptionEstimate(quote: contract, option: option) {
+                            let priorEstimate = (model.perShare(at: underlying.price) - model.perShare(at: underlying.price - underlying.dayChange)) * 100 * basis.priorQuantity
+                            let total = priorEstimate + todayLotMove
+                            todayEstimate = total.isFinite ? total : nil
+                            rowDollars = nil
+                            rowPercent = nil
+                        } else {
+                            rowDollars = nil
+                            rowPercent = nil
+                            todayEstimate = nil
+                        }
+                    } else {
+                        rowDollars = nil
+                        rowPercent = nil
+                        todayEstimate = nil
+                    }
+                }
                 let fallback: (String, String, Double?)? = todayEstimate.map { ("≈" + HomeFormat.dollars($0), "today", $0) }
                     ?? gain.map { ((estimated == nil ? "" : "≈") + HomeFormat.dollars($0), "total", $0) }
                 result.append(Row(id: position.id, symbol: symbol, title: "\(HomeFormat.display(symbol)) \(option.title)",
-                                  detail: parts.joined(separator: " · "), dollars: move.map { $0 * multiplier },
-                                  percent: move.flatMap { move in previous.flatMap { $0 > 0 ? move / $0 * 100 : nil } },
+                                  detail: parts.joined(separator: " · "), dollars: rowDollars,
+                                  percent: rowPercent,
                                   value: value, fallback: fallback, urgent: option.daysLeft <= 7, valueEstimated: estimated != nil,
-                                  estimatedMove: todayEstimate))
+                                  estimatedMove: todayEstimate, dayEstimated: dayEstimated))
             } else {
-                let lots = stocks[symbol]
-                stocks[symbol] = (quantity: (lots?.quantity ?? 0) + position.quantity,
-                                  value: lots == nil ? position.value : lots!.value.flatMap { total in position.value.map { total + $0 } },
-                                  proxy: position.proxySymbol)
+                var acc = stocks[symbol] ?? StockAccumulator()
+                acc.quantity += position.quantity
+                acc.value = !acc.hasValue ? position.value : acc.value.flatMap { total in position.value.map { total + $0 } }
+                acc.hasValue = true
+                acc.proxy = acc.proxy ?? position.proxySymbol
+                if let proxy = position.proxySymbol {
+                    let quote = quotes[proxy]
+                    if let basis, abs(basis.priorQuantity) <= 1e-9, let value = position.value {
+                        acc.dollars += value - basis.todayCost
+                        acc.base += abs(basis.todayCost)
+                        acc.anyBasis = true
+                        acc.anyEstimated = acc.anyEstimated || basis.estimated
+                    } else if let quote, let value = position.value {
+                        let move = value * quote.dayChangePercent / 100
+                        acc.dollars += move
+                        acc.base += abs(value)
+                        acc.anyEstimated = true
+                    } else {
+                        acc.allHaveDollars = false
+                    }
+                } else if let quote = quotes[symbol] {
+                    let prevClose = quote.price - quote.dayChange
+                    if let basis {
+                        acc.dollars += basis.priorQuantity * quote.dayChange + basis.todayQuantity * quote.price - basis.todayCost
+                        acc.base += abs(basis.priorQuantity * prevClose) + abs(basis.todayCost)
+                        acc.anyBasis = true
+                        acc.anyEstimated = acc.anyEstimated || basis.estimated
+                    } else {
+                        acc.dollars += quote.dayChange * position.quantity
+                        acc.base += abs(position.quantity * prevClose)
+                    }
+                } else {
+                    acc.allHaveDollars = false
+                }
+                stocks[symbol] = acc
             }
         }
         for (symbol, holding) in stocks {
@@ -526,9 +610,14 @@ struct PositionMoversCard: View {
                 // The fund's own price differs from the ETF's, so only the ETF's percentage move applies to the synced value.
                 let quote = quotes[proxy]
                 let detail = [shares, holding.value.map(HomeFormat.whole), "tracks \(proxy)"].compactMap { $0 }.joined(separator: " · ")
+                let dollars = holding.allHaveDollars ? holding.dollars : nil
+                let percent = holding.anyBasis
+                    ? (holding.allHaveDollars && holding.base > 0 ? holding.dollars / holding.base * 100 : nil)
+                    : quote?.dayChangePercent
                 result.append(Row(id: symbol, symbol: proxy, title: HomeFormat.display(symbol), detail: detail,
-                                  dollars: quote.flatMap { quote in holding.value.map { $0 * quote.dayChangePercent / 100 } },
-                                  percent: quote?.dayChangePercent, value: holding.value, urgent: false, proxy: proxy))
+                                  dollars: dollars,
+                                  percent: percent, value: holding.value, urgent: false, proxy: proxy,
+                                  dayEstimated: holding.anyEstimated))
                 continue
             }
             let quote = quotes[symbol]
@@ -536,8 +625,12 @@ struct PositionMoversCard: View {
             let detail = [[shares, value.map(HomeFormat.whole)].compactMap { $0 }.joined(separator: " · "),
                           quote?.earnings.flatMap { earningsNote($0, now: now) }]
                 .compactMap { $0 }.joined(separator: " · ")
+            let dollars = holding.allHaveDollars ? holding.dollars : nil
+            let percent = holding.anyBasis
+                ? (holding.allHaveDollars && holding.base > 0 ? holding.dollars / holding.base * 100 : nil)
+                : quote?.dayChangePercent
             result.append(Row(id: symbol, symbol: symbol, title: HomeFormat.display(symbol), detail: detail,
-                              dollars: quote.map { $0.dayChange * holding.quantity }, percent: quote?.dayChangePercent, value: value, urgent: false))
+                              dollars: dollars, percent: percent, value: value, urgent: false, dayEstimated: holding.anyEstimated))
         }
         return result.sorted { a, b in
             if a.urgent != b.urgent { return a.urgent }
@@ -547,7 +640,7 @@ struct PositionMoversCard: View {
 
     private var rows: [Row] {
         _ = portfolio.snapshot.updated
-        return Self.rows(positions: HomeSymbols.positions, quotes: board.quotes, options: held.quotes, now: .now)
+        return Self.rows(positions: HomeSymbols.positions, quotes: board.quotes, options: held.quotes, now: .now, snapshot: portfolio.snapshot)
     }
 
     private static func earningsNote(_ date: Date, now: Date) -> String? {
@@ -613,7 +706,7 @@ struct PositionMoversCard: View {
                 Text(row.detail).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 Spacer(minLength: 6)
                 if let dollars = row.dollars {
-                    Text((row.proxy == nil ? "" : "≈") + HomeFormat.dollars(dollars)).font(.system(.subheadline, design: .rounded, weight: .semibold))
+                    Text((row.proxy == nil && !row.dayEstimated ? "" : "≈") + HomeFormat.dollars(dollars)).font(.system(.subheadline, design: .rounded, weight: .semibold))
                         .foregroundStyle(HomeFormat.tint(dollars)).layoutPriority(2)
                     if let percent = row.percent {
                         Text(HomeFormat.percent(percent)).font(.caption2).foregroundStyle(.secondary).layoutPriority(1)

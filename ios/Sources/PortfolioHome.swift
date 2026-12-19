@@ -44,7 +44,7 @@ struct PortfolioHome: View {
             let detail = row.detail.components(separatedBy: " · ").filter { $0 != valueText && $0 != valueText.map({ "≈" + $0 }) }.joined(separator: " · ")
             return HoldingLine(id: row.id, symbol: row.symbol, title: row.title, detail: detail, value: row.value,
                                dayDollars: row.dollars, dayPercent: row.percent, fallback: row.fallback?.text, fallbackTint: row.fallback?.tint,
-                               isOption: isOption, urgent: row.urgent, estimated: row.proxy != nil, valueEstimated: row.valueEstimated,
+                               isOption: isOption, urgent: row.urgent, estimated: row.proxy != nil || row.dayEstimated, valueEstimated: row.valueEstimated,
                                estimatedMove: row.estimatedMove)
         }
     }
@@ -64,7 +64,7 @@ struct PortfolioHome: View {
     }
 
     private func liveAdjustment(_ positions: [Position]) -> Double {
-        LiveDayChange.adjustment(PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now), positions: positions)
+        LiveDayChange.adjustment(PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now, snapshot: store.snapshot), positions: positions)
     }
 
     // MARK: Body
@@ -76,11 +76,11 @@ struct PortfolioHome: View {
         let scopeSnapshot = overviewSnapshot(in: currentAccounts)
         let computedRows: [PositionMoversCard.Row] = sample ? [] : {
             _ = store.snapshot.updated
-            return PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now)
+            return PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: .now, snapshot: scopeSnapshot)
         }()
         let allRows: [PositionMoversCard.Row] = sample ? [] : (account == nil
             ? computedRows
-            : PositionMoversCard.rows(positions: store.snapshot.positions, quotes: board.quotes, options: held.quotes, now: .now))
+            : PositionMoversCard.rows(positions: store.snapshot.positions, quotes: board.quotes, options: held.quotes, now: .now, snapshot: store.snapshot))
         let allLiveAdjustment: Double = sample ? 0 : LiveDayChange.adjustment(allRows, positions: store.snapshot.positions)
         let today = sample ? nil : liveToday(snapshot: scopeSnapshot, rows: computedRows)
         let lines = sample ? SamplePortfolio.lines(account: sampleAccount) : self.lines(from: computedRows, positions: positions)

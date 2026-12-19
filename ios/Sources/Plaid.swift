@@ -193,6 +193,8 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
     var itemSyncedAt: [String: Date]?
     // Brokerages whose most recent refresh failed; their values are retained from the last success.
     var failedItemIDs: [String]?
+    // Per-brokerage opening positions for the current trading session, used to detect intraday buys before transactions post.
+    var sessionBaselines: [String: ItemSessionBaseline]?
 
     var itemIDs: Set<String> {
         Set(positions.map(\.itemID)).union(accountBalances?.map(\.itemID) ?? []).union(cashByItem.keys)
@@ -210,7 +212,8 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
                           updated: syncedAt(item: item), costMethodVersion: costMethodVersion,
                           accountBalances: accountBalances?.filter { $0.itemID == item }, histories: histories?.filter { $0.itemID == item },
                           balanceHistory: balanceHistory, itemSyncedAt: itemSyncedAt?.filter { $0.key == item },
-                          failedItemIDs: failedItemIDs?.filter { $0 == item })
+                          failedItemIDs: failedItemIDs?.filter { $0 == item },
+                          sessionBaselines: sessionBaselines?.filter { $0.key == item })
     }
     func isStale(_ item: String) -> Bool {
         failedItemIDs?.contains(item) == true || itemSyncedAt?[item] == nil
@@ -293,10 +296,11 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
                 < ($1.symbol, $1.option == nil ? 0 : 1, $1.option?.expiration ?? .distantPast, $1.option?.strike ?? 0)
         }
         let balanceHistory = PortfolioBalanceHistory.recording(fresh, at: syncedAt, previous: previous.balanceHistory ?? [])
+        let sessionBaselines = IntradayPositionBasis.updatedBaselines(previous: previous, outcomes: outcomes, syncedAt: syncedAt)
         return PortfolioSnapshot(positions: sorted, cashByItem: cash,
                                  updated: failed.count == outcomes.count ? previous.updated : syncedAt,
                                  costMethodVersion: 2, accountBalances: balances, histories: histories, balanceHistory: balanceHistory,
-                                 itemSyncedAt: itemSyncedAt, failedItemIDs: failed.sorted())
+                                 itemSyncedAt: itemSyncedAt, failedItemIDs: failed.sorted(), sessionBaselines: sessionBaselines)
     }
 }
 
@@ -752,6 +756,7 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
         snapshot.histories?.removeAll { $0.itemID == item.id }
         snapshot.itemSyncedAt?[item.id] = nil
         snapshot.failedItemIDs?.removeAll { $0 == item.id }
+        snapshot.sessionBaselines?[item.id] = nil
         snapshot.balanceHistory = snapshot.balanceHistory?.compactMap { sample in
             var sample = sample
             sample.balances.removeAll { $0.itemID == item.id }

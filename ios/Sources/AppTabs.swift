@@ -110,7 +110,6 @@ enum AppTab: Hashable { case today, portfolio, search }
 
 struct AppTabs: View {
     @State private var navigator = AppNavigator.shared
-    // Cancel restores the previous tab. Rejecting that selection reactivates Search.
     private var selection: Binding<AppTab> { Binding(get: { navigator.tab }, set: { navigator.select($0) }) }
 
     var body: some View {
@@ -125,8 +124,9 @@ struct AppTabs: View {
                 MarketSearchTab().environment(\.askTab, .search)
             }
         }
-        // Search-tab activation is what puts Search in its own button at the trailing end of the tab bar.
-        .tabViewSearchActivation(.searchTabSelection)
+        // Keep automaticallyActivatesSearch off so closing search stays on Markets instead of restoring
+        // the previous tab, while prominentTabIdentifier keeps the bottom search field bar on Markets.
+        .background { ProminentSearchTabBridge().frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true) }
         .environment(navigator)
         .environment(\.marketSearchTab, true)
         .onOpenURL { navigator.open(url: $0) }
@@ -153,6 +153,55 @@ struct AppTabs: View {
     /// The tab bar fills symbols by default; outlines match the Search tab's glyph and read like the system apps.
     private func outlined(_ title: String, _ symbol: String) -> some View {
         Label(title, systemImage: symbol).environment(\.symbolVariants, .none)
+    }
+}
+
+private struct ProminentSearchTabBridge: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.configure()
+    }
+
+    final class Controller: UIViewController {
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            configure()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            configure()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            configure()
+        }
+
+        func configure() {
+            guard #available(iOS 27.0, *) else { return }
+            let resolved = tabBarController
+                ?? Self.findTabBarController(in: parent)
+                ?? Self.findTabBarController(in: viewIfLoaded?.window?.rootViewController)
+            guard let tbc = resolved,
+                  let searchTab = tbc.tabs.first(where: { $0 is UISearchTab }) as? UISearchTab
+            else { return }
+            if searchTab.automaticallyActivatesSearch {
+                searchTab.automaticallyActivatesSearch = false
+            }
+            if tbc.prominentTabIdentifier != searchTab.identifier {
+                tbc.setProminentTabIdentifier(searchTab.identifier, animated: false)
+            }
+        }
+
+        private static func findTabBarController(in root: UIViewController?) -> UITabBarController? {
+            guard let root else { return nil }
+            if let tbc = root as? UITabBarController { return tbc }
+            for child in root.children {
+                if let found = findTabBarController(in: child) { return found }
+            }
+            return nil
+        }
     }
 }
 
