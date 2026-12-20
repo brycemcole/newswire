@@ -91,8 +91,9 @@ final class VideoPlayback: NSObject, AVPlayerViewControllerDelegate {
         player.play()
         if let artwork {
             Task {
-                guard let (data, _) = try? await URLSession.shared.data(from: artwork), let image = UIImage(data: data),
-                      let jpeg = image.jpegData(compressionQuality: 0.8), self.url == url else { return }
+                guard let image = await ThumbnailLoader.shared.image(artwork, size: ThumbnailLoader.small) else { return }
+                let jpeg = await Task.detached(priority: .utility) { image.jpegData(compressionQuality: 0.8) }.value
+                guard let jpeg, self.url == url else { return }
                 let art = AVMutableMetadataItem()
                 art.identifier = .commonIdentifierArtwork
                 art.value = jpeg as NSData

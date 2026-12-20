@@ -3,8 +3,8 @@
   "min_confidence": 0.7,
   "max_x_per_run": 1,
   "max_x_per_hour": 2,
-  "preferred_publishers": ["Financial Times", "Bloomberg", "Semafor", "Reuters", "CNBC", "MarketWatch", "Yahoo Finance", "Federal Reserve", "Bureau of Economic Analysis", "European Central Bank", "EIA"],
-  "fallback_publishers": ["Financial Times", "Bloomberg", "Semafor", "Reuters", "Associated Press", "AP News", "CNBC", "MarketWatch", "Yahoo Finance", "New York Times", "Seeking Alpha", "Federal Reserve", "Bureau of Economic Analysis", "European Central Bank", "EIA"],
+  "preferred_publishers": ["Financial Times", "Bloomberg", "Semafor", "Reuters", "Wall Street Journal", "Associated Press", "AP News", "CNBC", "MarketWatch", "Federal Reserve", "Bureau of Economic Analysis", "European Central Bank", "EIA", "SEC"],
+  "fallback_publishers": ["Financial Times", "Bloomberg", "Semafor", "Reuters", "Wall Street Journal", "Associated Press", "AP News", "CNBC", "MarketWatch", "New York Times", "Axios", "Federal Reserve", "Bureau of Economic Analysis", "European Central Bank", "EIA", "SEC"],
   "fallback_max_per_run": 6,
   "fallback_max_age_minutes": 180,
   "feeds": [
@@ -19,36 +19,42 @@
     { "name": "CBS News", "url": "https://www.cbsnews.com/latest/rss/main" },
     { "name": "ABC News", "url": "https://abcnews.go.com/abcnews/topstories" },
     { "name": "PBS NewsHour", "url": "https://www.pbs.org/newshour/feeds/rss/headlines" },
-    { "name": "CNBC", "url": "https://www.cnbc.com/id/100003114/device/rss/rss.html" },
-    { "name": "CNBC", "url": "https://www.cnbc.com/id/10000664/device/rss/rss.html" },
-    { "name": "CNBC", "url": "https://www.cnbc.com/id/20910258/device/rss/rss.html" },
-    { "name": "CNBC", "url": "https://www.cnbc.com/id/10001147/device/rss/rss.html" },
-    { "name": "CNBC", "url": "https://www.cnbc.com/id/19854910/device/rss/rss.html" },
+    { "name": "CNBC", "url": "https://www.cnbc.com/id/100003114/device/rss/rss.html", "tier": "fast" },
+    { "name": "CNBC", "url": "https://www.cnbc.com/id/10000664/device/rss/rss.html", "tier": "fast" },
+    { "name": "CNBC", "url": "https://www.cnbc.com/id/20910258/device/rss/rss.html", "tier": "fast" },
+    { "name": "CNBC", "url": "https://www.cnbc.com/id/10001147/device/rss/rss.html", "tier": "fast" },
+    { "name": "CNBC", "url": "https://www.cnbc.com/id/19854910/device/rss/rss.html", "tier": "fast" },
     { "name": "Yahoo Finance", "url": "https://finance.yahoo.com/rss/headline?s=SPY,QQQ,DIA,IWM,AAPL,MSFT,NVDA,GOOG,AMZN,META,TSLA,JPM,XOM", "window_minutes": 120 },
     { "name": "Yahoo Finance", "url": "https://news.google.com/rss/search?q=site:finance.yahoo.com+when:2h&hl=en-US&gl=US&ceid=US:en", "window_minutes": 120 },
-    { "name": "MarketWatch", "url": "https://feeds.content.dowjones.io/public/rss/mw_topstories", "window_minutes": 120 },
+    { "name": "MarketWatch", "url": "https://feeds.content.dowjones.io/public/rss/mw_topstories", "window_minutes": 120, "tier": "fast" },
     { "name": "New York Times", "url": "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml" },
     { "name": "New York Times", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml" },
     { "name": "New York Times", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Economy.xml" },
     { "name": "New York Times", "url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml" },
     { "name": "New York Times", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Politics.xml" },
-    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/markets/news.rss", "window_minutes": 1440 },
-    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/economics/news.rss", "window_minutes": 1440 },
-    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/politics/news.rss", "window_minutes": 1440 },
-    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/technology/news.rss", "window_minutes": 1440 },
+    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/markets/news.rss", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/economics/news.rss", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/politics/news.rss", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Bloomberg", "url": "https://feeds.bloomberg.com/technology/news.rss", "window_minutes": 1440, "tier": "fast" },
     { "name": "BBC", "url": "https://feeds.bbci.co.uk/news/business/rss.xml" },
-    { "name": "Seeking Alpha", "url": "https://seekingalpha.com/market_currents.xml" },
-    { "name": "Financial Times", "url": "https://www.ft.com/rss/home", "window_minutes": 1440 },
-    { "name": "Financial Times", "url": "https://www.ft.com/markets?format=rss", "window_minutes": 1440 },
+    { "name": "Wall Street Journal", "url": "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Wall Street Journal", "url": "https://feeds.content.dowjones.io/public/rss/WSJcomUSBusiness", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Wall Street Journal", "url": "https://feeds.content.dowjones.io/public/rss/socialeconomyfeed", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Wall Street Journal", "url": "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", "window_minutes": 1440 },
+    { "name": "Wall Street Journal", "url": "https://feeds.content.dowjones.io/public/rss/RSSWSJD", "window_minutes": 1440 },
+    { "name": "Financial Times", "url": "https://www.ft.com/rss/home", "window_minutes": 1440, "tier": "fast" },
+    { "name": "Financial Times", "url": "https://www.ft.com/markets?format=rss", "window_minutes": 1440, "tier": "fast" },
     { "name": "Financial Times", "url": "https://www.ft.com/companies?format=rss", "window_minutes": 1440 },
     { "name": "Financial Times", "url": "https://www.ft.com/global-economy?format=rss", "window_minutes": 1440 },
     { "name": "Semafor", "url": "https://www.semafor.com/rss.xml", "window_minutes": 1440 },
-    { "name": "Reuters", "url": "https://news.google.com/rss/search?q=site:reuters.com+when:1h&hl=en-US&gl=US&ceid=US:en" },
-    { "name": "Associated Press", "url": "https://news.google.com/rss/search?q=site:apnews.com+when:1h&hl=en-US&gl=US&ceid=US:en" },
-    { "name": "Federal Reserve", "url": "https://www.federalreserve.gov/feeds/press_all.xml", "window_minutes": 120 },
+    { "name": "Reuters", "url": "https://news.google.com/rss/search?q=site:reuters.com+when:1h&hl=en-US&gl=US&ceid=US:en", "tier": "fast" },
+    { "name": "Associated Press", "url": "https://news.google.com/rss/search?q=site:apnews.com+when:1h&hl=en-US&gl=US&ceid=US:en", "tier": "fast" },
+    { "name": "Axios", "url": "https://api.axios.com/feed/", "window_minutes": 240 },
+    { "name": "Federal Reserve", "url": "https://www.federalreserve.gov/feeds/press_all.xml", "window_minutes": 120, "tier": "fast" },
     { "name": "Federal Reserve", "url": "https://www.federalreserve.gov/feeds/speeches.xml", "window_minutes": 120 },
-    { "name": "Bureau of Economic Analysis", "url": "https://apps.bea.gov/rss/rss.xml", "window_minutes": 120 },
-    { "name": "European Central Bank", "url": "https://www.ecb.europa.eu/rss/press.html", "window_minutes": 120 },
+    { "name": "Bureau of Economic Analysis", "url": "https://apps.bea.gov/rss/rss.xml", "window_minutes": 120, "tier": "fast" },
+    { "name": "European Central Bank", "url": "https://www.ecb.europa.eu/rss/press.html", "window_minutes": 120, "tier": "fast" },
+    { "name": "SEC", "url": "https://www.sec.gov/news/pressreleases.rss", "window_minutes": 240, "tier": "fast" },
     { "name": "EIA", "url": "https://www.eia.gov/rss/todayinenergy.xml", "window_minutes": 240 },
     { "name": "gCaptain", "url": "https://gcaptain.com/feed/", "window_minutes": 120 },
     { "name": "FreightWaves", "url": "https://www.freightwaves.com/news/feed", "window_minutes": 120 },
@@ -71,11 +77,18 @@
   ],
   "topics": [
     {
+      "id": "major-breaking",
+      "label": "major breaking news",
+      "category": "markets",
+      "priority": "breaking",
+      "description": "Rare, major market, economic, corporate or financial-leadership shock: death/incapacitation of an iconic business leader or megacap CEO, exchange halt, systemic bank failure, or surprise sovereign default. Prefer over other topics. Not routine updates, earnings, analyst notes, crime, sports or entertainment."
+    },
+    {
       "id": "geopolitical-security",
       "label": "geopolitical and security developments",
       "category": "world",
       "priority": "normal",
-      "description": "A concrete international development with a material economic or market channel established by the reporting: sanctions changing trade or energy exports, disruption or reopening of strategic commercial shipping routes, damage to energy production, or a major war escalation or signed peace agreement with clearly identified economic or supply consequences. A stock-market reaction is not required, but routine battlefield updates, weapons deliveries, military flights or deployments, intelligence sharing, planned diplomatic meetings, official rhetoric and incremental Ukraine, Iran or Taiwan updates without that economic evidence are off-topic. Not historical explainers, generic geopolitical commentary or unsubstantiated rumors."
+      "description": "International event with a stated economic/market channel: trade/energy sanctions, commercial shipping disruption, energy infrastructure damage, or major war escalation/peace deal with clear supply or economic impact. Routine military/diplomatic updates, weapons deliveries, talks or rhetoric without economic evidence are off-topic."
     },
     {
       "id": "options-flow",
@@ -84,7 +97,7 @@
       "priority": "normal",
       "allow_analysis": true,
       "allow_x_analysis": true,
-      "description": "Reporting of specific observed options transactions or positioning with quantified evidence (contracts, premium, strikes, expiries or delta exposure), attributed to a named bank, analyst, exchange or data provider, or explicitly identified as the publisher's own data. Includes a social post relaying a named source's options-flow report. Prefer this topic over market-analysis for options-flow reporting. Trade observation dates or periods may differ from publication time; missing dates must not be inferred. Not generic bullish or bearish opinions, trade recommendations, promotional unusual-activity claims without attributed figures, options education or an options-chain snapshot alone. Call buying does not establish bullish intent, opening positions or trader identity; it may reflect spreads, hedging, closing trades or dealer activity."
+      "description": "Specific observed options trades/positioning with quantified figures (contracts, premium, strikes, expiries or delta) attributed to a named bank, analyst, exchange, data provider or publisher's own data. Prefer over market-analysis. Not generic opinions, trade ideas, unattributed unusual-activity claims or options-chain snapshots."
     },
     {
       "id": "market-analysis",
@@ -92,43 +105,43 @@
       "category": "markets",
       "priority": "normal",
       "allow_analysis": true,
-      "description": "Substantive, current financial reporting or analysis explaining today's stock, bond, currency, commodity or credit markets, sector rotations, a trading-session recap, institutional positioning, company fundamentals or valuation, or the economic implications of newly reported data. Must contain concrete market developments, figures, evidence or attributed analyst findings. Not generic stock picks, promotional investing content, evergreen personal-finance advice, speculative price predictions or an opinion without reported evidence."
+      "description": "Substantive current financial reporting/analysis on stocks, bonds, currencies, commodities, credit, sector moves, session recaps, positioning, company valuation or newly reported economic data, backed by figures or attributed findings. Not stock picks, personal-finance advice or unsupported opinion."
     },
-    {"id": "us-market-movers", "label": "US market movers", "category": "markets", "priority": "normal", "description": "News that moves or is likely to move US markets: a Fed decision or Fed official signaling policy, a major US economic data release, or a foreign event with a clear, direct channel into US stocks, Treasury yields, the dollar, or oil, such as a foreign central bank (Bank of Japan, ECB, Bank of England, PBOC) deciding or signaling a rate change, a sharp yen or yuan move, Japanese or Chinese selling or buying of US assets, an OPEC output decision, or a foreign crisis markets are reacting to. Not routine foreign data or commentary that only matters to that country's own economy."},
+    {"id": "us-market-movers", "label": "US market movers", "category": "markets", "priority": "normal", "description": "News likely to move US markets: Fed policy/signals, major US economic data, OPEC output, or foreign central bank (BOJ, ECB, BOE, PBOC), currency or crisis news with a direct channel into US stocks, yields, dollar or oil. Not purely local foreign news."},
     {
       "id": "company-outlook",
       "label": "company outlook and analyst actions",
       "category": "markets",
       "priority": "normal",
-      "description": "A notable public company raising, cutting, or reaffirming guidance, issuing a profit warning, announcing a buyback or dividend change, winning or losing a material contract, or experiencing a substantial share-price move with a reported concrete catalyst. Also a named analyst or bank upgrading or downgrading a stock, changing a price target, or releasing a new quantified forecast. Not generic stock picks, evergreen investing advice, or promotional articles."
+      "description": "Notable public company guidance change, profit warning, buyback/dividend change, material contract, or major share move with a concrete catalyst; or a named bank/analyst rating or price-target change. Not generic stock picks or promotional content."
     },
     {
       "id": "credit-and-banking",
       "label": "credit and banking",
       "category": "markets",
       "priority": "normal",
-      "description": "A concrete development in banking, lending, debt or credit markets: a material bond issuance or financing deal, default, bankruptcy or restructuring, credit-rating change, bank funding or liquidity issue, or newly reported changes in Treasury yields, mortgage rates, credit spreads or lending conditions. Not personal-finance advice or evergreen product comparisons."
+      "description": "Concrete banking, lending or credit development: material bond/financing deal, default, bankruptcy, restructuring, rating change, bank liquidity issue, or newly reported yield/mortgage/credit-spread shifts. Not personal-finance advice."
     },
     {
       "id": "tariffs",
       "label": "tariffs and trade",
       "category": "economy",
-      "priority": "urgent",
-      "description": "A government imposing, raising, cutting, or suspending tariffs, import duties, or export controls, or countries agreeing, signing, or breaking off a trade deal. Not a single small business's experience of tariffs."
+      "priority": "normal",
+      "description": "Government imposing, changing or suspending tariffs, duties or export controls, or countries signing/breaking trade deals. Not one small business's tariff experience."
     },
     {
       "id": "midterms-2026",
       "label": "2026 midterms",
       "category": "politics",
       "priority": "normal",
-      "description": "A concrete 2026 US midterm development: a primary or special election result, a new poll with figures, a candidate entering, dropping out, or being endorsed, a fundraising filing, or a court or election-law ruling. Not campaign-trail color or voter-mood pieces."
+      "description": "Concrete 2026 US midterm event: primary/special election result, poll with figures, candidate entry/exit/endorsement, fundraising filing, or election-law ruling. Not campaign-trail color."
     },
     {
       "id": "ai-and-antitrust",
       "label": "AI industry and antitrust",
       "category": "technology",
       "priority": "normal",
-      "description": "A concrete AI industry event (a major AI company like OpenAI, Anthropic, Google DeepMind, xAI, or Meta AI releasing a model, disclosing an incident, striking a deal, or facing a lawsuit; a government passing or proposing AI regulation) or a major antitrust action against a large company. Not product explainers, workplace advice, or speculation about AI."
+      "description": "Concrete AI industry event (major lab model release, incident, deal, lawsuit or AI regulation) or major antitrust action against a large company. Not explainers, workplace advice or speculation."
     },
     {
       "id": "ai-labs",
@@ -148,35 +161,35 @@
       "label": "major layoffs",
       "category": "economy",
       "priority": "normal",
-      "description": "A company announcing or carrying out layoffs or job cuts of a specific large number of workers. Not stories about one worker's dismissal or legal case."
+      "description": "Company announcing or executing layoffs/job cuts of a specific large number of workers. Not individual dismissals."
     },
     {
       "id": "dealmaking",
       "label": "M&A and public listings",
       "category": "economy",
       "priority": "normal",
-      "description": "A merger, acquisition, takeover, take-private deal, spin-off, or IPO/public listing that has been announced, agreed, or completed."
+      "description": "Merger, acquisition, takeover, take-private, spin-off, or IPO/listing announced, agreed or completed."
     },
     {
       "id": "funding",
       "label": "funding and valuations",
       "category": "economy",
       "priority": "normal",
-      "description": "A company raising a funding round or disclosing a new valuation."
+      "description": "Company raising a funding round or disclosing a new valuation."
     },
     {
       "id": "executive-moves",
       "label": "executive changes",
       "category": "economy",
       "priority": "normal",
-      "description": "A CEO, CFO, COO, CTO, president, or chair of a notable public or large private business being appointed, resigning, or ousted. Not sports clubs, teams, or athletes."
+      "description": "CEO, CFO, COO, CTO, president or chair of a notable business appointed, resigning, retiring or ousted. Not deaths of iconic leaders (use major-breaking) or sports."
     },
     {
       "id": "results",
       "label": "quarterly results headlines",
       "category": "economy",
       "priority": "normal",
-      "description": "A public company reporting quarterly or annual earnings results, including beats or misses versus expectations."
+      "description": "Public company reporting quarterly or annual earnings results, beats or misses."
     }
   ]
 }

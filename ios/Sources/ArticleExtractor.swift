@@ -103,11 +103,15 @@ nonisolated enum ArticleExtractor {
             let paragraphs = clean(body.split(whereSeparator: \.isNewline).map(String.init), minimum: 20)
             if paragraphs.joined().count >= 200, paragraphs.joined().count > targeted.joined().count { return Result(paragraphs: paragraphs, image: image, complete: true) }
         }
+        let targetedCount = targeted.joined().count
+        if targetedCount >= 400 {
+            return Result(paragraphs: targeted, image: image, complete: true, targeted: true)
+        }
         let embedded = strings(embeddedHTML, in: html)
             .filter { $0.range(of: #"<p\b"#, options: [.regularExpression, .caseInsensitive]) != nil }
             .map { clean(blocks(in: $0), minimum: 20) }
             .max { $0.joined().count < $1.joined().count } ?? []
-        if targeted.joined().count >= 150, targeted.joined().count >= embedded.joined().count {
+        if targetedCount >= 150, targetedCount >= embedded.joined().count {
             return Result(paragraphs: targeted, image: image, complete: true, targeted: true)
         }
         let dom = clean(blocks(in: html), minimum: 40)

@@ -9,7 +9,12 @@ type Job = { id: string; body: Record<string, unknown>; claimed: boolean; finish
 export class AIBroker {
   private jobs = new Map<string, Job>();
   private workerSeen = 0;
-  private notify?: () => void;
+  private waiters = new Set<() => void>();
+
+  private wakeOne() {
+    const next = this.waiters.values().next().value;
+    if (next) next();
+  }
 
   status() { return { model, context: 200000, available: Date.now() - this.workerSeen < 45000, pending: this.jobs.size }; }
 
@@ -38,7 +43,7 @@ export class AIBroker {
       const timer = setTimeout(() => finish(Response.json({ error: { message: 'DeepSeek timed out. Try again.' } }, { status: 504 })), 85000);
       signal.addEventListener('abort', abort, { once: true });
       this.jobs.set(id, { id, body: { messages: body.messages, tools: body.tools, tool_choice: body.tool_choice, max_tokens: max, model }, claimed: false, finish });
-      this.notify?.();
+      this.wakeOne();
     });
   }
 
@@ -46,10 +51,9 @@ export class AIBroker {
     this.workerSeen = Date.now();
     if (![...this.jobs.values()].some(job => !job.claimed)) {
       await new Promise<void>(resolve => {
-        const wake = () => { clearTimeout(timer); if (this.notify === wake) this.notify = undefined; resolve(); };
+        const wake = () => { clearTimeout(timer); this.waiters.delete(wake); resolve(); };
         const timer = setTimeout(wake, 15000);
-        this.notify?.();
-        this.notify = wake;
+        this.waiters.add(wake);
       });
     }
     this.workerSeen = Date.now();

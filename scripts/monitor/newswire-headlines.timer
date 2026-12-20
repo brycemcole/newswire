@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Newswire Tier-1 fast headlines monitor every 15 seconds
+
+[Timer]
+OnBootSec=10
+OnUnitInactiveSec=15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

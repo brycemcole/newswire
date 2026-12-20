@@ -163,12 +163,12 @@ struct LiveDayChange: Equatable {
     static func total(_ rows: [PositionMoversCard.Row]) -> (change: Double, estimated: Bool, partial: Bool)? {
         guard rows.contains(where: { $0.dollars != nil || $0.estimatedMove != nil }) else { return nil }
         return (rows.compactMap { $0.dollars ?? $0.estimatedMove }.reduce(0, +),
-                rows.contains { ($0.proxy != nil && $0.dollars != nil) || ($0.dollars == nil && $0.estimatedMove != nil) },
+                rows.contains { ($0.dayEstimated && $0.dollars != nil) || ($0.proxy != nil && $0.dollars != nil) || ($0.dollars == nil && $0.estimatedMove != nil) },
                 rows.contains { $0.dollars == nil && $0.estimatedMove == nil })
     }
 
     static func current(_ snapshot: PortfolioSnapshot, quotes: [String: MarketQuote], options: [String: OptionQuote], now: Date = .now) -> LiveDayChange? {
-        let rows = PositionMoversCard.rows(positions: snapshot.positions, quotes: quotes, options: options, now: now)
+        let rows = PositionMoversCard.rows(positions: snapshot.positions, quotes: quotes, options: options, now: now, snapshot: snapshot)
         guard let total = total(rows) else { return nil }
         return LiveDayChange(change: total.change, value: snapshot.totalValue + adjustment(rows, positions: snapshot.positions),
                              estimated: total.estimated, partial: total.partial)
@@ -177,9 +177,14 @@ struct LiveDayChange: Equatable {
     /// How far live prices have moved the holdings from the values the brokerage last reported. Brokerages report options
     /// (and often stocks) at the previous close, so their balance doesn't yet include these moves.
     static func adjustment(_ rows: [PositionMoversCard.Row], positions: [Position]) -> Double {
-        rows.reduce(0) { sum, row in
-            let synced = positions.filter { $0.option == nil ? HomeSymbols.normalize($0.symbol) == row.id : $0.id == row.id }
-            guard let live = row.value, synced.allSatisfy({ $0.value != nil }), !synced.isEmpty else { return sum }
+        var byKey: [String: [Position]] = [:]
+        byKey.reserveCapacity(positions.count)
+        for position in positions {
+            let key = position.option == nil ? HomeSymbols.normalize(position.symbol) : position.id
+            byKey[key, default: []].append(position)
+        }
+        return rows.reduce(0) { sum, row in
+            guard let live = row.value, let synced = byKey[row.id], !synced.isEmpty, synced.allSatisfy({ $0.value != nil }) else { return sum }
             let delta = live - synced.compactMap(\.value).reduce(0, +)
             return delta.isFinite ? sum + delta : sum
         }
@@ -226,15 +231,20 @@ struct PortfolioOverview: View {
     var accounts: [PortfolioAccount] = []
     /// Today's move summed from the holdings rows, so options count even when the intraday series can't price them.
     var liveToday: LiveDayChange?
+    var showsFundingLink = true
+    /// The margin loan, added back so the page shows what the holdings and cash are worth rather than the equity left after the loan.
+    var marginAddBack: Double = 0
     @State private var funding = PortfolioFundingStore.shared
     @State private var performance: PortfolioPerformance
-    @State private var selected: PerformancePoint?
+    @State private var scrub = PerformanceScrub()
     @State private var refreshing = false
     @State private var explainingHistory = false
     @Environment(\.scenePhase) private var phase
 
-    init(snapshot: PortfolioSnapshot, title: String = "All accounts", accounts: [PortfolioAccount] = [], liveToday: LiveDayChange? = nil, allAccounts: Bool = false) {
+    init(snapshot: PortfolioSnapshot, title: String = "All accounts", accounts: [PortfolioAccount] = [], liveToday: LiveDayChange? = nil, allAccounts: Bool = false, showsFundingLink: Bool = true, marginAddBack: Double = 0) {
         self.snapshot = snapshot
+        self.showsFundingLink = showsFundingLink
+        self.marginAddBack = marginAddBack
         self.title = title
         self.accounts = accounts
         self.liveToday = liveToday
@@ -247,7 +257,7 @@ struct PortfolioOverview: View {
     // The 1D line keeps its intraday shape but is tilted to start at yesterday's close and end at the live value, so the line,
     // its baseline and the number above it all describe the same move. Until the intraday prices load there is no line.
     private var series: PerformanceSeries? {
-        guard let live else { return performance.series[range] }
+        guard let live else { return performance.series[range].map(grossed) }
         guard let day = performance.series[.day], let first = day.points.first, let lastPoint = day.points.last, day.points.count > 1 else { return nil }
         let start = live.value - live.change
         let span = max(lastPoint.date.timeIntervalSince(first.date), 1)
@@ -257,47 +267,28 @@ struct PortfolioOverview: View {
             return PerformancePoint(id: point.id, date: point.date, value: point.value + head + (tail - head) * progress)
         }, baseline: start, estimatedFromHoldings: day.estimatedFromHoldings)
     }
-    private var headline: (change: Double, percent: Double?)? {
-        if let selected, let series { return (series.change(at: selected), series.percent(at: selected)) }
-        if selected == nil, let live { return (live.change, live.percent) }
-        return series.map { ($0.change, $0.percent) }
+    private var recorded: [PerformancePoint] { (performance.recorded[range] ?? []).map(grossed) }
+    // Brokerage balances are equity, so a loan that is constant over the range shifts every point by the same amount.
+    // Dollar gains, and transaction-based rates, describe the same money either way and are kept as they are.
+    private func grossed(_ point: PerformancePoint) -> PerformancePoint {
+        guard marginAddBack != 0 else { return point }
+        return PerformancePoint(id: point.id, date: point.date, value: point.value + marginAddBack, gain: point.gain, rate: point.rate)
     }
-    private var recorded: [PerformancePoint] { performance.recorded[range] ?? [] }
+    private func grossed(_ series: PerformanceSeries) -> PerformanceSeries {
+        guard marginAddBack != 0 else { return series }
+        return PerformanceSeries(points: series.points.map(grossed), baseline: series.baseline + marginAddBack,
+                                 transactionBased: series.transactionBased, estimatedFromHoldings: series.estimatedFromHoldings)
+    }
     private var confirmedFunding: AccountFunding? { funding.combined(for: accounts) }
-    /// Shown only when it says something the number alone doesn't: which kind of value is being scrubbed, or that
-    /// the total is built from holdings because the brokerage reported no balance.
-    private var eyebrow: String? {
-        if selected != nil { return series == nil ? "Recorded value" : "Estimated value" }
-        return snapshot.reportedValue == nil ? "Holdings + cash" : nil
-    }
 
     var body: some View {
+        // Built once per render: the 1D line is re-tilted from every intraday point, and several sections read it.
+        let series = self.series
+        let recorded = self.recorded
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let eyebrow {
-                        Text(eyebrow).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    // A live estimate (stocks and options repriced from current quotes) replaces the last synced balance while it is available.
-                    let shown = selected?.value ?? live?.value ?? (range == .day && series?.estimatedFromHoldings == true ? series?.last : nil) ?? snapshot.totalValue
-                    Text(Money.text(shown))
-                        .font(.system(.largeTitle, design: .rounded).weight(.bold)).monospacedDigit()
-                        .minimumScaleFactor(0.6).lineLimit(1)
-                        .numericTextTransition(value: shown)
-                    if let (change, percent) = headline {
-                        HStack(spacing: 4) {
-                            Text((selected == nil && live?.estimated == true ? "≈" : "") + Money.signed(change) + (percent.map { " (\(Money.percent($0)))" } ?? ""))
-                                .numericTextTransition(value: change)
-                            Text(selected.map { range == .day ? $0.date.formatted(date: .omitted, time: .shortened) : $0.date.formatted(.dateTime.month(.abbreviated).day().year()) } ?? (live?.partial == true ? range.caption + " · partial" : range.caption))
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.subheadline.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(Money.tint(change))
-                    } else if let selected {
-                        Text(selected.date.formatted(.dateTime.month(.abbreviated).day().year()))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
+                PortfolioOverviewHeadline(scrub: scrub, series: series, live: live, range: range,
+                                          reportedValue: snapshot.reportedValue.map { $0 + marginAddBack }, totalValue: snapshot.totalValue + marginAddBack)
                 Spacer(minLength: 0)
                 Button { explainingHistory = true } label: {
                     Image(systemName: "info.circle").font(.body).foregroundStyle(.secondary)
@@ -325,33 +316,32 @@ struct PortfolioOverview: View {
                     metric("Recorded withdrawals", Money.text(flows.withdrawn))
                 }
             }
-            chart
+            chart(series: series, recorded: recorded)
             if let series {
                 Text(series.estimatedFromHoldings ? "Estimated from current holdings" : "Recorded balances")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
-            Picker("Performance range", selection: $performance.range) {
-                ForEach(PortfolioPerformance.ranges) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            NavigationLink {
-                if accounts.count == 1, let account = accounts.first, let history = account.history {
-                    PortfolioHistoryView(account: account, history: history)
-                } else { PortfolioFundingView(accounts: accounts) }
-            } label: {
-                Label("Funding & trades", systemImage: "arrow.down.arrow.up")
-                    .font(.subheadline)
-            }
-            .alert("About this chart", isPresented: $explainingHistory) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                if series == nil, !recorded.isEmpty {
-                    Text("These are brokerage-reported account values saved during successful syncs, including cash and options. Plaid's underlying values may be delayed. Only recorded observations are shown; missing earlier dates are not reconstructed. Deposits and withdrawals affect these values, so this is not an investment-return chart.\n\n" + (performance.errors[range] ?? "Complete trade-based performance is unavailable."))
-                } else if series?.estimatedFromHoldings == true {
-                    Text("Exact trade-based history is unavailable, so this values your current non-option holdings at past prices plus current cash and options. It ignores past trades, deposits and withdrawals.")
-                } else {
-                    Text("Daily values reconstruct holdings and cash from recorded trades, including positions sold in full. Dollar gain excludes external deposits and withdrawals and includes income and fees. Percentage uses Modified Dietz, weighting funding by time invested. Order dates are used when available, otherwise posting dates; flows are treated as end-of-day. Values end at the latest brokerage sync. Missing history, option prices or unresolved corporate actions make performance unavailable.")
+            GlassSegmentedPicker(options: PortfolioPerformance.ranges, selection: $performance.range, title: \.rawValue, accessibilityTitle: \.caption)
+            if showsFundingLink {
+                NavigationLink {
+                    if accounts.count == 1, let account = accounts.first, let history = account.history {
+                        PortfolioHistoryView(account: account, history: history)
+                    } else { PortfolioFundingView(accounts: accounts) }
+                } label: {
+                    Label("Funding & trades", systemImage: "arrow.down.arrow.up")
+                        .font(.subheadline)
                 }
+            }
+        }
+        .alert("About this chart", isPresented: $explainingHistory) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if series == nil, !recorded.isEmpty {
+                Text("These are brokerage-reported account values saved during successful syncs, including cash and options. Plaid's underlying values may be delayed. Only recorded observations are shown; missing earlier dates are not reconstructed. Deposits and withdrawals affect these values, so this is not an investment-return chart.\n\n" + (performance.errors[range] ?? "Complete trade-based performance is unavailable."))
+            } else if series?.estimatedFromHoldings == true {
+                Text("Exact trade-based history is unavailable, so this values your current non-option holdings at past prices plus current cash and options. It ignores past trades, deposits and withdrawals.")
+            } else {
+                Text("Daily values reconstruct holdings and cash from recorded trades, including positions sold in full. Dollar gain excludes external deposits and withdrawals and includes income and fees. Percentage uses Modified Dietz, weighting funding by time invested. Order dates are used when available, otherwise posting dates; flows are treated as end-of-day. Values end at the latest brokerage sync. Missing history, option prices or unresolved corporate actions make performance unavailable.")
             }
         }
         .task(id: range) { await refresh() }
@@ -364,9 +354,9 @@ struct PortfolioOverview: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .onChange(of: range) { selected = nil }
-        .onChange(of: snapshot.positions) { selected = nil }
-        .onChange(of: snapshot.updated) { selected = nil }
+        .onChange(of: range) { scrub.point = nil }
+        .onChange(of: snapshot.positions) { scrub.point = nil }
+        .onChange(of: snapshot.updated) { scrub.point = nil }
     }
 
     private func refresh() async {
@@ -413,8 +403,10 @@ struct PortfolioOverview: View {
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder private var chart: some View {
-        let points = series?.points ?? recorded
+    @ViewBuilder private func chart(series: PerformanceSeries?, recorded: [PerformancePoint]) -> some View {
+        // On 1D with live quotes, never substitute stale prior-day recorded balance dots for the intraday curve.
+        let fallback = (range == .day && live != nil) ? [] : recorded
+        let points = series?.points ?? fallback
         if points.count > 1 {
             let values = points.map(\.value) + (series.map { [$0.baseline] } ?? [])
             let low = values.min() ?? 0
@@ -436,10 +428,6 @@ struct PortfolioOverview: View {
                     RuleMark(y: .value("Baseline", series.baseline))
                         .foregroundStyle(.secondary.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
                 }
-                if let selected {
-                    RuleMark(x: .value("Selected time", selected.date)).foregroundStyle(.secondary)
-                    PointMark(x: .value("Date", selected.date), y: .value("Value", selected.value)).foregroundStyle(tint)
-                }
             }
             .chartYScale(domain: (low - pad)...(high + pad))
             .chartYAxis {
@@ -449,24 +437,16 @@ struct PortfolioOverview: View {
                 }
             }
             .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { AxisValueLabel() } }
-            .frame(height: 220)
+            .frame(height: 190)
             .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Rectangle().fill(.clear).contentShape(.rect)
-                        .gesture(LongPressGesture(minimumDuration: 0.15).sequenced(before: DragGesture(minimumDistance: 0))
-                            .onChanged { value in
-                                guard case .second(true, let drag?) = value, let frame = proxy.plotFrame,
-                                      let date: Date = proxy.value(atX: drag.location.x - geometry[frame].origin.x) else { return }
-                                selected = points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
-                            }
-                            .onEnded { _ in selected = nil })
+                PerformanceScrubOverlay(proxy: proxy, tint: tint, scrub: scrub, x: \.date) { date in
+                    points.nearest(to: date)
                 }
             }
-            .sensoryFeedback(.selection, trigger: selected?.id)
             .accessibilityLabel("\(series == nil ? "Recorded brokerage balances" : "Estimated portfolio value"), \(range.caption)")
         } else {
             VStack(spacing: 8) {
-                if series == nil, !recorded.isEmpty {
+                if series == nil, !fallback.isEmpty {
                     Image(systemName: "chart.xyaxis.line")
                     Text("Recording account values. A graph will appear after another successful sync.")
                 } else if let error = performance.errors[range], !refreshing {
@@ -474,8 +454,60 @@ struct PortfolioOverview: View {
                 } else { ProgressView() }
             }
             .font(.subheadline).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 220)
+            .frame(maxWidth: .infinity, minHeight: 190)
         }
+    }
+}
+
+/// The value and change above the overview chart. It alone follows the held point, so scrubbing redraws only these lines.
+private struct PortfolioOverviewHeadline: View {
+    let scrub: PerformanceScrub
+    let series: PerformanceSeries?
+    let live: LiveDayChange?
+    let range: ChartRange
+    let reportedValue: Double?
+    let totalValue: Double
+
+    var body: some View {
+        let selected = scrub.point
+        // Shown only when it says something the number alone doesn't: which kind of value is being scrubbed, or that
+        // the total is built from holdings because the brokerage reported no balance.
+        let eyebrow: String? = selected != nil ? (series == nil ? "Recorded value" : "Estimated value") : (reportedValue == nil ? "Holdings + cash" : nil)
+        let headline: (change: Double, percent: Double?)? = {
+            if let selected, let series { return (series.change(at: selected), series.percent(at: selected)) }
+            if selected == nil, let live { return (live.change, live.percent) }
+            return series.map { ($0.change, $0.percent) }
+        }()
+        VStack(alignment: .leading, spacing: 5) {
+            if let eyebrow {
+                Text(eyebrow).font(.subheadline).foregroundStyle(.secondary)
+            }
+            // A live estimate (stocks and options repriced from current quotes) replaces the last synced balance while it is available.
+            let shown = selected?.value ?? live?.value ?? (range == .day && series?.estimatedFromHoldings == true ? series?.last : nil) ?? totalValue
+            Text(Money.text(shown))
+                .font(.system(.largeTitle, design: .rounded).weight(.bold)).monospacedDigit()
+                .minimumScaleFactor(0.6).lineLimit(1)
+                .numericTextTransition(value: shown, animated: selected == nil)
+            if let (change, percent) = headline {
+                HStack(spacing: 4) {
+                    Text((selected == nil && live?.estimated == true ? "≈" : "") + Money.signed(change) + (percent.map { " (\(Money.percent($0)))" } ?? ""))
+                        .numericTextTransition(value: change, animated: selected == nil)
+                    Text(selected.map { range == .day ? $0.date.formatted(date: .omitted, time: .shortened) : $0.date.formatted(.dateTime.month(.abbreviated).day().year()) } ?? (live?.partial == true ? range.caption + " · partial" : range.caption))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline.weight(.medium)).monospacedDigit()
+                .foregroundStyle(Money.tint(change))
+            } else if let selected {
+                Text(selected.date.formatted(.dateTime.month(.abbreviated).day().year()))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension Array where Element == PerformancePoint {
+    func nearest(to date: Date) -> PerformancePoint? {
+        self.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
     }
 }
 

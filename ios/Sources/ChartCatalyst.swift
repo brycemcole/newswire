@@ -27,10 +27,12 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
     let title: String
     let detail: String?
     let source: String
-    /// News the provider tagged to this ticker, as opposed to a headline found by text search.
+    /// News tagged to this ticker, as opposed to a headline found by text search.
     let tagged: Bool
+    /// The wire story behind a news marker, opened when its dot is tapped.
+    let story: Story?
 
-    init(id: String, kind: Kind, date: Date, dateOnly: Bool = false, title: String, detail: String?, source: String, tagged: Bool = false) {
+    init(id: String, kind: Kind, date: Date, dateOnly: Bool = false, title: String, detail: String?, source: String, tagged: Bool = false, story: Story? = nil) {
         self.id = id
         self.kind = kind
         self.date = date
@@ -39,10 +41,15 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
         self.detail = detail
         self.source = source
         self.tagged = tagged
+        self.story = story
     }
 
-    init(_ story: TickerStory) {
-        self.init(id: story.id, kind: .news, date: story.date, title: story.title, detail: "Possible catalyst · news published at this time", source: story.publisher, tagged: story.tagged)
+    /// Only urgent and breaking wire stories tagged with the ticker are offered as catalysts; routine coverage never reaches the chart.
+    init?(story: Story, symbol: String) {
+        guard story.priority == "urgent" || story.priority == "breaking",
+              story.tickers.contains(symbol), !StoryRanking.isRoutine(story), story.publishedAt <= .now else { return nil }
+        self.init(id: "story:\(story.id)", kind: .news, date: story.publishedAt, title: story.title, detail: nil,
+                  source: story.source, tagged: true, story: story)
     }
 
     static func earnings(_ summary: QuoteSummary?) -> [Self] {
@@ -62,15 +69,22 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
         }
     }
 
+    private static let reportDateLock = NSLock()
+    private static let reportDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .gmt
+        return f
+    }()
+
     private static func reportDate(_ value: YValue?) -> Date? {
         if let date = value?.date { return date }
         guard let text = value?.text else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .gmt
+        reportDateLock.lock()
+        defer { reportDateLock.unlock() }
         for format in ["yyyy-MM-dd", "MMM d, yyyy", "MM/dd/yyyy"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: text) { return date }
+            reportDateFormatter.dateFormat = format
+            if let date = reportDateFormatter.date(from: text) { return date }
         }
         return nil
     }
@@ -146,18 +160,6 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
         var id: String { event.id }
     }
 
-    /// How far from a move a story may be published and still count, by chart range.
-    static func tolerance(for range: ChartRange) -> TimeInterval {
-        switch range {
-        case .day: 6 * 3600
-        case .week: 36 * 3600
-        case .month: 2 * 86_400
-        case .threeMonths, .sixMonths, .ytd, .year: 3 * 86_400
-        case .fiveYears: 10 * 86_400
-        case .max: 45 * 86_400
-        }
-    }
-
     /// The largest non-overlapping swings across the range, biggest first. Swings are measured over about a thirtieth of the
     /// chart so one noisy bar cannot qualify, and each must be at least 40% as large as the biggest swing found.
     static func moves(chart: MarketChart, limit: Int = 4) -> [Move] {
@@ -199,12 +201,16 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
     /// For each large move, the most relevant story published near it, with no story used twice. The tie between two stories of
     /// similar relevance goes to the one closest in time.
     static func drivers(stories: [ChartCatalyst], chart: MarketChart, range: ChartRange) -> [Driver] {
-        let window = tolerance(for: range)
+        let candidates = stories.filter { $0.kind == .news && $0.tagged }
+        guard !candidates.isEmpty else { return [] }
         var used: Set<String> = []
         var result: [Driver] = []
         for move in moves(chart: chart) {
-            let scored: [(event: ChartCatalyst, score: Double)] = stories.filter { $0.kind == .news && !used.contains($0.id) }.compactMap { story in
-                let distance = story.date < move.from ? move.from.timeIntervalSince(story.date) : story.date > move.to ? story.date.timeIntervalSince(move.to) : 0
+            // Allow a short lead, never a story published after the observed move.
+            let window = min(max(move.to.timeIntervalSince(move.from), 1), range.intraday ? 3600 : 86_400)
+            let scored: [(event: ChartCatalyst, score: Double)] = candidates.compactMap { story in
+                guard !used.contains(story.id), story.date <= move.to else { return nil }
+                let distance = max(move.from.timeIntervalSince(story.date), 0)
                 guard distance <= window else { return nil }
                 return (story, (1 - distance / window) * 0.8 + relevance(story, change: move.change))
             }
@@ -212,8 +218,8 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
             used.insert(best.event.id)
             let percent = move.change.formatted(.percent.precision(.fractionLength(1)).sign(strategy: .always()))
             let event = ChartCatalyst(id: best.event.id, kind: .news, date: best.event.date, title: best.event.title,
-                                      detail: "Possible catalyst for a \(percent) move · published near it, not confirmed as the cause",
-                                      source: best.event.source, tagged: best.event.tagged)
+                                      detail: "Possible catalyst for a \(percent) move · cause not confirmed",
+                                      source: best.event.source, tagged: best.event.tagged, story: best.event.story)
             result.append(Driver(move: move, event: event))
         }
         return result

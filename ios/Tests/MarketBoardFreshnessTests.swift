@@ -6,12 +6,10 @@ import Testing
 private final class QuoteFeedStub {
     var now: Date
     var replies: [Result<[MarketQuote], Error>] = []
-    var requested: [[String]] = []
 
     init(now: Date) { self.now = now }
 
     func fetch(_ symbols: [String]) throws -> [MarketQuote] {
-        requested.append(symbols)
         return try replies.removeFirst().get()
     }
 }
@@ -52,17 +50,20 @@ struct MarketBoardFreshnessTests {
         feed.replies = [.success([try quote("SPY", observed: feed.now), try quote("QQQ", observed: feed.now)])]
         await board.refresh(quotes: ["SPY", "QQQ"], sparks: [])
 
+        let initialObservation = feed.now
         feed.now = feed.now.addingTimeInterval(60)
         feed.replies = [.success([try quote("SPY", observed: feed.now)])]
         await board.refresh(quotes: ["SPY", "QQQ"], sparks: [])
         #expect(board.quoteStatus["SPY"] == .ok)
         #expect(board.quoteStatus["QQQ"] == .missing)
-        #expect(board.quotes["QQQ"] != nil)
+        #expect(board.quotes["QQQ"]?.observedAt == initialObservation)
+        #expect(board.quotes["SPY"]?.observedAt == feed.now)
         #expect(board.freshness(of: "QQQ", now: feed.now) == .unavailable)
 
         feed.now = feed.now.addingTimeInterval(60)
         feed.replies = [.success([try quote("QQQ", observed: feed.now)])]
         await board.refresh(quotes: ["QQQ"], sparks: [])
+        #expect(board.quotes["QQQ"]?.observedAt == feed.now)
         #expect(board.quoteStatus["QQQ"] == .ok)
         #expect(board.freshness(of: "QQQ", now: feed.now) == .live)
     }

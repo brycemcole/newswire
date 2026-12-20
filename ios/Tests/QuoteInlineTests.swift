@@ -13,11 +13,7 @@ struct QuoteInlineTests {
     @Test func batchKeepsFirstMentionPlacementAndQuoteFormatting() {
         let quotes = [quote("AAPL", name: "Apple Inc.", change: 1.25), quote("MSFT", name: "Microsoft Corporation", change: -2)]
         let paragraphs = ["Apple and Microsoft moved today.", "Apple Inc. and Microsoft appeared again.", "Pineapple is not a ticker mention."]
-        let plan = QuoteInline.plan(paragraphs, quotes: quotes)
         let annotated = QuoteInline.annotate(paragraphs, quotes: quotes)
-        for index in paragraphs.indices {
-            #expect(annotated[index] == QuoteInline.annotate(paragraphs[index], quotes: plan[index] ?? []))
-        }
         #expect(String(annotated[0].characters).contains("AAPL"))
         #expect(String(annotated[0].characters).contains("MSFT"))
         #expect(String(annotated[1].characters) == paragraphs[1])
@@ -32,20 +28,15 @@ struct QuoteInlineTests {
         }
     }
 
-    @Test func longArticleMatchesThePreviousRendering() {
+    @Test func longArticlesKeepUnrelatedParagraphsAndAnnotateLateMentions() {
         let quotes = [quote("AAPL", name: "Apple Inc.", change: 0), quote("MSFT", name: "Microsoft Corporation", change: -2)]
         var paragraphs = (0..<200).map { "Paragraph \($0): Officials discussed the outlook for employment, interest rates and consumer demand while investors reviewed the latest reports." }
         paragraphs[198] += " Apple Inc. reported earnings."
         paragraphs[199] += " Microsoft Corporation also reported."
-        let start = ContinuousClock.now
-        let previous = paragraphs.enumerated().map { index, paragraph in
-            QuoteInline.annotate(paragraph, quotes: QuoteInline.plan(paragraphs, quotes: quotes)[index] ?? [])
-        }
-        let previousDuration = start.duration(to: .now)
-        let batchStart = ContinuousClock.now
-        let batched = QuoteInline.annotate(paragraphs, quotes: quotes)
-        let batchDuration = batchStart.duration(to: .now)
-        #expect(batched == previous)
-        print("ARTICLE_ANNOTATION previous=\(previousDuration) batched=\(batchDuration) paragraphs=\(paragraphs.count)")
+        let rendered = QuoteInline.annotate(paragraphs, quotes: quotes).map { String($0.characters) }
+        #expect(rendered.count == paragraphs.count)
+        #expect(rendered.prefix(198).elementsEqual(paragraphs.prefix(198)))
+        #expect(rendered[198].contains("AAPL") && !rendered[198].contains("MSFT"))
+        #expect(rendered[199].contains("MSFT") && !rendered[199].contains("AAPL"))
     }
 }

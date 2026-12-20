@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Newswire Tier-2 broad headlines monitor every 2 minutes
+
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=120
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

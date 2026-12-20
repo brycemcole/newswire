@@ -68,8 +68,18 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     var error: String?
     var streaming = false
     private var tick: MarketTick?
+    @ObservationIgnored private var chartsFetchedAt: [ChartRange: Date] = [:]
 
-    init(symbol: String) { self.symbol = symbol }
+    init(symbol: String) {
+        self.symbol = symbol
+        self.live = MarketClient.peekChart(symbol, range: .day)
+        self.summary = MarketClient.peekSummary(symbol)
+        for range in ChartRange.allCases where range != .day {
+            if let hit = MarketClient.peekChart(symbol, range: range) {
+                self.charts[range] = hit
+            }
+        }
+    }
 
     var chart: MarketChart? {
         guard range != .day else { return live }
@@ -79,6 +89,9 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     }
 
     func refreshLive() async {
+        if live == nil, let cached = await MarketClient.cachedChart(symbol, range: .day) {
+            live = tick.flatMap { cached.chart.applying($0) } ?? cached.chart
+        }
         do {
             let chart = try await MarketClient.chart(symbol, range: .day)
             live = tick.flatMap { chart.applying($0) } ?? chart
@@ -114,12 +127,49 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     func refreshRange() async {
         let range = range
         guard range != .day else { return }
+        let ttl: TimeInterval = range == .week ? 55 : (MarketClock.isExtendedTrading() ? 300 : 30 * 60)
+        if charts[range] == nil, let cached = await MarketClient.cachedChart(symbol, range: range) {
+            charts[range] = range == .week ? tick.flatMap { cached.chart.applying($0, interval: 900) } ?? cached.chart : cached.chart
+            chartsFetchedAt[range] = cached.fetchedAt
+        }
+        if charts[range] != nil, let fetched = chartsFetchedAt[range], Date.now.timeIntervalSince(fetched) < ttl {
+            return
+        }
         do {
             let chart = try await MarketClient.chart(symbol, range: range)
             charts[range] = range == .week ? tick.flatMap { chart.applying($0, interval: 900) } ?? chart : chart
+            chartsFetchedAt[range] = .now
         } catch is CancellationError {
         } catch {
             if charts[range] == nil { self.error = error.localizedDescription }
+        }
+    }
+
+    /// Opportunistically warms 1W and 1M charts concurrently in the background so switching ranges feels instant.
+    func prefetchAdjacentRanges() async {
+        let sym = symbol
+        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 180 : 30 * 60
+        let wanted = [ChartRange.week, ChartRange.month].filter { charts[$0] == nil }
+        guard !wanted.isEmpty else { return }
+        await withTaskGroup(of: (ChartRange, MarketChart, Date)?.self) { group in
+            for next in wanted {
+                group.addTask {
+                    if let cached = await MarketClient.cachedChart(sym, range: next) {
+                        if Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
+                            return (next, cached.chart, cached.fetchedAt)
+                        }
+                    }
+                    guard !Task.isCancelled, let fresh = try? await MarketClient.chart(sym, range: next) else { return nil }
+                    return (next, fresh, .now)
+                }
+            }
+            for await result in group {
+                guard let (next, chart, at) = result, !Task.isCancelled else { continue }
+                if charts[next] == nil {
+                    charts[next] = chart
+                    chartsFetchedAt[next] = at
+                }
+            }
         }
     }
 
@@ -128,8 +178,16 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     }
 }
 
+/// The chart point under the finger. Views that only care whether a hold is in progress read `active`, which changes
+/// twice per hold, so moving the finger redraws the header and crosshair but not the page around them.
 @Observable final class Scrub {
     var index: Int?
+    private(set) var active = false
+
+    func set(_ new: Int?) {
+        if index != new { index = new }
+        if active != (new != nil) { active = new != nil }
+    }
 }
 
 struct QuoteDetail: View {
@@ -144,10 +202,16 @@ struct QuoteDetail: View {
     @State private var showingQuestions = false
     @State private var showingAlert = false
     @State private var aboutExpanded = false
+    @State private var statsExpanded = false
+    @State private var page = QuotePage.overview
+    @State private var pagesPinned = false
+    @State private var navigationBottom: CGFloat = 0
     @State private var watchlist = Watchlist.shared
+    /// The chart event whose dot was tapped; independent of scrubbing.
+    @State private var pickedCatalyst: ChartCatalyst.Marker.ID?
+    @State private var openedStory: Story?
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var rangeNamespace
 
     init(symbol: String) {
         _model = State(initialValue: QuoteModel(symbol: symbol.uppercased()))
@@ -155,11 +219,10 @@ struct QuoteDetail: View {
     }
 
     private var summary: QuoteSummary? { model.summary }
-    /// Everything that could be plotted, before news is narrowed to the headlines behind large moves.
-    private func chartEvents(_ chart: MarketChart) -> [ChartCatalyst] {
-        var seen: Set<String> = []
-        let stories = ((news.stories ?? []) + news.history).filter { seen.insert($0.id).inserted }
-        return ChartCatalyst.earnings(summary) + chart.events + stories.map(ChartCatalyst.init)
+    private func chartMarkers(_ chart: MarketChart) -> [ChartCatalyst.Marker] {
+        let events = ChartCatalyst.earnings(summary) + chart.events + news.catalysts
+        let curated = ChartCatalyst.curated(events, chart: chart, range: model.range)
+        return ChartCatalyst.mapped(curated.events, chart: chart, range: model.range)
     }
     private var symbol: String { model.symbol }
     private var dayMove: Double? {
@@ -174,45 +237,69 @@ struct QuoteDetail: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        tagLine
-                        Spacer()
-                        if model.streaming { liveBadge.transition(.opacity) }
+        let markers = model.chart.map(chartMarkers) ?? []
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                tagLine
+                                Spacer()
+                                if model.streaming { liveBadge.transition(.opacity) }
+                            }
+                            .animation(.easeOut(duration: 0.2), value: model.streaming)
+                            if let chart = model.chart {
+                                QuoteHeader(chart: chart, live: model.live, range: model.range, scrub: scrub)
+                            }
+                        }
+                        VStack(spacing: 12) {
+                            hero(markers: markers)
+                            rangePicker
+                        }
+                        if let chart = model.chart, let picked = markers.first(where: { $0.id == pickedCatalyst }) {
+                            CatalystCard(events: markers.filter { $0.index == picked.index }.map(\.event), zone: chart.timeZone,
+                                         open: { openedStory = $0 }, close: { pickedCatalyst = nil })
+                        }
+                        actions
                     }
-                    .animation(.easeOut(duration: 0.2), value: model.streaming)
-                    if let chart = model.chart {
-                        QuoteHeader(chart: chart, live: model.live, range: model.range, scrub: scrub)
+                    VStack(spacing: 0) {
+                        // Once scrolled past, the switcher moves into a top bar; this copy keeps its space so nothing jumps.
+                        pagePicker
+                            .padding(.vertical, 6)
+                            .opacity(pagesPinned ? 0 : 1)
+                            .accessibilityHidden(pagesPinned)
+                        Color.clear.frame(height: 0).id("pageTop")
                     }
-                    if let byline {
-                        Text(byline).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+                        pagesPinned = top <= navigationBottom + 0.5
+                    }
+                    pageContent
+                    Link(destination: yahooURL) {
+                        Label("Data from Yahoo Finance", systemImage: "arrow.up.right")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                VStack(spacing: 12) {
-                    rangePicker
-                    hero
-                }
-                catalystReadout
-                StockDigestCard(name: name, move: dayMove, price: model.live.map { $0.money($0.price) }, model: news)
-                HoldingSection(symbol: symbol, chart: model.live)
-                optionsLink
-                tradingSection
-                QuoteNewsSection(symbol: symbol, name: name, instrument: summary?.text("price", "quoteType") ?? model.live?.instrument,
-                                 move: dayMove, price: model.live.map { $0.money($0.price) }, model: news)
-                researchSections
-                SimulatorSection(symbol: symbol, price: model.live?.price, currency: model.live?.currency ?? "USD")
-                Link(destination: yahooURL) {
-                    Label("Data from Yahoo Finance", systemImage: "arrow.up.right")
-                        .font(.caption).foregroundStyle(.secondary)
+                .padding(20)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .safeAreaBar(edge: .top) {
+                if pagesPinned {
+                    pagePicker
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: 760)
                 }
             }
-            .padding(20)
-            .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .onChange(of: page) {
+                // Keep the switcher where it was so a new page starts at its top instead of mid-scroll.
+                if pagesPinned { proxy.scrollTo("pageTop", anchor: .top) }
+            }
         }
-        .scrollDisabled(scrub.index != nil)
+        // Measured outside the switcher's own bar, so showing that bar can't move the line it's compared against.
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { navigationBottom = $0 }
+        .modifier(ScrubScrollLock(scrub: scrub))
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         .animation(.easeOut(duration: 0.2), value: summary != nil)
         .navigationTitle(name)
@@ -234,8 +321,6 @@ struct QuoteDetail: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button("Ask about \(symbol)", systemImage: "bubble.left.and.text.bubble.right") { showingQuestions = true }
-                    Button("Set Price Alert…", systemImage: "bell.badge") { showingAlert = true }
                     NavigationLink { PriceWatchView(initialSymbol: symbol) } label: { Label("Live price and target", systemImage: "waveform.path") }
                     ShareLink(item: yahooURL)
                 } label: { Image(systemName: "ellipsis") }
@@ -250,15 +335,22 @@ struct QuoteDetail: View {
             AskSheet(context: AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) }))
         }
         .onAppear { MarketRecents.add(symbol) }
-        .task(id: "\(model.range.rawValue)|\(name)|\(model.chart?.points.first?.date.timeIntervalSince1970 ?? 0)") {
-            guard let chart = model.chart else { return }
-            await news.loadHistory(name: name, moves: ChartCatalyst.moves(chart: chart), range: model.range)
+        .task(id: symbol) { await news.loadCatalysts() }
+        .onChange(of: model.range) { pickedCatalyst = nil }
+        .navigationDestination(item: $openedStory) { story in
+            StoryDetail(story: story).environment(\.feedStore, FeedStore.shared)
         }
         .asksAbout(AskContext(symbol: symbol, name: name, price: model.live.map { $0.money($0.price) },
                               screen: "The quote page for \(symbol) (\(name))" + (model.live.map { ", showing a price of \($0.money($0.price))" } ?? "") + "."))
         #if DEBUG
         .task {
             if let index = CommandLine.arguments.firstIndex(of: "-chartRange"), let raw = CommandLine.arguments.dropFirst(index + 1).first, let range = ChartRange(rawValue: raw) { model.range = range }
+            if let index = CommandLine.arguments.firstIndex(of: "-quotePage"), let raw = CommandLine.arguments.dropFirst(index + 1).first,
+               let found = QuotePage.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) {
+                try? await Task.sleep(for: .seconds(2))
+                page = found
+            }
+            if CommandLine.arguments.contains("-allStats") { statsExpanded = true }
             if let index = CommandLine.arguments.firstIndex(of: "-filing"), let raw = CommandLine.arguments.dropFirst(index + 1).first {
                 try? await Task.sleep(for: .seconds(1))
                 previewFiling = URL(string: raw)
@@ -278,6 +370,7 @@ struct QuoteDetail: View {
         }
         #endif
         .task { await model.refreshSummary() }
+        .task(priority: .utility) { await model.prefetchAdjacentRanges() }
         .task(id: phase == .active) {
             guard phase == .active else { return }
             while !Task.isCancelled {
@@ -299,47 +392,11 @@ struct QuoteDetail: View {
         }
     }
 
-    @ViewBuilder private var catalystReadout: some View {
-        if let chart = model.chart {
-            let curated = ChartCatalyst.curated(chartEvents(chart), chart: chart, range: model.range)
-            let events = curated.events
-            let mapped = ChartCatalyst.mapped(events, chart: chart, range: model.range)
-            if let index = scrub.index {
-                let calendar: Calendar = {
-                    var calendar = Calendar(identifier: .gregorian)
-                    calendar.timeZone = chart.timeZone
-                    return calendar
-                }()
-                let selected = mapped.filter {
-                    $0.index == index || ($0.event.dateOnly && chart.points.indices.contains(index) && calendar.isDate(chart.points[$0.index].date, inSameDayAs: chart.points[index].date))
-                }.map(\.event)
-                VStack(alignment: .leading, spacing: 8) {
-                    if selected.isEmpty {
-                        Text("No dated events available at this point")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(selected) { event in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label(event.title, systemImage: event.kind.icon)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
-                            if let detail = event.detail { Text(detail).font(.caption) }
-                            Text(event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: chart.timeZone)) + " · " + event.source)
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .glassEffect(.regular, in: .rect(cornerRadius: 22))
-            }
-        }
-    }
-
-    private var hero: some View {
+    private func hero(markers: [ChartCatalyst.Marker]) -> some View {
         Group {
             if let chart = model.chart {
-                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, catalysts: ChartCatalyst.curated(chartEvents(chart), chart: chart, range: model.range).events)
+                PriceChart(chart: chart, range: model.range, live: model.streaming && model.range == .day, scrub: scrub, markers: markers,
+                           picked: pickedCatalyst) { pickedCatalyst = $0 == pickedCatalyst ? nil : $0 }
                     .id(model.range)
                     .transition(.opacity)
             } else if let error = model.error {
@@ -353,56 +410,85 @@ struct QuoteDetail: View {
     }
 
     private var rangePicker: some View {
-        GlassEffectContainer {
-            HStack(spacing: 0) {
-                ForEach(ChartRange.allCases) { range in
-                    let selected = model.range == range
-                    Button {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18)) { model.range = range }
-                    } label: {
-                        Text(range.rawValue)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .background {
-                                if selected {
-                                    Capsule().fill(.fill.secondary)
-                                        .matchedGeometryEffect(id: "range", in: rangeNamespace)
-                                }
-                            }
-                            .contentShape(.capsule)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(range.caption)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+        GlassSegments(items: ChartRange.allCases, selection: $model.range, title: \.rawValue, accessibility: \.caption)
+    }
+
+    private var pagePicker: some View {
+        GlassSegments(items: pages, selection: $page, title: \.rawValue, accessibility: \.rawValue)
+    }
+
+    /// Pages that have something to show for this instrument; Financials and Profile appear once the summary arrives.
+    private var pages: [QuotePage] {
+        var pages: [QuotePage] = [.overview, .news]
+        guard let summary else { return pages }
+        if summary.value("earnings", "earningsChart") != nil || summary.raw("summaryDetail", "trailingPE") != nil
+            || summary.raw("financialData", "totalRevenue") != nil || summary.raw("summaryDetail", "dividendRate") != nil {
+            pages.append(.financials)
+        }
+        if summary.text("assetProfile", "longBusinessSummary") != nil || summary.text("assetProfile", "description") != nil
+            || summary.text("assetProfile", "sector") != nil || summary.value("fundProfile", "family") != nil
+            || !(summary.value("topHoldings", "holdings")?.array ?? []).isEmpty {
+            pages.append(.profile)
+        }
+        return pages
+    }
+
+    private var visiblePage: QuotePage { pages.contains(page) ? page : .overview }
+
+    @ViewBuilder private var pageContent: some View {
+        let price = model.live.map { $0.money($0.price) }
+        let instrument = summary?.text("price", "quoteType") ?? model.live?.instrument
+        switch visiblePage {
+        case .overview:
+            HoldingSection(symbol: symbol, chart: model.live)
+            StockDigestCard(name: name, move: dayMove, price: price, model: news)
+            QuoteNewsSection(symbol: symbol, name: name, instrument: instrument, move: dayMove, price: price, model: news,
+                             preview: 3, onShowAll: { page = .news })
+            keyStats
+            if let summary { analysts(summary) }
+            SimulatorSection(symbol: symbol, price: model.live?.price, currency: model.live?.currency ?? "USD")
+        case .news:
+            QuoteNewsSection(symbol: symbol, name: name, instrument: instrument, move: dayMove, price: price, model: news)
+        case .financials:
+            if let summary { financialSections(summary) }
+        case .profile:
+            if let summary {
+                about(summary)
+                fund(summary)
+            }
+        }
+    }
+
+    private var actions: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if let contract = OptionSymbol(symbol) {
+                    actionTile(contract.underlying, systemImage: "arrow.up.forward") { holding = MarketSymbol(id: contract.underlying) }
+                        .accessibilityLabel("Open underlying \(contract.underlying)")
+                } else if ["EQUITY", "ETF", "INDEX"].contains(summary?.text("price", "quoteType") ?? model.live?.instrument) {
+                    actionTile("Options", systemImage: "list.bullet.rectangle") { showingOptions = true }
                 }
+                if summary?.text("price", "quoteType") == "EQUITY", !symbol.contains(".") {
+                    actionTile("Filings", systemImage: "doc.text.magnifyingglass") { showingFilings = true }
+                }
+                actionTile("Alert", systemImage: "bell") { showingAlert = true }
+                    .accessibilityLabel("Set price alert")
+                actionTile("Ask", systemImage: "bubble.left.and.text.bubble.right") { showingQuestions = true }
+                    .accessibilityLabel("Ask about \(symbol)")
             }
-            .padding(3)
-            .glassEffect(.regular.interactive(), in: .capsule)
         }
-        .sensoryFeedback(.selection, trigger: model.range)
+        .animation(.easeOut(duration: 0.2), value: summary != nil)
     }
 
-    @ViewBuilder
-    private var optionsLink: some View {
-        if let contract = OptionSymbol(symbol) {
-            linkRow("Underlying \(contract.underlying)") { holding = MarketSymbol(id: contract.underlying) }
-        } else if ["EQUITY", "ETF", "INDEX"].contains(summary?.text("price", "quoteType") ?? model.live?.instrument) {
-            linkRow("Options chain") { showingOptions = true }
-        }
-    }
-
-    private func linkRow(_ title: String, action: @escaping () -> Void) -> some View {
+    private func actionTile(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
-                Text(title).font(.body.weight(.semibold))
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            VStack(spacing: 4) {
+                Image(systemName: systemImage).font(.body.weight(.medium)).frame(height: 22)
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .contentShape(.rect(cornerRadius: 22))
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .contentShape(.rect(cornerRadius: 18))
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
         }
         .buttonStyle(.plain)
     }
@@ -432,51 +518,61 @@ struct QuoteDetail: View {
         case "MUTUALFUND": "Fund"
         case let other: other?.capitalized
         }
-        return Text([exchange, kind, model.live?.currency].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+        let detail = summary?.text("assetProfile", "industryDisp") ?? summary?.text("assetProfile", "industry")
+            ?? summary?.text("defaultKeyStatistics", "category") ?? kind
+        let currency = model.live?.currency == "USD" ? nil : model.live?.currency
+        return Text([detail, exchange, currency].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
             .font(.footnote)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
     }
 
-    private var byline: String? {
-        guard let summary else { return nil }
-        let parts = [summary.text("assetProfile", "sectorDisp") ?? summary.text("assetProfile", "sector"),
-                     summary.text("assetProfile", "industryDisp") ?? summary.text("assetProfile", "industry"),
-                     summary.text("defaultKeyStatistics", "category")].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
+    /// The numbers people check first lead; everything else waits behind "Show all".
     @ViewBuilder
-    private var tradingSection: some View {
+    private var keyStats: some View {
         let summary = summary
         let day = model.live
-        let trading = stats([
+        let all = stats([
             ("Open", summary?.text("summaryDetail", "open") ?? day?.open.map { day!.money($0) }),
-            ("Prev close", summary?.text("summaryDetail", "previousClose") ?? day?.previousClose.map { day!.money($0) }),
-            ("Day range", span(summary?.text("summaryDetail", "dayLow"), summary?.text("summaryDetail", "dayHigh"))
-                ?? span(day?.dayLow.map { day!.money($0) }, day?.dayHigh.map { day!.money($0) })),
+            ("High", summary?.text("summaryDetail", "dayHigh") ?? day?.dayHigh.map { day!.money($0) }),
+            ("Low", summary?.text("summaryDetail", "dayLow") ?? day?.dayLow.map { day!.money($0) }),
             ("Volume", summary?.text("summaryDetail", "volume") ?? day?.volume.map { $0.formatted(.number.notation(.compactName)) }),
-            ("Avg volume", summary?.text("summaryDetail", "averageVolume")),
             ("Market cap", summary?.text("summaryDetail", "marketCap") ?? summary?.text("price", "marketCap")),
+            ("P/E", summary?.text("summaryDetail", "trailingPE")),
+            ("Open interest", summary?.text("summaryDetail", "openInterest")),
+            ("Expires", summary?.day("summaryDetail", "expireDate")),
+            ("24h volume", summary?.text("summaryDetail", "volume24Hr")),
+            ("Circulating", summary?.text("summaryDetail", "circulatingSupply")),
+            ("Prev close", summary?.text("summaryDetail", "previousClose") ?? day?.previousClose.map { day!.money($0) }),
+            ("Avg volume", summary?.text("summaryDetail", "averageVolume")),
+            ("Yield", summary?.text("summaryDetail", "dividendYield") ?? summary?.text("summaryDetail", "yield")),
             ("Bid", quote("bid", "bidSize")),
             ("Ask", quote("ask", "askSize")),
             ("Beta", summary?.text("summaryDetail", "beta")),
             ("52W change", summary?.text("defaultKeyStatistics", "52WeekChange")),
             ("50-day avg", summary?.text("summaryDetail", "fiftyDayAverage")),
             ("200-day avg", summary?.text("summaryDetail", "twoHundredDayAverage")),
-            ("Open interest", summary?.text("summaryDetail", "openInterest")),
-            ("Expires", summary?.day("summaryDetail", "expireDate")),
-            ("Circulating", summary?.text("summaryDetail", "circulatingSupply")),
             ("Max supply", summary?.text("summaryDetail", "maxSupply")),
-            ("24h volume", summary?.text("summaryDetail", "volume24Hr")),
             ("All-time high", summary?.text("summaryDetail", "allTimeHigh")),
         ])
         let low = summary?.raw("summaryDetail", "fiftyTwoWeekLow") ?? day?.yearLow
         let high = summary?.raw("summaryDetail", "fiftyTwoWeekHigh") ?? day?.yearHigh
-        QuoteSection("Trading") {
-            if let low, let high, let price = day?.price, let day {
-                RangeBar(title: "52-week range", low: low, high: high, value: price, format: day.money)
+        if !all.isEmpty || low != nil {
+            QuoteSection("Key stats") {
+                StatGrid(stats: statsExpanded ? all : Array(all.prefix(6)), notes: tradingNotes, columns: 3)
+                if let low, let high, let price = day?.price, let day {
+                    RangeBar(title: "52-week range", low: low, high: high, value: price, format: day.money)
+                        .padding(.top, 4)
+                }
+                if all.count > 6 {
+                    Button(statsExpanded ? "Show fewer" : "Show all \(all.count) stats") {
+                        withAnimation(.easeOut(duration: 0.2)) { statsExpanded.toggle() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .tint(Color.wireAccent)
+                    .frame(minHeight: 36)
+                }
             }
-            StatGrid(stats: trading, notes: tradingNotes)
         }
     }
 
@@ -521,11 +617,9 @@ struct QuoteDetail: View {
     }
 
     @ViewBuilder
-    private var researchSections: some View {
-        if let summary {
-            analysts(summary)
+    private func financialSections(_ summary: QuoteSummary) -> some View {
+        Group {
             earnings(summary)
-            filings(summary)
             let valuation = stats([
                 ("P/E (TTM)", summary.text("summaryDetail", "trailingPE")),
                 ("Forward P/E", summary.text("summaryDetail", "forwardPE") ?? summary.text("defaultKeyStatistics", "forwardPE")),
@@ -559,7 +653,6 @@ struct QuoteDetail: View {
                 ("Return on assets", summary.text("financialData", "returnOnAssets")),
             ])
             if !financials.isEmpty { QuoteSection("Financials") { StatGrid(stats: financials) } }
-            fund(summary)
             let dividends = stats([
                 ("Dividend", summary.text("summaryDetail", "dividendRate")),
                 ("Yield", summary.text("summaryDetail", "dividendYield")),
@@ -585,7 +678,6 @@ struct QuoteDetail: View {
                 ("Short as of", summary.day("defaultKeyStatistics", "dateShortInterest")),
             ])
             if !ownership.isEmpty { QuoteSection("Ownership & short interest") { StatGrid(stats: ownership) } }
-            about(summary)
         }
     }
 
@@ -650,27 +742,6 @@ struct QuoteDetail: View {
                                                 revenue: calendar?["revenueAverage"]?.text)
         return quarters + [EarningsQuarter(id: "Next", actual: nil, estimate: estimate, surprise: nil, fiscalQuarter: nil,
                                            reported: nil, revenue: nil, earnings: nil, upcoming: upcoming)]
-    }
-
-    @ViewBuilder
-    private func filings(_ summary: QuoteSummary) -> some View {
-        if summary.text("price", "quoteType") == "EQUITY", !symbol.contains(".") {
-            Button { showingFilings = true } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "doc.text.magnifyingglass").font(.title3).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Reported results and filings").font(.subheadline.weight(.semibold))
-                        Text("Revenue as filed, earnings releases, 10-Qs and 10-Ks").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 14)
-                .contentShape(.rect)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-            }
-            .buttonStyle(.plain)
-        }
     }
 
     @ViewBuilder
@@ -861,6 +932,54 @@ struct QuoteSection<Content: View>: View {
     }
 }
 
+enum QuotePage: String, CaseIterable, Identifiable {
+    case overview = "Overview", news = "News", financials = "Financials", profile = "Profile"
+    var id: Self { self }
+}
+
+/// A capsule segmented control on glass, with the selection sliding between segments.
+private struct GlassSegments<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    let accessibility: (Item) -> String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var namespace
+
+    var body: some View {
+        GlassEffectContainer {
+            HStack(spacing: 0) {
+                ForEach(items, id: \.self) { item in
+                    let selected = selection == item
+                    Button {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18)) { selection = item }
+                    } label: {
+                        Text(title(item))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .background {
+                                if selected {
+                                    Capsule().fill(.fill.secondary)
+                                        .matchedGeometryEffect(id: "selection", in: namespace)
+                                }
+                            }
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accessibility(item))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .sensoryFeedback(.selection, trigger: selection)
+    }
+}
+
 struct StatNote {
     let text: String
     let tint: Color
@@ -869,9 +988,10 @@ struct StatNote {
 struct StatGrid: View {
     let stats: [(String, String)]
     var notes: [String: StatNote] = [:]
+    var columns = 2
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 16, alignment: .topLeading), GridItem(.flexible(), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 14) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .topLeading), count: columns), alignment: .leading, spacing: 14) {
             ForEach(stats, id: \.0) { label, value in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label).font(.caption).foregroundStyle(.secondary)
@@ -1229,6 +1349,67 @@ extension MarketChart {
     }
 }
 
+/// Several events can share one bar in longer ranges. One tap reveals all of them.
+private struct CatalystCard: View {
+    let events: [ChartCatalyst]
+    let zone: TimeZone
+    let open: (Story) -> Void
+    let close: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 4) {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(events) { event in
+                    if let story = event.story {
+                        Button { open(story) } label: {
+                            HStack {
+                                details(event)
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens the story")
+                    } else {
+                        details(event)
+                    }
+                }
+            }
+            .padding(.vertical, 14)
+            Button(action: close) {
+                Image(systemName: "xmark").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
+        }
+        .padding(.leading, 14)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+
+    private func details(_ event: ChartCatalyst) -> some View {
+        let date = event.date.formatted(event.dateOnly ? Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt) : Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: zone))
+        let severity = event.story.map { $0.priority.capitalized + " · " } ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            Label(event.title, systemImage: event.kind.icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(event.kind == .earnings ? Color.orange : Color.primary)
+            if let detail = event.detail { Text(detail).font(.caption) }
+            Text(severity + event.source + " · " + date).font(.caption2).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ScrubScrollLock: ViewModifier {
+    let scrub: Scrub
+
+    func body(content: Content) -> some View {
+        content.scrollDisabled(scrub.active)
+    }
+}
+
 private struct QuoteHeader: View {
     let chart: MarketChart
     let live: MarketChart?
@@ -1331,11 +1512,12 @@ private struct PriceChart: View {
     let range: ChartRange
     let live: Bool
     let scrub: Scrub
-    let catalysts: [ChartCatalyst]
+    let markers: [ChartCatalyst.Marker]
+    let picked: ChartCatalyst.Marker.ID?
+    let pick: (ChartCatalyst.Marker.ID) -> Void
 
     var body: some View {
         let points = chart.points
-        let markers = ChartCatalyst.mapped(catalysts, chart: chart, range: range)
         let reference = chart.reference(for: range)
         let overnight = range == .day ? chart.currentOvernightTrade() : nil
         let overnightX = overnight.flatMap { trade in
@@ -1371,14 +1553,14 @@ private struct PriceChart: View {
                         .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 }
             }
-            // News dots mark only the headline picked for a large move, so they stay small and quiet; earnings, dividends and splits keep a lettered badge.
+            // Earnings, dividends and splits keep a lettered badge.
             ForEach(markers) { marker in
                 let news = marker.event.kind == .news
-                let selected = scrub.index == marker.index
+                let selected = marker.id == picked
                 PointMark(x: .value("Event", marker.index), y: .value("Price", points[marker.index].close))
-                    .symbolSize(selected ? 90 : news ? 30 : 44)
-                    .foregroundStyle(marker.event.kind == .earnings ? Color.orange : Color.secondary)
-                    .opacity(news && !selected ? 0.8 : 1)
+                    .symbolSize(selected ? 90 : news ? 40 : 44)
+                    .foregroundStyle(marker.event.kind == .earnings ? Color.orange : news ? Color.primary : Color.secondary)
+                    .opacity(news && !selected ? 0.75 : 1)
                     .annotation(position: .bottom, spacing: 4) {
                         if !news {
                             Text(marker.event.kind.badge)
@@ -1407,14 +1589,6 @@ private struct PriceChart: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-            }
-            if live, overnight == nil, scrub.index == nil, let last = points.last {
-                PointMark(x: .value("Time", last.id), y: .value("Price", last.close))
-                    .symbolSize(150)
-                    .foregroundStyle(tint.opacity(0.25))
-                PointMark(x: .value("Time", last.id), y: .value("Price", last.close))
-                    .symbolSize(40)
-                    .foregroundStyle(tint)
             }
             if range == .day, let reference {
                 RuleMark(y: .value("Previous close", reference))
@@ -1452,7 +1626,13 @@ private struct PriceChart: View {
         }
         .chartLegend(.hidden)
         .chartOverlay { proxy in
-            ScrubOverlay(proxy: proxy, chart: chart, range: range, tint: tint, scrub: scrub)
+            ScrubOverlay(proxy: proxy, chart: chart, range: range, tint: tint, scrub: scrub,
+                         liveDot: live && overnight == nil, markers: markers, pick: pick)
+        }
+        .accessibilityActions {
+            ForEach(markers) { marker in
+                Button(marker.event.title) { pick(marker.id) }
+            }
         }
         .accessibilityLabel("\(chart.symbol) price chart, \(range.caption)")
         .accessibilityValue(overnight.map { "Overnight \(chart.money($0.price)), \($0.date.formatted(range.stampStyle(chart.timeZone)))" } ?? "")
@@ -1484,6 +1664,11 @@ private struct ScrubOverlay: View {
     let range: ChartRange
     let tint: Color
     let scrub: Scrub
+    /// The streaming price's dot at the latest bar, hidden while a point is held.
+    let liveDot: Bool
+    /// Plotted events; a tap near one picks it. Scrubbing ignores them.
+    let markers: [ChartCatalyst.Marker]
+    let pick: (ChartCatalyst.Marker.ID) -> Void
 
     var body: some View {
         GeometryReader { geometry in
@@ -1510,11 +1695,34 @@ private struct ScrubOverlay: View {
                         .glassEffect(.regular, in: .capsule)
                         .fixedSize()
                         .position(x: min(max(plot.minX + x, plot.minX + 80), plot.maxX - 80), y: plot.minY - 6)
+                } else if liveDot, let last = chart.points.last,
+                          let x = proxy.position(forX: last.id), let y = proxy.position(forY: last.close) {
+                    // symbolSize 150 and 40 in the chart's own units: a soft halo around a solid dot.
+                    Circle()
+                        .fill(tint.opacity(0.25))
+                        .frame(width: 14, height: 14)
+                        .overlay(Circle().fill(tint).frame(width: 7, height: 7))
+                        .position(x: plot.minX + x, y: plot.minY + y)
+                        .allowsHitTesting(false)
                 }
             }
             .gesture(ScrubGesture { location in update(location?.x, plot: plot) })
+            .gesture(SpatialTapGesture().onEnded { tap in
+                if let marker = nearestMarker(to: tap.location, plot: plot) { pick(marker.id) }
+            })
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: scrub.index != nil) { _, active in active }
+        .sensoryFeedback(.impact(weight: .light), trigger: scrub.active) { _, active in active }
+    }
+
+    /// The event dot within a fingertip of the tap, nearest first.
+    private func nearestMarker(to location: CGPoint, plot: CGRect) -> ChartCatalyst.Marker? {
+        markers.compactMap { marker -> (ChartCatalyst.Marker, CGFloat)? in
+            guard chart.points.indices.contains(marker.index), let x = proxy.position(forX: marker.index),
+                  let y = proxy.position(forY: chart.points[marker.index].close) else { return nil }
+            let distance = hypot(plot.minX + x - location.x, plot.minY + y - location.y)
+            return distance <= 24 ? (marker, distance) : nil
+        }
+        .min { $0.1 < $1.1 }?.0
     }
 
     private func update(_ location: CGFloat?, plot: CGRect) {
@@ -1522,11 +1730,10 @@ private struct ScrubOverlay: View {
         if location == nil, CommandLine.arguments.contains("-chartKeepSelection") { return }
         #endif
         guard let location, !chart.points.isEmpty else {
-            scrub.index = nil
+            scrub.set(nil)
             return
         }
         let raw = proxy.value(atX: location - plot.minX, as: Int.self) ?? 0
-        let index = min(max(raw, 0), chart.points.count - 1)
-        if scrub.index != index { scrub.index = index }
+        scrub.set(min(max(raw, 0), chart.points.count - 1))
     }
 }

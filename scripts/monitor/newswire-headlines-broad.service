@@ -1,0 +1,10 @@
+[Unit]
+Description=Newswire Tier-2 broad headlines monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/newswire
+ExecStart=/usr/bin/node %h/newswire/scripts/monitor/run.mjs --only=headlines --tier=broad --no-impacts
+TimeoutStartSec=120
+UMask=0077

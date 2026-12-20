@@ -91,6 +91,7 @@ extension NewswireAPI {
     }
     private var fetchedAt: [String: Date] = [:]
     private var queued: Set<String> = []
+    private var inFlight: Set<String> = []
     private var flushing: Task<Void, Never>?
     private var resolving: Set<String> = []
 
@@ -143,17 +144,24 @@ extension NewswireAPI {
         let known = Set(peekSymbols(for: story, limit: 16))
         let explicit = TickerScanner.symbols(in: text).filter { !known.contains($0) }
         var found: [String] = []
-        if !explicit.isEmpty {
-            let capped = Array(explicit.prefix(24))
-            for start in stride(from: 0, to: capped.count, by: 12) {
-                let batch = Array(capped[start..<min(start + 12, capped.count)])
-                if let quotes = try? await api.quotes(symbols: batch) {
-                    store(quotes)
-                    found += batch.filter { symbol in quotes.contains { $0.symbol == symbol } }
-                }
+        let capped = Array(explicit.prefix(24))
+        let batches = stride(from: 0, to: capped.count, by: 12).map { Array(capped[$0..<min($0 + 12, capped.count)]) }
+        async let explicitResults: [([String], [Quote])] = withTaskGroup(of: ([String], [Quote]?).self) { group in
+            for batch in batches {
+                group.addTask { (batch, try? await api.quotes(symbols: batch)) }
             }
+            var collected: [([String], [Quote])] = []
+            for await (batch, quotes) in group {
+                if let quotes { collected.append((batch, quotes)) }
+            }
+            return collected
         }
-        if story.tickers.isEmpty, let named = try? await api.quotes(text: String(text.prefix(1500))) {
+        async let namedTask: [Quote]? = story.tickers.isEmpty ? (try? await api.quotes(text: String(text.prefix(1500)))) : nil
+        for (batch, quotes) in await explicitResults {
+            store(quotes)
+            found += batch.filter { symbol in quotes.contains { $0.symbol == symbol } }
+        }
+        if let named = await namedTask {
             store(named)
             found += named.map(\.symbol)
         }
@@ -175,31 +183,34 @@ extension NewswireAPI {
     }
 
     func want(_ symbols: [String]) {
-        let needed = symbols.filter { stale($0) }
+        let needed = symbols.filter { stale($0) && !inFlight.contains($0) }
         guard !needed.isEmpty else { return }
         queued.formUnion(needed)
         guard flushing == nil else { return }
         flushing = Task {
-            try? await Task.sleep(for: .milliseconds(200))
-            let batch = Array(queued.prefix(12))
-            queued.subtract(batch)
+            try? await Task.sleep(for: .milliseconds(150))
+            let all = Array(queued)
+            queued.removeAll()
             flushing = nil
-            await fetch(batch)
+            await fetchBatches(all)
             if !queued.isEmpty { want(Array(queued)) }
         }
     }
 
     func load(_ story: Story) async {
         if !story.tickers.isEmpty || resolvedBook[story.id] != nil {
-            await fetch(candidates(for: story).filter { stale($0) })
+            await fetchBatches(candidates(for: story).filter { stale($0) })
             return
         }
         guard let api, !resolving.contains(story.id) else { return }
         resolving.insert(story.id)
         defer { resolving.remove(story.id) }
         let text = "\(story.title)\n\(StoryHTML.plainText(story.summary))"
-        await fetch(headline(story).filter { stale($0) })
-        guard let found = try? await api.quotes(text: text) else { return }
+        let headlineSymbols = headline(story).filter { stale($0) }
+        async let headlineFetch: Void = fetchBatches(headlineSymbols)
+        async let namedFetch: [Quote]? = try? await api.quotes(text: text)
+        _ = await headlineFetch
+        guard let found = await namedFetch else { return }
         store(found)
         setResolved(found.map(\.symbol), for: story.id)
     }
@@ -207,23 +218,38 @@ extension NewswireAPI {
     func refresh(_ story: Story) async {
         let symbols = peekSymbols(for: story, limit: 16)
         guard symbols.contains(where: { quoteBook[$0]?.isLive ?? true }) else { return }
-        let needed = symbols.filter { stale($0) }
-        for start in stride(from: 0, to: needed.count, by: 12) {
-            await fetch(Array(needed[start..<min(start + 12, needed.count)]))
+        await fetchBatches(symbols.filter { stale($0) })
+    }
+
+    private func fetchBatches(_ symbols: [String]) async {
+        let unique = symbols.filter { !inFlight.contains($0) }
+        guard !unique.isEmpty else { return }
+        let batches = stride(from: 0, to: unique.count, by: 12).map { Array(unique[$0..<min($0 + 12, unique.count)]) }
+        if batches.count == 1, let only = batches.first {
+            await fetch(only)
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for batch in batches {
+                group.addTask { await self.fetch(batch) }
+            }
         }
     }
 
     private func fetch(_ symbols: [String]) async {
+        let fresh = symbols.filter { inFlight.insert($0).inserted }
+        guard !fresh.isEmpty else { return }
+        defer { inFlight.subtract(fresh) }
         #if DEBUG && targetEnvironment(simulator)
-        if !symbols.isEmpty, ProcessInfo.processInfo.environment["NEWSWIRE_TEST_QUOTES"] != nil {
+        if ProcessInfo.processInfo.environment["NEWSWIRE_TEST_QUOTES"] != nil {
             try? await Task.sleep(for: .milliseconds(150))
-            store(symbols.map(Self.synthetic))
+            store(fresh.map(Self.synthetic))
             return
         }
         #endif
-        guard !symbols.isEmpty, let api, let found = try? await api.quotes(symbols: symbols) else { return }
+        guard let api, let found = try? await api.quotes(symbols: fresh) else { return }
         store(found)
-        for symbol in symbols where fetchedAt[symbol] == nil { fetchedAt[symbol] = .now }
+        for symbol in fresh where fetchedAt[symbol] == nil { fetchedAt[symbol] = .now }
     }
 
     func confirm(_ symbols: [String]) async throws -> [Quote] {
@@ -239,6 +265,10 @@ extension NewswireAPI {
     private static func synthetic(_ symbol: String) -> Quote {
         let move = Double.random(in: -4...4)
         return Quote(symbol: symbol, name: symbol + " Corp", match: nil, currency: "USD", exchange: "NMS", state: "regular", price: 100 + move, change: move, changePercent: move, previousClose: 100, time: .now, extended: nil, points: (0..<40).map { _ in Double.random(in: 95...105) }, extendedPoints: [], url: URL(string: "https://example.com/\(symbol)")!)
+    }
+
+    func seedPreview(_ found: [Quote]) {
+        store(found)
     }
     #endif
 

@@ -23,7 +23,22 @@ jobs:
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - name: Worker, monitor and service checks
+        run: npm run check
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: scripts/crawler/package-lock.json
+      - run: npm ci --prefix scripts/crawler
+      - run: scripts/crawler/node_modules/.bin/playwright install --with-deps chromium
+      - name: Reader navigation and offline recovery
+        run: NODE_PATH="$PWD/scripts/crawler/node_modules" node scripts/test-web-navigation.cjs
 
   ios:
     runs-on: xcode-27
@@ -37,7 +52,16 @@ jobs:
       - uses: actions/checkout@v5
       - run: brew install xcodegen
       - run: xcodegen generate
-      - name: Build
+      - name: App behavior and safety checks
         run: |
-          xcodebuild build -project Newswire.xcodeproj -scheme Newswire -destination 'generic/platform=iOS Simulator' \
-            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, group in sorted(devices.items(), reverse=True)
+                     if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 26
+                     for d in group if d["name"].startswith("iPhone")))')
+          xcodebuild test -project Newswire.xcodeproj -scheme Newswire -destination "platform=iOS Simulator,id=$device" \
+            -only-testing:NewswireTests -only-testing:SessionUITests/SoFiUITests \
+            -only-testing:SessionUITests/MarketDockUITests/testSavedWireAndBrainStoriesPersistAndCanBeRemoved \
+            -only-testing:SessionUITests/MarketDockUITests/testSearchTabRetriesUnavailableResults \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -quiet

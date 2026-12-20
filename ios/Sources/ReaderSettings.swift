@@ -11,6 +11,8 @@ import UIKit
     static let processingTaskID = "com.brycecole.newswire.process"
 
     var stories: [Story] = []
+    private(set) var wirePartition = StoryRanking.WirePartition(top: [], wire: [], days: [])
+    private(set) var yourStoryIDs: Set<String> = []
     var cursor: String?
     /// A first-page fetch is in flight.
     var loading = false
@@ -57,6 +59,15 @@ import UIKit
         var stories: [Story]
         var cursor: String?
         var fetchedAt: Date?
+        /// Top Today and "yours" as last ranked, so a restored feed draws without re-scoring every story.
+        var top: [String]? = nil
+        var yours: [String]? = nil
+    }
+
+    /// The unfiltered feed on its own, small enough to read on the main thread before the first frame.
+    private nonisolated struct HomeSnapshot: Codable, Sendable {
+        var key: String
+        var page: PageSnapshot
     }
 
     private static var snapshots: [String: PageSnapshot] = [:]
@@ -86,7 +97,22 @@ import UIKit
         }
         #endif
         displayedKey = cacheKey
+        restoreHome()
         restoring = Task { await restore() }
+    }
+
+    /// Puts the last home feed on screen synchronously, so launch never shows an empty feed while caches load.
+    private func restoreHome() {
+        guard cacheKey == Self.key(serverURL: serverURL),
+              let data = try? Data(contentsOf: Self.homeFileURL()),
+              let home = try? JSONDecoder().decode(HomeSnapshot.self, from: data),
+              home.key == cacheKey, let top = home.page.top, !home.page.stories.isEmpty else { return }
+        if Self.snapshots[cacheKey] == nil { Self.snapshots[cacheKey] = home.page }
+        WireHeadlineRewriter.shared.loadNow()
+        restoreCache()
+        wirePartition = StoryRanking.restored(stories, topIDs: top)
+        yourStoryIDs = Set(home.page.yours ?? [])
+        restored = true
     }
 
     /// Resolves once the cached feed (and the summary cache its rows read) has been loaded off the main thread.
@@ -95,51 +121,62 @@ import UIKit
     }
 
     private func restore() async {
-        let summaries = Task { await Summarizer.shared.load() }
-        let loaded = await Self.readSnapshots()
-        await summaries.value
-        for (key, value) in loaded where Self.snapshots[key] == nil { Self.snapshots[key] = value }
+        // Load summaries concurrently without blocking first paint of the wire feed.
+        Task { await Summarizer.shared.load() }
+        async let wireHeadlines: Void = WireHeadlineRewriter.shared.load()
+        async let loaded = Self.readSnapshots()
+        let snapshots = await loaded
+        await wireHeadlines
+        for (key, value) in snapshots where Self.snapshots[key] == nil { Self.snapshots[key] = value }
         restoreCache()
-        let current = generation
-        let cached = stories
-        let ranked = await rank(cached, query: query)
-        if generation == current && stories == cached { stories = ranked }
+        await rebuildPartition()
         restored = true
     }
 
-    /// Application Support rather than Caches: iOS purges Caches under storage pressure, which left the feed empty whenever a load failed.
-    nonisolated private static func cacheFileURL() -> URL {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appending(path: "newswire-pages.json")
+    func rebuildPartition(now: Date = .now) async {
+        let current = generation
+        let snapshot = stories
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(snapshot, topLimit: 5, holdings: held, symbols: watched, now: now)
+        guard generation == current, stories == snapshot else { return }
+        wirePartition = built.partition
+        yourStoryIDs = built.yourStoryIDs
+        rememberRanking()
     }
 
-    nonisolated private static var legacyCacheFileURL: URL {
+    /// Keeps the saved Top Today in step with the screen (a new day, a changed watchlist) so the next launch matches it.
+    private func rememberRanking() {
+        guard query.isEmpty, var page = Self.snapshots[cacheKey] else { return }
+        let ids = Set(page.stories.map(\.id))
+        let top = wirePartition.top.map(\.id).filter(ids.contains)
+        let yours = yourStoryIDs.filter(ids.contains).sorted()
+        guard page.top != top || page.yours != yours else { return }
+        page.top = top
+        page.yours = yours
+        Self.snapshots[cacheKey] = page
+        Self.persist()
+    }
+
+    nonisolated private static func cacheFileURL() -> URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-pages.json")
     }
 
+    nonisolated private static func homeFileURL() -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "newswire-home.json")
+    }
+
     @concurrent nonisolated private static func readSnapshots() async -> [String: PageSnapshot] {
-        for url in [cacheFileURL(), legacyCacheFileURL] {
-            if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) {
-                return decoded
-            }
-        }
-        return [:]
+        guard let data = try? Data(contentsOf: cacheFileURL()),
+              let decoded = try? JSONDecoder().decode([String: PageSnapshot].self, from: data) else { return [:] }
+        return decoded
     }
 
     private var cachedSelection: PageSnapshot? {
         if let snapshot = Self.snapshots[cacheKey] { return snapshot }
-        guard query.isEmpty, filters.isEmpty, let all = Self.lastFullFeed(serverURL: serverURL) else { return nil }
-        // Nothing saved for this exact view: show the last full feed read (narrowed to the category) so a failed load still shows stories.
-        let stories = category.isEmpty ? all.stories : all.stories.filter { $0.category == category }
-        return PageSnapshot(stories: stories, cursor: nil, fetchedAt: nil)
-    }
-
-    /// The unfiltered feed for this server, or failing that the newest unfiltered feed saved from any server.
-    private static func lastFullFeed(serverURL: String) -> PageSnapshot? {
-        if let snapshot = snapshots[key(serverURL: serverURL)] { return snapshot }
-        return snapshots.filter { $0.key.hasPrefix("feed|") && $0.key.hasSuffix("||") && !$0.value.stories.isEmpty }
-            .max { ($0.value.fetchedAt ?? .distantPast) < ($1.value.fetchedAt ?? .distantPast) }?.value
+        guard !category.isEmpty, query.isEmpty, filters.isEmpty,
+              let all = Self.snapshots[Self.key(serverURL: serverURL)] else { return nil }
+        return PageSnapshot(stories: all.stories.filter { $0.category == category }, cursor: nil, fetchedAt: nil)
     }
 
     private func restoreCache() {
@@ -157,7 +194,13 @@ import UIKit
         // Search results are transient; persisting them would grow the cache with every query typed.
         guard query.isEmpty else { return }
         if saved.count > Self.maxSavedStories { saved = (Self.maxSavedStories, nil) }
-        Self.snapshots[cacheKey] = PageSnapshot(stories: Array(stories.prefix(saved.count)), cursor: saved.cursor, fetchedAt: lastUpdated)
+        let kept = Array(stories.prefix(saved.count))
+        let keptIDs = Set(kept.map(\.id))
+        Self.snapshots[cacheKey] = PageSnapshot(
+            stories: kept, cursor: saved.cursor, fetchedAt: lastUpdated,
+            top: wirePartition.top.map(\.id).filter(keptIDs.contains),
+            yours: yourStoryIDs.filter(keptIDs.contains).sorted()
+        )
         Self.persist()
         publishWidget()
     }
@@ -176,9 +219,12 @@ import UIKit
         let kept = snapshots.sorted { ($0.value.fetchedAt ?? .distantPast) > ($1.value.fetchedAt ?? .distantPast) }.prefix(maxSnapshots)
         snapshots = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
         let all = snapshots
+        let homeKey = key(serverURL: resolvedServerURL())
+        let home = all[homeKey].map { HomeSnapshot(key: homeKey, page: $0) }
         return Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(all) else { return }
-            try? data.write(to: Self.cacheFileURL(), options: .atomic)
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(all) { try? data.write(to: Self.cacheFileURL(), options: .atomic) }
+            if let home, let data = try? encoder.encode(home) { try? data.write(to: Self.homeFileURL(), options: .atomic) }
         }
     }
 
@@ -229,9 +275,21 @@ import UIKit
         Self.scheduleProcessing()
         let work = Task {
             await backgroundRefresh()
+            guard !Task.isCancelled else { return }
             let top = Array(stories.prefix(40))
-            await Summarizer.shared.prepare(top, summarize: true)
-            await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
+            async let headlines: Void = WireHeadlineRewriter.shared.prepare(top, limit: 30)
+            async let summaries: Void = Summarizer.shared.prepare(top, summarize: true)
+            async let thumbs: Void = ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
+            let quantSymbols = QuantStore.symbols
+            async let quantAll: Void = {
+                for sym in quantSymbols {
+                    guard !Task.isCancelled else { return }
+                    await QuantStore.shared.refresh(symbol: sym)
+                }
+            }()
+            async let researchAll: Void = MarketResearchCache.warm(symbols: ["SPY", "QQQ"])
+            async let quotesAll: Void = Self.warmPriorityQuotes(limit: 8)
+            _ = await (headlines, summaries, thumbs, quantAll, researchAll, quotesAll)
         }
         task.expirationHandler = Self.canceller(work)
         await work.value
@@ -243,26 +301,74 @@ import UIKit
         { work.cancel() }
     }
 
+    /// Top held, watched, and index symbols to keep warm in the chart + summary cache.
+    static func warmPriorityQuotes(limit: Int) async {
+        let held = PortfolioStore.shared.snapshot.positions
+            .filter { $0.option == nil && $0.quantity != 0 }
+            .sorted { ($0.value ?? 0) > ($1.value ?? 0) }
+            .map { $0.proxySymbol ?? $0.symbol.uppercased() }
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for sym in held + Watchlist.shared.symbols + ["SPY", "QQQ"] {
+            let clean = sym.trimmingCharacters(in: CharacterSet(charactersIn: "$ ")).uppercased()
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            ordered.append(clean)
+            if ordered.count >= limit { break }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for sym in ordered {
+                group.addTask {
+                    guard !Task.isCancelled else { return }
+                    await MarketClient.warmQuote(sym)
+                }
+            }
+        }
+    }
+
+    /// Warms all secondary tabs and stores in parallel so switching tabs or opening screens renders instantly.
+    static func warmAppData(quoteLimit: Int = 4) async {
+        async let searchWarmup: Void = MarketSearchSheet.preloadOverview()
+        async let sessionWarmup: Void = HomeSessionStore.shared.refresh()
+        async let pulseWarmup: Void = PulseStore.shared.refresh()
+        async let quantWarmup: Void = QuantStore.shared.refresh(symbol: QuantStore.shared.symbol)
+        async let proactiveWarmup: Void = ProactiveAgentStore.shared.ensureLoaded()
+        async let macroWarmup: Void = MacroStore.shared.refresh()
+        async let researchWarmup: Void = MarketResearchCache.warm(symbols: ["SPY"])
+        async let quotesWarmup: Void = warmPriorityQuotes(limit: quoteLimit)
+        let snapshot = PortfolioStore.shared.snapshot
+        async let portfolioWarmup: Void = {
+            guard !snapshot.positions.isEmpty else { return }
+            async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
+            await PortfolioPerformance.shared.refresh(snapshot)
+            await options
+        }()
+        _ = await (searchWarmup, sessionWarmup, pulseWarmup, quantWarmup, proactiveWarmup, macroWarmup, researchWarmup, quotesWarmup, portfolioWarmup)
+    }
+
     /// Called by background app refresh and by pushes. While the app is in the background the visible feed is
     /// re-ranked and replaced, so the reader opens to a fresh, settled list; while it is on screen, new stories
-    /// are merged in without moving anything. Also warms the next page, images and article text.
+    /// are merged in without moving anything. Also warms markets, portfolio, quant, research, images, and article text.
     func backgroundRefresh() async {
         Self.scheduleRefresh()
         await ready()
         guard configured else { return }
         let active = UIApplication.shared.applicationState == .active
+        async let secondary: Void = Self.warmAppData(quoteLimit: 4)
         await sync(active ? .merge : .replace, quiet: true)
         if !active && stories.count <= 100 { await loadOlder() }
         await Self.persist().value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { _ = await secondary; return }
         let top = Array(stories.prefix(30))
+        await WireHeadlineRewriter.shared.prepare(top, limit: 24)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: top))
-        guard !Task.isCancelled else { return }
-        // Article pages give images to stories without one; fetch a few, then warm those images too.
-        let lead = Array(stories.prefix(12))
+        guard !Task.isCancelled else { _ = await secondary; return }
+        // Only prefetch the top 5 stories so they open natively with zero wait; everything else opens directly in Safari.
+        var leadSeen: Set<String> = []
+        let lead = Array((wirePartition.top + Array(stories.prefix(5))).filter { leadSeen.insert($0.url.absoluteString).inserted }.prefix(5))
         await Summarizer.shared.prepare(lead, summarize: false)
         await ThumbnailLoader.shared.prefetch(thumbnailRequests(for: lead))
         publishWidget()
+        _ = await secondary
     }
 
     /// Image sizes each story will be drawn at: a thumbnail always, plus the full-width size when its row shows a large image.
@@ -287,24 +393,42 @@ import UIKit
         return Story(id: storyID ?? "external:\(url.absoluteString)", externalId: storyID ?? url.absoluteString, title: title, summary: "", body: "", source: source, url: url, publishedAt: publishedAt, receivedAt: .now, category: "markets", priority: "normal", tickers: [], tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)
     }
 
-    func open(storyID: String?, feed: FeedMode, fallback: URL?) async {
-        guard let fallback else { return }
-        await ready()
-        let known = stories + pending + Self.snapshots.values.flatMap(\.stories)
-        if let story = known.first(where: { $0.id == storyID || $0.url == fallback }) {
+    private func openResolved(_ story: Story) {
+        if Summarizer.shared.hasNativeContent(for: story) {
             path = NavigationPath([story])
+        } else {
+            ReadState.shared.mark(story)
+            InAppWeb.open(story.url)
+        }
+    }
+
+    func open(storyID: String?, feed: FeedMode, fallback: URL?, fallbackTitle: String? = nil) async {
+        guard (storyID != nil && !(storyID?.isEmpty ?? true)) || fallback != nil else { return }
+        await ready()
+        await Summarizer.shared.load()
+        let matches: (Story) -> Bool = { story in
+            if let storyID, !storyID.isEmpty, story.id == storyID { return true }
+            if let fallback, story.url == fallback { return true }
+            return false
+        }
+        let known = stories + pending + Self.snapshots.values.flatMap(\.stories)
+        if let story = known.first(where: matches) {
+            openResolved(story)
             return
         }
         if configured, let baseURL = NewswireAPI.validatedURL(serverURL),
            let page = try? await NewswireAPI(baseURL: baseURL).page(mode: feed, limit: 100, category: "", query: ""),
-           let story = page.stories.first(where: { $0.id == storyID || $0.url == fallback }) {
-            path = NavigationPath([story])
+           let story = page.stories.first(where: matches) {
+            openResolved(story)
             return
         }
-        path = NavigationPath([Story(id: storyID ?? "external:\(fallback.absoluteString)", externalId: storyID ?? fallback.absoluteString,
-                                     title: "Market headline", summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
-                                     publishedAt: .now, receivedAt: .now, category: "markets", priority: "normal", tickers: [],
-                                     tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)])
+        guard let fallback else { return }
+        let title = (fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallback.host() ?? "Market headline"
+        let story = Story(id: storyID ?? "external:\(fallback.absoluteString)", externalId: storyID ?? fallback.absoluteString,
+                          title: title, summary: "", body: "", source: fallback.host() ?? "News", url: fallback,
+                          publishedAt: .now, receivedAt: .now, category: "markets", priority: "normal", tickers: [],
+                          tags: ["headlines", "markets"], agent: "market-feed", imageUrl: nil)
+        openResolved(story)
     }
 
     var configured: Bool { NewswireAPI.validatedURL(serverURL) != nil }
@@ -331,6 +455,8 @@ import UIKit
         generation = UUID()
         let snapshot = cachedSelection
         stories = snapshot?.stories ?? []
+        wirePartition = StoryRanking.WirePartition(top: [], wire: [], days: [])
+        yourStoryIDs = []
         pending = []
         cursor = snapshot?.cursor
         saved = (stories.count, cursor)
@@ -339,6 +465,9 @@ import UIKit
         error = nil
         loading = false
         loadingOlder = false
+        if !stories.isEmpty {
+            Task { await rebuildPartition() }
+        }
     }
 
     // MARK: Loading
@@ -365,13 +494,32 @@ import UIKit
         loading = true
         defer { if generation == current { loading = false } }
         do {
-            let page = try await first(NewswireAPI(baseURL: baseURL), limit: replacing ? 100 : 50)
+            let api = NewswireAPI(baseURL: baseURL)
+            let includeDayTop = replacing && category.isEmpty && query.isEmpty && filters.isEmpty
+            async let mainPage = first(api, limit: replacing ? 100 : 50)
+            async let breakingPage: StoryPage? = includeDayTop
+                ? (try? await api.feedPage(limit: 10, category: "", query: "", filters: [.priority("breaking")]))
+                : nil
+            async let urgentPage: StoryPage? = includeDayTop
+                ? (try? await api.feedPage(limit: 15, category: "", query: "", filters: [.priority("urgent")]))
+                : nil
+            let page = try await mainPage
+            let extra = ([await breakingPage, await urgentPage].compactMap { $0 }).flatMap(\.stories)
             try Task.checkCancellation()
             guard generation == current else { return false }
             if replacing {
-                let ranked = await rank(page.stories, query: query)
+                let cutoff = Date.now.addingTimeInterval(-24 * 3600)
+                var seenIDs = Set(page.stories.map(\.id))
+                let combined = page.stories + extra.filter { $0.publishedAt >= cutoff && seenIDs.insert($0.id).inserted }
+                let ranked = await rank(combined, query: query)
+                guard generation == current else { return false }
+                let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+                let watched = Set(Watchlist.shared.symbols).union(held)
+                let built = await StoryRanking.partitioned(ranked, topLimit: 5, holdings: held, symbols: watched)
                 guard generation == current else { return false }
                 stories = ranked
+                wirePartition = built.partition
+                yourStoryIDs = built.yourStoryIDs
                 cursor = page.nextCursor
                 pending = []
                 saved = (ranked.count, page.nextCursor)
@@ -421,10 +569,19 @@ import UIKit
         guard !fresh.isEmpty else { return }
         let ranked = await rank(fresh + Array(displayed.prefix(Self.maxSavedStories)), query: query)
         guard generation == current, atTop, stories == displayed else { return }
+        let merged = ranked + displayed.dropFirst(Self.maxSavedStories)
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(merged, topLimit: 5, holdings: held, symbols: watched)
+        guard generation == current, atTop, stories == displayed else { return }
         let applied = known.union(fresh.map(\.id))
         pending.removeAll { applied.contains($0.id) }
         let animation: Animation = UIAccessibility.isReduceMotionEnabled ? .easeOut(duration: 0.15) : .smooth(duration: 0.3)
-        withAnimation(animation) { stories = ranked + displayed.dropFirst(Self.maxSavedStories) }
+        withAnimation(animation) {
+            stories = merged
+            wirePartition = built.partition
+            yourStoryIDs = built.yourStoryIDs
+        }
         saved.count += fresh.count
         remember()
     }
@@ -442,7 +599,14 @@ import UIKit
         guard generation == current, self.cursor == cursor else { return }
         let before = stories.count
         let ids = Set(stories.map(\.id))
-        stories += ranked.filter { !ids.contains($0.id) }
+        let nextStories = stories + ranked.filter { !ids.contains($0.id) }
+        let held = Set(PortfolioStore.shared.snapshot.positions.filter { $0.quantity != 0 }.map(\.symbol))
+        let watched = Set(Watchlist.shared.symbols).union(held)
+        let built = await StoryRanking.partitioned(nextStories, topLimit: 5, holdings: held, symbols: watched)
+        guard generation == current, self.cursor == cursor else { return }
+        stories = nextStories
+        wirePartition = built.partition
+        yourStoryIDs = built.yourStoryIDs
         self.cursor = page.nextCursor
         if saved.count == before && stories.count <= Self.maxSavedStories { saved = (stories.count, page.nextCursor) }
         remember()
@@ -479,6 +643,7 @@ import UIKit
         guard let updated = try? await NewswireAPI(baseURL: baseURL).brain(story, action: action, body: body) else { return nil }
         if let index = stories.firstIndex(where: { $0.id == updated.id }) {
             stories[index] = updated
+            await rebuildPartition()
             remember()
         }
         return updated

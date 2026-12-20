@@ -1,31 +1,116 @@
 import SwiftUI
 import UIKit
 
-enum AppTab: Hashable { case today, portfolio, ask, search }
+enum AppTab: Hashable { case today, portfolio, search }
 
-/// The tab selection and what the reader was last looking at, so Ask can answer questions about it.
+/// The tab selection and what the reader is looking at in each tab, so Ask can answer questions about it.
 @Observable final class AppNavigator {
     static let shared = AppNavigator()
     var tab = AppTab.today
-    private(set) var screens: [AppTab: AskContext] = [:]
-    private(set) var lastBrowsed = AppTab.today
-    private(set) var askReselections = 0
-
-    /// The context Ask opens with: whatever was on screen in the tab the reader left.
-    var askContext: AskContext { screens[lastBrowsed] ?? .markets }
+    @ObservationIgnored private(set) var screens: [AppTab: AskContext] = [:]
+    private(set) var dismissModalsCount = 0
 
     func setScreen(_ context: AskContext, for tab: AppTab) {
+        guard screens[tab] != context else { return }
         screens[tab] = context
     }
 
     func select(_ next: AppTab) {
-        if tab != .ask { lastBrowsed = tab } else if next == .ask { askReselections += 1 }
+        guard tab != next else { return }
+        if tab == .search { PageSearchState.shared.presented = false }
         tab = next
+    }
+
+    private func focusTodayForNavigation() async {
+        dismissModalsCount += 1
+        let switching = tab != .today
+        select(.today)
+        if switching {
+            await Task.yield()
+        }
+    }
+
+    func open(url: URL) {
+        guard url.scheme == "newswire" || url.scheme == "newswire-beta" else { return }
+        switch url.host() {
+        case "portfolio":
+            dismissModalsCount += 1
+            select(.portfolio)
+        case "quote":
+            guard let raw = url.pathComponents.dropFirst().first, !raw.isEmpty else { return }
+            let symbol = raw.removingPercentEncoding ?? raw
+            Task { @MainActor in
+                await focusTodayForNavigation()
+                FeedStore.shared.path = NavigationPath([MarketSymbol(id: symbol.uppercased())])
+            }
+        case "data":
+            guard let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "token" })?.value else { return }
+            let token = raw.hasPrefix("data:") ? raw : "data:" + raw
+            guard let route = DataRoute(token: token) else { return }
+            Task { @MainActor in
+                await focusTodayForNavigation()
+                FeedStore.shared.path = NavigationPath([route])
+            }
+        case "story":
+            guard let id = url.pathComponents.dropFirst().first, !id.isEmpty else { return }
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let fallback = items.first(where: { $0.name == "url" })?.value.flatMap(URL.init(string:))
+            let title = items.first(where: { $0.name == "title" })?.value
+            Task { @MainActor in
+                await focusTodayForNavigation()
+                await FeedStore.shared.open(storyID: id, feed: .wire, fallback: fallback, fallbackTitle: title)
+            }
+        default: break
+        }
+    }
+
+    func openNotification(userInfo info: [AnyHashable: Any]) {
+        Task { @MainActor in
+            if let rawRoute = info["data_route"] as? String, !rawRoute.isEmpty {
+                let token = rawRoute.hasPrefix("data:") ? rawRoute : "data:" + rawRoute
+                if let route = DataRoute(token: token) {
+                    await focusTodayForNavigation()
+                    FeedStore.shared.path = NavigationPath([route])
+                    return
+                }
+            }
+            if let rawSymbol = info["symbol"] as? String {
+                let symbol = rawSymbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if !symbol.isEmpty {
+                    await focusTodayForNavigation()
+                    FeedStore.shared.path = NavigationPath([MarketSymbol(id: symbol)])
+                    return
+                }
+            }
+            let id = info["id"] as? String
+            let url = (info["url"] as? String).flatMap(URL.init(string:))
+            let feed = FeedMode(rawValue: info["feed"] as? String ?? "") ?? .wire
+            let aps = info["aps"] as? [AnyHashable: Any]
+            let alert = aps?["alert"] as? [AnyHashable: Any]
+            let title = (alert?["title"] as? String) ?? (alert?["body"] as? String)
+            if (id != nil && !(id?.isEmpty ?? true)) || url != nil {
+                await focusTodayForNavigation()
+                await FeedStore.shared.open(storyID: id, feed: feed, fallback: url, fallbackTitle: title)
+                return
+            }
+            if (aps?["thread-id"] as? String) == "proactive" {
+                await focusTodayForNavigation()
+                FeedStore.shared.path = NavigationPath([ProactiveAgentRoute()])
+                return
+            }
+            if (info["market_session"] as? Bool) == true {
+                await focusTodayForNavigation()
+                FeedStore.shared.path = NavigationPath()
+                return
+            }
+            await focusTodayForNavigation()
+        }
     }
 }
 
 struct AppTabs: View {
     @State private var navigator = AppNavigator.shared
+    // Cancel restores the previous tab. Rejecting that selection reactivates Search.
     private var selection: Binding<AppTab> { Binding(get: { navigator.tab }, set: { navigator.select($0) }) }
 
     var body: some View {
@@ -36,25 +121,32 @@ struct AppTabs: View {
             Tab(value: AppTab.portfolio) {
                 PortfolioHome().environment(\.askTab, .portfolio)
             } label: { outlined("Portfolio", "chart.pie") }
-            Tab(value: AppTab.ask) {
-                AskSheet(context: navigator.askContext, embedded: true)
-            } label: { outlined("Ask", "text.bubble") }
             Tab(value: AppTab.search, role: .search) {
                 MarketSearchTab().environment(\.askTab, .search)
             }
         }
+        // Search-tab activation is what puts Search in its own button at the trailing end of the tab bar.
+        .tabViewSearchActivation(.searchTabSelection)
         .environment(navigator)
         .environment(\.marketSearchTab, true)
-        .task {
-            // Preload Portfolio and Search tab data at launch so switching tabs opens immediately without layout jumps.
-            async let searchWarmup: Void = MarketSearchSheet.preloadOverview()
-            let snapshot = PortfolioStore.shared.snapshot
-            if !snapshot.positions.isEmpty {
-                async let options: Void = HeldOptionQuotes.shared.refresh(snapshot.positions)
-                await PortfolioPerformance.shared.refresh(snapshot)
-                await options
+        .onOpenURL { navigator.open(url: $0) }
+        #if DEBUG
+        .onAppear {
+            if let index = CommandLine.arguments.firstIndex(of: "-tab"),
+               let name = CommandLine.arguments.dropFirst(index + 1).first {
+                switch name {
+                case "portfolio": navigator.select(.portfolio)
+                case "search": navigator.select(.search)
+                default: navigator.select(.today)
+                }
             }
-            await searchWarmup
+        }
+        #endif
+        .task {
+            // Preload ChatHistory off the main thread immediately; warm secondary tabs shortly after first paint.
+            await ChatHistory.shared.preload()
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            await FeedStore.warmAppData(quoteLimit: 3)
         }
     }
 
@@ -89,4 +181,34 @@ private struct AsksAbout: ViewModifier {
 extension View {
     /// Tells Ask what this screen shows, so it can answer questions about it when the reader switches tabs.
     func asksAbout(_ context: AskContext) -> some View { modifier(AsksAbout(context: context)) }
+
+    /// Runs `action` while the app is active and `tab` (when specified) is selected, without making the enclosing view observe tab changes.
+    func tabActiveTask<ID: Equatable>(tab: AppTab?, id: ID, action: @escaping @MainActor () async -> Void) -> some View {
+        background { TabActiveTaskHost(tab: tab, id: id, action: action) }
+    }
+}
+
+private struct TabActiveTaskHost<ID: Equatable>: View {
+    let tab: AppTab?
+    let id: ID
+    let action: @MainActor () async -> Void
+    @State private var navigator = AppNavigator.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct Trigger: Equatable {
+        let active: Bool
+        let id: ID
+    }
+
+    var body: some View {
+        let active = scenePhase == .active && (tab == nil || navigator.tab == tab)
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: Trigger(active: active, id: id)) {
+                guard active else { return }
+                await action()
+            }
+    }
 }

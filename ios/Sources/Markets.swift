@@ -418,16 +418,36 @@ nonisolated struct QuoteSummary: Sendable {
 actor YahooAuth {
     static let shared = YahooAuth()
     private var crumb: String?
+    private var inFlight: Task<String, Error>?
 
     func crumb(refresh: Bool) async throws -> String {
         if let crumb, !refresh { return crumb }
-        _ = try? await MarketClient.load(URL(string: "https://fc.yahoo.com")!)
-        let (data, code) = try await MarketClient.load(URL(string: "https://query2.finance.yahoo.com/v1/test/getcrumb")!)
-        guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8), !text.isEmpty, !text.contains("<") else {
-            throw MarketError.status(code)
+        if let inFlight { return try await inFlight.value }
+        let task = Task<String, Error> {
+            _ = try? await MarketClient.load(URL(string: "https://fc.yahoo.com")!)
+            let (data, code) = try await MarketClient.load(URL(string: "https://query2.finance.yahoo.com/v1/test/getcrumb")!)
+            guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8), !text.isEmpty, !text.contains("<") else {
+                throw MarketError.status(code)
+            }
+            return text
         }
+        inFlight = task
+        defer { inFlight = nil }
+        let text = try await task.value
         crumb = text
         return text
+    }
+}
+
+private actor MarketInflight<Value: Sendable> {
+    private var tasks: [String: Task<Value, Error>] = [:]
+
+    func run(_ key: String, _ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        if let existing = tasks[key] { return try await existing.value }
+        let task = Task { try await work() }
+        tasks[key] = task
+        defer { tasks[key] = nil }
+        return try await task.value
     }
 }
 
@@ -516,41 +536,129 @@ nonisolated enum MarketClient {
         return try JSONDecoder().decode(YValue.self, from: data)
     }
 
+    private final class ChartBox: @unchecked Sendable {
+        let chart: MarketChart
+        let fetchedAt: Date
+        init(chart: MarketChart, fetchedAt: Date) { self.chart = chart; self.fetchedAt = fetchedAt }
+    }
+
+    private final class SummaryBox: @unchecked Sendable {
+        let summary: QuoteSummary
+        let fetchedAt: Date
+        init(summary: QuoteSummary, fetchedAt: Date) { self.summary = summary; self.fetchedAt = fetchedAt }
+    }
+
+    nonisolated(unsafe) private static let chartMemory: NSCache<NSString, ChartBox> = {
+        let cache = NSCache<NSString, ChartBox>()
+        cache.countLimit = 120
+        return cache
+    }()
+
+    nonisolated(unsafe) private static let summaryMemory: NSCache<NSString, SummaryBox> = {
+        let cache = NSCache<NSString, SummaryBox>()
+        cache.countLimit = 80
+        return cache
+    }()
+
+    private static func chartCacheKey(_ symbol: String, range: ChartRange) -> String {
+        "\(symbol.uppercased())-\(range.rawValue)"
+    }
+
+    /// Synchronous memory lookup so QuoteDetail renders cached charts on frame 0 without a spinner.
+    static func peekChart(_ symbol: String, range: ChartRange) -> MarketChart? {
+        chartMemory.object(forKey: chartCacheKey(symbol, range: range) as NSString)?.chart
+    }
+
+    /// Synchronous memory lookup for cached quote fundamentals.
+    static func peekSummary(_ symbol: String) -> QuoteSummary? {
+        summaryMemory.object(forKey: symbol.uppercased() as NSString)?.summary
+    }
+
+    @concurrent static func cachedChart(_ symbol: String, range: ChartRange) async -> (chart: MarketChart, fetchedAt: Date)? {
+        let key = chartCacheKey(symbol, range: range)
+        if let hit = chartMemory.object(forKey: key as NSString) {
+            return (hit.chart, hit.fetchedAt)
+        }
+        guard let entry = DiskCache.load(namespace: "market-chart", key: key),
+              let parsed = try? parseChart(data: entry.payload, symbol: symbol, range: range, night: nil) else { return nil }
+        chartMemory.setObject(ChartBox(chart: parsed, fetchedAt: entry.fetchedAt), forKey: key as NSString)
+        return (parsed, entry.fetchedAt)
+    }
+
+    /// Pre-warms 1D chart and quote summary into memory and disk cache so opening the ticker is instant.
+    @concurrent static func warmQuote(_ symbol: String) async {
+        let sym = symbol.uppercased()
+        async let dayChart: Void = {
+            let key = chartCacheKey(sym, range: .day)
+            let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 120 : 20 * 60
+            if let hit = chartMemory.object(forKey: key as NSString), Date.now.timeIntervalSince(hit.fetchedAt) < ttl { return }
+            _ = try? await chart(sym, range: .day)
+        }()
+        async let info: Void = {
+            _ = try? await summary(sym)
+        }()
+        _ = await (dayChart, info)
+    }
+
+    private static let summaryInflight = MarketInflight<QuoteSummary>()
+    private static let chartInflight = MarketInflight<MarketChart>()
+    private static let dailyHistoryInflight = MarketInflight<Data>()
+
     @concurrent static func summary(_ symbol: String) async throws -> QuoteSummary {
         let key = symbol.uppercased()
         let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 2 * 3600 : 12 * 3600
-        let cached = DiskCache.load(namespace: "quote-summary", key: key)
-        if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl,
-           let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
-           let result = root["quoteSummary"]?["result"]?.array.first {
-            return QuoteSummary(root: result)
+        if let hit = summaryMemory.object(forKey: key as NSString), Date.now.timeIntervalSince(hit.fetchedAt) < ttl {
+            return hit.summary
         }
-        let modules = "price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,calendarEvents,recommendationTrend,earnings,earningsHistory,fundProfile,topHoldings"
-        do {
-            let data = try await authedData("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: modules)])
-            let root = try JSONDecoder().decode(YValue.self, from: data)
-            guard let result = root["quoteSummary"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
-            DiskCache.save(namespace: "quote-summary", key: key, payload: data)
-            return QuoteSummary(root: result)
-        } catch MarketError.notFound {
-            throw MarketError.notFound(symbol)
-        } catch {
-            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400,
+        return try await summaryInflight.run(key) {
+            if let hit = summaryMemory.object(forKey: key as NSString), Date.now.timeIntervalSince(hit.fetchedAt) < ttl {
+                return hit.summary
+            }
+            let cached = DiskCache.load(namespace: "quote-summary", key: key)
+            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl,
                let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
                let result = root["quoteSummary"]?["result"]?.array.first {
-                return QuoteSummary(root: result)
+                let parsed = QuoteSummary(root: result)
+                summaryMemory.setObject(SummaryBox(summary: parsed, fetchedAt: cached.fetchedAt), forKey: key as NSString)
+                return parsed
             }
-            throw error
+            let modules = "price,summaryDetail,defaultKeyStatistics,financialData,assetProfile,calendarEvents,recommendationTrend,earnings,earningsHistory,fundProfile,topHoldings"
+            do {
+                let data = try await authedData("/v10/finance/quoteSummary/\(symbol)", [URLQueryItem(name: "modules", value: modules)])
+                let root = try JSONDecoder().decode(YValue.self, from: data)
+                guard let result = root["quoteSummary"]?["result"]?.array.first else { throw MarketError.notFound(symbol) }
+                let now = Date.now
+                let parsed = QuoteSummary(root: result)
+                summaryMemory.setObject(SummaryBox(summary: parsed, fetchedAt: now), forKey: key as NSString)
+                DiskCache.save(namespace: "quote-summary", key: key, payload: data, at: now)
+                return parsed
+            } catch MarketError.notFound {
+                throw MarketError.notFound(symbol)
+            } catch {
+                if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400,
+                   let root = try? JSONDecoder().decode(YValue.self, from: cached.payload),
+                   let result = root["quoteSummary"]?["result"]?.array.first {
+                    let parsed = QuoteSummary(root: result)
+                    summaryMemory.setObject(SummaryBox(summary: parsed, fetchedAt: cached.fetchedAt), forKey: key as NSString)
+                    return parsed
+                }
+                throw error
+            }
         }
     }
 
     @concurrent static func quotes(_ symbols: [String]) async throws -> [MarketQuote] {
         guard !symbols.isEmpty else { return [] }
-        let root = try await authed("/v7/finance/quote", [URLQueryItem(name: "symbols", value: symbols.joined(separator: ","))])
+        async let rootTask = authed("/v7/finance/quote", [URLQueryItem(name: "symbols", value: symbols.joined(separator: ","))])
+        async let nightTask = Overnight.inSession() ? Overnight.trades(symbols) : [:]
+        let root = try await rootTask
         let quotes = (root["quoteResponse"]?["result"]?.array ?? []).compactMap(MarketQuote.init)
-        guard Overnight.inSession() else { return quotes }
-        let trades = await Overnight.trades(quotes.filter { $0.currency == "USD" && ["EQUITY", "ETF"].contains($0.type ?? "") }.map(\.symbol))
-        return quotes.map { $0.applyingOvernight(trades[$0.symbol]) }
+        let trades = await nightTask
+        guard !trades.isEmpty else { return quotes }
+        return quotes.map { quote in
+            guard quote.currency == "USD", ["EQUITY", "ETF"].contains(quote.type ?? "") else { return quote }
+            return quote.applyingOvernight(trades[quote.symbol])
+        }
     }
 
     @concurrent static func sparks(_ symbols: [String]) async throws -> [String: Spark] {
@@ -571,24 +679,65 @@ nonisolated enum MarketClient {
         return result
     }
 
+    private final class SearchBox: @unchecked Sendable {
+        let matches: [TickerMatch]
+        let fetchedAt: Date
+        init(matches: [TickerMatch], fetchedAt: Date) { self.matches = matches; self.fetchedAt = fetchedAt }
+    }
+
+    nonisolated(unsafe) private static let searchMemory: NSCache<NSString, SearchBox> = {
+        let cache = NSCache<NSString, SearchBox>()
+        cache.countLimit = 120
+        return cache
+    }()
+
+    /// Dedicated session for interactive search so typing never waits behind background warmups or screener sweeps.
+    private static let searchSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 10
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    static func peekSearch(_ query: String) -> [TickerMatch]? {
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, let hit = searchMemory.object(forKey: key as NSString),
+              Date.now.timeIntervalSince(hit.fetchedAt) < 12 * 3600 else { return nil }
+        return hit.matches
+    }
+
     @concurrent static func search(_ query: String) async throws -> [TickerMatch] {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let hit = searchMemory.object(forKey: key as NSString), Date.now.timeIntervalSince(hit.fetchedAt) < 12 * 3600 {
+            return hit.matches
+        }
         let cached = DiskCache.load(namespace: "ticker-search", key: key)
         if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 12 * 3600,
            let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+            searchMemory.setObject(SearchBox(matches: matches, fetchedAt: cached.fetchedAt), forKey: key as NSString)
             return matches
         }
         do {
-            let data = try await get("/v1/finance/search", [
+            var request = URLRequest(url: try url("query1.finance.yahoo.com", "/v1/finance/search", [
                 URLQueryItem(name: "q", value: query), URLQueryItem(name: "quotesCount", value: "30"),
                 URLQueryItem(name: "newsCount", value: "0"), URLQueryItem(name: "listsCount", value: "0"),
                 URLQueryItem(name: "enableFuzzyQuery", value: "false"),
-            ])
+            ]), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await searchSession.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else { throw code == 404 ? MarketError.notFound(query) : MarketError.status(code) }
             let matches = try JSONDecoder().decode(SearchEnvelope.self, from: data).quotes
-            DiskCache.save(namespace: "ticker-search", key: key, payload: data)
+            let now = Date.now
+            searchMemory.setObject(SearchBox(matches: matches, fetchedAt: now), forKey: key as NSString)
+            Task.detached(priority: .utility) {
+                DiskCache.save(namespace: "ticker-search", key: key, payload: data, at: now)
+            }
             return matches
         } catch {
             if let cached, let matches = try? JSONDecoder().decode(SearchEnvelope.self, from: cached.payload).quotes {
+                searchMemory.setObject(SearchBox(matches: matches, fetchedAt: cached.fetchedAt), forKey: key as NSString)
                 return matches
             }
             throw error
@@ -599,23 +748,25 @@ nonisolated enum MarketClient {
         let dayBucket = Int(start.timeIntervalSince1970 / 86_400)
         let key = "\(symbol.uppercased())-\(dayBucket)"
         let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 15 * 60 : 12 * 3600
-        let cached = DiskCache.load(namespace: "daily-history", key: key)
-        if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
-            return cached.payload
-        }
-        do {
-            let data = try await get("/v8/finance/chart/\(symbol)", [
-                URLQueryItem(name: "period1", value: String(Int(start.timeIntervalSince1970))),
-                URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
-                URLQueryItem(name: "interval", value: "1d"), URLQueryItem(name: "events", value: "div,split"),
-            ])
-            DiskCache.save(namespace: "daily-history", key: key, payload: data)
-            return data
-        } catch {
-            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400 {
+        return try await dailyHistoryInflight.run(key) {
+            let cached = DiskCache.load(namespace: "daily-history", key: key)
+            if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
                 return cached.payload
             }
-            throw error
+            do {
+                let data = try await get("/v8/finance/chart/\(symbol)", [
+                    URLQueryItem(name: "period1", value: String(Int(start.timeIntervalSince1970))),
+                    URLQueryItem(name: "period2", value: String(Int(Date.now.timeIntervalSince1970))),
+                    URLQueryItem(name: "interval", value: "1d"), URLQueryItem(name: "events", value: "div,split"),
+                ])
+                DiskCache.save(namespace: "daily-history", key: key, payload: data)
+                return data
+            } catch {
+                if let cached, Date.now.timeIntervalSince(cached.fetchedAt) < 7 * 86_400 {
+                    return cached.payload
+                }
+                throw error
+            }
         }
     }
 
@@ -652,17 +803,31 @@ nonisolated enum MarketClient {
     }
 
     @concurrent static func chart(_ symbol: String, range: ChartRange) async throws -> MarketChart {
+        let key = chartCacheKey(symbol, range: range)
+        return try await chartInflight.run(key) {
+            var query = range.query
+            if range == .week || range == .month, OptionSymbol(symbol) != nil { query.interval = "1d"; query.prePost = false }
+            async let night = range == .day && Overnight.inSession() ? Overnight.trade(symbol.uppercased()) : nil
+            let data: Data
+            do {
+                data = try await get("/v8/finance/chart/\(symbol)", [
+                    URLQueryItem(name: "range", value: query.range), URLQueryItem(name: "interval", value: query.interval),
+                    URLQueryItem(name: "includePrePost", value: query.prePost ? "true" : "false"),
+                    URLQueryItem(name: "events", value: "div,splits"),
+                ])
+            } catch MarketError.notFound { throw MarketError.notFound(symbol) }
+            let trade = await night
+            let chart = try parseChart(data: data, symbol: symbol, range: range, night: trade)
+            let now = Date.now
+            chartMemory.setObject(ChartBox(chart: chart, fetchedAt: now), forKey: key as NSString)
+            DiskCache.save(namespace: "market-chart", key: key, payload: data, at: now)
+            return chart
+        }
+    }
+
+    private static func parseChart(data: Data, symbol: String, range: ChartRange, night: MarketTick?) throws -> MarketChart {
         var query = range.query
         if range == .week || range == .month, OptionSymbol(symbol) != nil { query.interval = "1d"; query.prePost = false }
-        async let night = range == .day && Overnight.inSession() ? Overnight.trade(symbol.uppercased()) : nil
-        let data: Data
-        do {
-            data = try await get("/v8/finance/chart/\(symbol)", [
-                URLQueryItem(name: "range", value: query.range), URLQueryItem(name: "interval", value: query.interval),
-                URLQueryItem(name: "includePrePost", value: query.prePost ? "true" : "false"),
-                URLQueryItem(name: "events", value: "div,splits"),
-            ])
-        } catch MarketError.notFound { throw MarketError.notFound(symbol) }
         guard let result = try JSONDecoder().decode(ChartEnvelope.self, from: data).chart.result?.first,
               let rawPrice = result.meta.regularMarketPrice else { throw MarketError.notFound(symbol) }
         let meta = result.meta
@@ -724,7 +889,7 @@ nonisolated enum MarketClient {
             post: session(current?.post),
             events: ChartCatalyst.corporateActions(result.events)
         )
-        if currency == "USD", ["EQUITY", "ETF"].contains(meta.instrumentType ?? ""), let trade = await night, trade.symbol == meta.symbol {
+        if currency == "USD", ["EQUITY", "ETF"].contains(meta.instrumentType ?? ""), let trade = night, trade.symbol == meta.symbol {
             chart.overnightTrade = trade
         }
         return chart
@@ -733,10 +898,7 @@ nonisolated enum MarketClient {
 
 nonisolated enum Overnight {
     static func inSession(_ date: Date = .now) -> Bool {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/New_York")!
-        let hour = calendar.component(.hour, from: date)
-        return hour >= 20 || hour < 4
+        MarketClock.isOvernightTrading(date)
     }
 
     static func trade(_ symbol: String) async -> MarketTick? { await trades([symbol])[symbol] }

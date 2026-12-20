@@ -7,6 +7,7 @@ import { token } from '../monitor/publish.mjs';
 import { credentials, devices, send } from '../monitor/apns.mjs';
 import { quotes } from '../monitor/fetch.mjs';
 import { fetchSectorFinvizFlows } from './finviz.mjs';
+import { depositReviewNotification } from './notification-policy.mjs';
 
 const APNS_HOSTS = { sandbox: 'https://api.sandbox.push.apple.com', production: 'https://api.push.apple.com' };
 
@@ -27,9 +28,8 @@ async function notifyOwnerDevicesOnly(notifications, ownerTokens, bearer) {
       if (unusable) break;
       const payload = {
         aps: {
-          alert: item.alert ?? { body: item.title },
-          sound: 'default',
-          'interruption-level': 'time-sensitive',
+          alert: item.alert,
+          'interruption-level': 'active',
           'thread-id': 'proactive',
         },
         id: item.id,
@@ -141,21 +141,8 @@ async function run() {
   });
 
   const pingNotifications = [];
-  const pingedGateIds = [];
-  for (const cand of (gateScore.ping_candidates ?? []).slice(0, 3)) {
-    pingNotifications.push({
-      id: cand.story_id,
-      title: `${cand.matched_symbols?.slice(0, 2).join('/') || 'Portfolio'}: ${cand.title}`,
-      alert: {
-        title: `Portfolio Signal (${cand.score})`,
-        subtitle: cand.reason,
-        body: cand.title,
-      },
-      url: cand.url,
-      tags: ['proactive', 'portfolio'],
-    });
-    pingedGateIds.push(cand.id);
-  }
+  // Keep portfolio scores visible in the Gate without paging on a relevance match.
+  const gateCandidates = (gateScore.ping_candidates ?? []).length;
 
   // 2. Scan headline archive + wire stories against active Theses
   const thesesRes = await api('/v1/proactive/theses', bearer);
@@ -191,19 +178,7 @@ async function run() {
       method: 'POST',
       body: { items: thesisItems.slice(0, 180) },
     });
-    for (const alert of thesisScan.at_risk_alerts ?? []) {
-      pingNotifications.push({
-        id: `thesis-${alert.symbol}`,
-        title: `${alert.symbol} thesis at risk: ${alert.headline}`,
-        alert: {
-          title: `Thesis at Risk · ${alert.symbol}`,
-          subtitle: `Watch: ${alert.what_breaks}`,
-          body: alert.headline,
-        },
-        url: alert.url,
-        tags: ['proactive', 'thesis'],
-      });
-    }
+    // Headline/keyword matches are leads, not verified changes to a thesis.
   }
 
   // 3. Rotation Radar: macro headlines + Sector ETF quotes + Finviz insider/institutional flows
@@ -256,7 +231,6 @@ async function run() {
   // 3b. Followed 13F Institutional Filers: detect new filings, portfolio overlaps & thesis evidence
   const instRes = await api('/v1/proactive/institutions', bearer).catch(() => ({ followed: [], alerts: [] }));
   const followedInstitutions = Array.isArray(instRes.followed) ? instRes.followed : [];
-  const pingedInstitutionAlertIds = [];
   let checked13FCount = 0;
   let new13FAlerts = 0;
   const sixHoursMs = 6 * 3600 * 1000;
@@ -328,22 +302,7 @@ async function run() {
       checked13FCount += 1;
       new13FAlerts += checkRes.alerts_created ?? 0;
 
-      for (const cand of (checkRes.ping_candidates ?? []).slice(0, 3)) {
-        const isOverlap = cand.kind === 'portfolio_overlap' && cand.symbol;
-        pingNotifications.push({
-          id: cand.id,
-          title: cand.summary,
-          alert: {
-            title: isOverlap ? `13F Overlap · ${cand.symbol}` : `New 13F · ${cand.manager_name}`,
-            subtitle: `${cand.period} snapshot (filed ${cand.filed_date})`,
-            body: cand.summary,
-          },
-          url: payload.url ?? origin,
-          data_route: `data:sec/institutions?manager=${cand.cik}`,
-          tags: ['proactive', '13f'],
-        });
-        pingedInstitutionAlertIds.push(cand.id);
-      }
+      // A periodic filing is historical context, not a time-sensitive decision.
     } catch {
       // Skip individual SEC filer errors so the rest of the proactive run completes
     }
@@ -366,19 +325,10 @@ async function run() {
       },
     });
     draftedPick = draft.pick;
-    if (draftedPick) {
-      pingNotifications.push({
-        id: draftedPick.id,
-        title: `${nextDate} $10 pick: ${draftedPick.action.toUpperCase()} ${draftedPick.symbol}`,
-        alert: {
-          title: `1st/15th $10 Pick · ${draftedPick.symbol}`,
-          subtitle: draftedPick.execution_note,
-          body: draftedPick.news_case,
-        },
-        url: origin,
-        tags: ['proactive', 'deposit-pick'],
-      });
-    }
+    const notification = depositReviewNotification({
+      draft: draftedPick, nextDate, stories, forced: forceDraftPick,
+    });
+    if (notification) pingNotifications.push(notification);
   }
 
   // 5. Paper Ledger settlement against live quotes + SPY
@@ -413,12 +363,6 @@ async function run() {
       const delivery = await notifyOwnerDevicesOnly(pingNotifications, ownerTokens, bearer);
       apnsSent = delivery.sent;
       apnsFailures = delivery.failures;
-      if (pingedGateIds.length && apnsSent > 0) {
-        await api('/v1/proactive/gate/pinged', bearer, { method: 'POST', body: { ids: pingedGateIds } });
-      }
-      if (pingedInstitutionAlertIds.length && apnsSent > 0) {
-        await api('/v1/proactive/institutions/pinged', bearer, { method: 'POST', body: { ids: pingedInstitutionAlertIds } });
-      }
     }
   }
 
@@ -426,7 +370,8 @@ async function run() {
     ok: true,
     dry_run: dryRun,
     gate_scored: gateScore.scored,
-    gate_pings: pingedGateIds.length,
+    gate_candidates_in_app: gateCandidates,
+    review_notifications_eligible: pingNotifications.length,
     thesis_evidence_recorded: thesisScan.recorded,
     thesis_at_risk_alerts: thesisScan.at_risk_alerts?.length ?? 0,
     rotation_stored: rotationRes.stored ?? 0,

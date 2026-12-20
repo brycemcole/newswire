@@ -536,8 +536,13 @@ async function main() {
   console.log(`Newswire Mac Market Outlook worker online (origin=${ORIGIN}, macAuth=${loadCredential() ? 'keychain' : 'handoff-only'})`);
   while (true) {
     try {
+      const started = Date.now();
       const { job } = await newswireFetch('/v1/market-outlook/worker/claim', { method: 'POST', body: {}, timeout: 30_000 });
-      if (!job) continue;
+      if (!job) {
+        const elapsed = Date.now() - started;
+        if (elapsed < 2000) await new Promise(resolve => setTimeout(resolve, 2000 - elapsed));
+        continue;
+      }
       await runJob(job);
     } catch (err) {
       console.error('Outlook worker poll error:', err instanceof Error ? err.message : String(err));

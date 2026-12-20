@@ -18,9 +18,9 @@ end
 
 def api(method, path, body = nil)
   uri = URI("https://api.appstoreconnect.apple.com#{path}")
-  req = { get: Net::HTTP::Get, post: Net::HTTP::Post, patch: Net::HTTP::Patch }.fetch(method).new(uri)
+  req = { get: Net::HTTP::Get, post: Net::HTTP::Post, patch: Net::HTTP::Patch, delete: Net::HTTP::Delete }.fetch(method).new(uri)
   req['Authorization'] = "Bearer #{token}"
-  req['Content-Type'] = 'application/json'
+  req['Content-Type'] = 'application/json' if body
   req.body = body.to_json if body
   attempts = 4
   attempts.times do |attempt|
@@ -28,12 +28,10 @@ def api(method, path, body = nil)
     begin
       res = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 15, read_timeout: 30) { |http| http.request(req) }
     rescue Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError => e
-      # The request never reached Apple, so retrying is safe for every method.
       raise if attempt == attempts - 1
       warn "#{method.upcase} #{path}: #{e.class} (#{e.message}); retrying"
       next
     rescue Net::ReadTimeout, Errno::ECONNRESET, OpenSSL::SSL::SSLError, EOFError => e
-      # The request may have been applied; only repeat reads and idempotent updates.
       raise if attempt == attempts - 1 || method == :post
       warn "#{method.upcase} #{path}: #{e.class} (#{e.message}); retrying"
       next

@@ -311,10 +311,15 @@ nonisolated enum DataToolCatalog {
     static func functions(_ api: NewswireAPI?) async throws -> [[String: Any]] {
         guard let api else { throw StockAIError.catalog }
         let server = api.baseURL.absoluteString
-        var data = store.withLock { cached in cached.flatMap { $0.0 == server && $0.1.timeIntervalSinceNow > -300 ? $0.2 : nil } }
+        var data = store.withLock { cached in cached.flatMap { $0.0 == server && $0.1.timeIntervalSinceNow > -3600 ? $0.2 : nil } }
+        if data == nil, let disk = DiskCache.load(namespace: "data-tools", key: server), Date.now.timeIntervalSince(disk.fetchedAt) < 3600 {
+            store.withLock { $0 = (server, disk.fetchedAt, disk.payload) }
+            data = disk.payload
+        }
         if data == nil {
             let fetched = try await api.dataCatalog()
             store.withLock { $0 = (server, .now, fetched) }
+            DiskCache.save(namespace: "data-tools", key: server, payload: fetched)
             data = fetched
         }
         guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -378,6 +383,8 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
     var screen = ""
     /// Replaces the phone-answer format for callers that need their own output shape, such as portfolio goal reviews.
     var customFormat: String?
+    /// Replaces the full Ask system prompt for callers like Market Outlook that don't need Ask/discovery/screen boilerplate.
+    var customInstructions: String?
     var canRetry: Bool { !busy && error != nil && pendingRequest != nil }
     var busy: Bool { task != nil }
     /// Lets a caller pin the backend, such as the home outlook, which prefers the signed-in ChatGPT plan.
@@ -433,7 +440,7 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
         let id = UUID()
         taskID = id
         background?.finish(answer: nil)
-        let background = responder == nil && customFormat == nil
+        let background = responder == nil && customFormat == nil && customInstructions == nil
             ? AskBackgroundTask(question: question, research: AskResearchDepth.current == .deep) { [weak self] in
                 guard let self, self.taskID == id else { return }
                 self.cancel()
@@ -442,7 +449,7 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
         self.background = background
         task = Task { [self] in
             defer { if taskID == id { task = nil; activity = nil; streamingText = ""; thinkingText = "" } }
-            let research = StockResearchTools(symbol: symbol, name: name, api: api, options: messages.flatMap(\.options), portfolioTools: customFormat == nil) { [weak self] status in
+            let research = StockResearchTools(symbol: symbol, name: name, api: api, options: messages.flatMap(\.options), portfolioTools: customFormat == nil && customInstructions == nil) { [weak self] status in
                 guard let self, self.taskID == id else { return }
                 self.activity = status
                 background?.update(status)
@@ -482,7 +489,7 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
             """
             let viewing = screen.isEmpty ? "" : "\n\nThe reader opened Ask from this screen, so questions like \"this\", \"here\" or \"why is it up\" refer to it: \(screen)"
             let portfolio = customFormat == nil ? "\n\n" + PortfolioAssistant.instructions : ""
-            let instructions = baseInstructions + viewing + "\n\n" + Self.discoveryInstructions + "\n\n" + Self.screenInstructions + portfolio + depth.instructions
+            let instructions = customInstructions ?? (baseInstructions + viewing + "\n\n" + Self.discoveryInstructions + "\n\n" + Self.screenInstructions + portfolio + depth.instructions)
             do {
                 let answer: String
                 if let responder {
@@ -544,9 +551,10 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
         let screen: [String: Any] = ["type": "function", "function": ["name": "current_screen",
             "description": CurrentScreenTool(research: research).description,
             "parameters": ["type": "object", "properties": ["reason": ["type": "string"]], "required": [], "additionalProperties": false]]]
+        let includeScreen = customInstructions == nil
         return [["type": "function", "function": ["name": "stock_data",
             "description": StockDataTool(research: research).description,
-            "parameters": ["type": "object", "properties": properties, "required": Array(properties.keys), "additionalProperties": false]]]].filter { _ in stockTools } + [screen]
+            "parameters": ["type": "object", "properties": properties, "required": Array(properties.keys), "additionalProperties": false]]]].filter { _ in stockTools } + (includeScreen ? [screen] : [])
             + (research.portfolioTools ? PortfolioAssistant.definitions : []) + data
     }
 
@@ -579,11 +587,12 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpMethod = "POST"
+            let maxTokens = AskAnswerLength.current.tokens(customInstructions != nil ? 4000 : 1800)
             request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "deepseek-flash", "messages": messages,
-                "tools": tools, "tool_choice": "auto", "max_tokens": AskAnswerLength.current.tokens(1800), "thinking": ["type": "disabled"]])
+                "tools": tools, "tool_choice": "auto", "max_tokens": maxTokens, "thinking": ["type": "disabled"]])
             let data: Data
             if free {
-                data = try await AIRouter.freeCompletion(["messages": messages, "tools": tools, "tool_choice": "auto", "max_tokens": AskAnswerLength.current.tokens(1800)], api: research.api)
+                data = try await AIRouter.freeCompletion(["messages": messages, "tools": tools, "tool_choice": "auto", "max_tokens": maxTokens], api: research.api)
             } else {
                 let result = try await session.data(for: request)
                 guard let http = result.1 as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw StockAIError.status((result.1 as? HTTPURLResponse)?.statusCode ?? 0) }
@@ -598,9 +607,22 @@ struct StockChatMessage: Identifiable, Codable, Hashable {
                 guard choice["finish_reason"] as? String == "stop", let text = message["content"] as? String, !text.isEmpty else { throw StockAIError.incomplete }
                 return text
             }
-            for call in calls {
+            let indexed = try calls.enumerated().map { index, call -> (Int, String, String, String?) in
                 guard let id = call["id"] as? String, let function = call["function"] as? [String: Any] else { throw StockAIError.incomplete }
-                let output = try await runTool(function["name"] as? String ?? "", arguments: function["arguments"] as? String, research: research)
+                return (index, id, function["name"] as? String ?? "", function["arguments"] as? String)
+            }
+            let outputs: [(Int, String, String)] = try await withThrowingTaskGroup(of: (Int, String, String).self) { group in
+                for (index, id, name, arguments) in indexed {
+                    group.addTask {
+                        let output = try await self.runTool(name, arguments: arguments, research: research)
+                        return (index, id, output)
+                    }
+                }
+                var collected: [(Int, String, String)] = []
+                for try await item in group { collected.append(item) }
+                return collected.sorted { $0.0 < $1.0 }
+            }
+            for (_, id, output) in outputs {
                 messages.append(["role": "tool", "tool_call_id": id, "content": output])
             }
         }

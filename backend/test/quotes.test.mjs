@@ -3,22 +3,28 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const source = (await build({ entryPoints: ['src/quotes.ts'], bundle: true, format: 'esm', write: false })).outputFiles[0].text;
-const { candidates, accepts, shape, withOvernight, overnightHour } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+const { resolve, shape, withOvernight } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 
-test('company names only match the listed company', () => {
-  assert.ok(candidates("SK Hynix Shares Fall as Solidigm's Potential US IPO Sours Mood").includes('SK Hynix'));
-  assert.ok(candidates('Stocks Rise as Nvidia Jumps and Bank of America Gains').includes('Bank of America'));
-  assert.ok(!candidates('Trump Says Fed Should Cut After Wall Street Slides').some(phrase => ['Trump', 'Fed', 'Wall Street'].includes(phrase)));
-  assert.ok(candidates('Allied Blenders and Distillers Extends Rally Amid Possible Sale').includes('Allied Blenders and Distillers'));
-  assert.ok(accepts('Allied Blenders and Distillers', 'Allied Blenders and Distillers Limited'));
-  assert.ok(accepts('SK Hynix Inc.', 'SK hynix Inc.'));
-  assert.ok(accepts('Apple', 'Apple Inc.'));
-  assert.ok(accepts('SK Hynix Shares', 'SK hynix Inc.'));
-  assert.ok(!accepts('Trump', 'Trump Media & Technology Group Corp.'));
-  assert.ok(!accepts('Fed', 'FedEx Corporation'));
-  assert.ok(!candidates('Bill Gates Says Trump Is Wrong').includes('Bill'));
-  assert.ok(!accepts('City', 'City Holding Company'));
-  assert.ok(accepts('UBS', 'UBS Group AG'));
+test('articles link named companies and leave unrelated names unlinked', async t => {
+  const listings = [
+    ['000660.KS', 'SK Hynix Inc.'], ['ABDL.NS', 'Allied Blenders and Distillers Limited'],
+    ['NVDA', 'Nvidia Corporation'], ['BAC', 'Bank of America Corporation'], ['AAPL', 'Apple Inc.'],
+    ['UBS', 'UBS Group AG'], ['FDX', 'FedEx Corporation'], ['DJT', 'Trump Media & Technology Group Corp.'],
+    ['CHCO', 'City Holding Company'],
+  ];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    quotes: listings.map(([symbol, longname]) => ({ symbol, longname, quoteType: 'EQUITY' })),
+  }));
+  for (const [title, symbols] of [
+    ["SK Hynix Shares Fall as Solidigm's Potential US IPO Sours Mood", ['000660.KS']],
+    ['Stocks Rise as Nvidia Jumps and Bank of America Gains', ['NVDA', 'BAC']],
+    ['Allied Blenders and Distillers Extends Rally Amid Possible Sale', ['ABDL.NS']],
+    ['Apple Shares Rise', ['AAPL']], ['UBS Shares Rise', ['UBS']],
+    ['Bill Gates Says Trump Is Wrong', []], ['Trump Says Fed Should Cut After Wall Street Slides', []],
+    ['City Reports Earnings', []],
+  ]) {
+    assert.deepEqual((await resolve(title)).map(mention => mention.symbol).sort(), [...symbols].sort(), title);
+  }
 });
 
 test('quote shape separates the regular session from after hours', () => {
@@ -57,7 +63,6 @@ test('overnight trades attach as their own session without replacing the regular
   assert.equal(withOvernight({ ...base, state: 'regular' }, { price: 102, time: '2026-10-28T05:58:00Z' }, now).extended.session, 'post');
   assert.equal(withOvernight(base, { price: 102, time: '2026-10-24T07:59:00Z' }, at('2026-10-25T01:00:00Z')), base, 'Friday early-morning trade is stale by Saturday night');
   assert.equal(withOvernight(base, { price: 102, time: '2026-10-28T07:00:00Z' }, now), base, 'future trade time');
-  assert.ok(overnightHour(at('2026-10-28T00:00:00Z')) && overnightHour(at('2026-10-28T07:59:00Z')) && !overnightHour(at('2026-10-28T08:00:00Z')) && !overnightHour(at('2026-10-27T23:59:00Z')));
 });
 
 test('a failed Yahoo lookup is not cached as "no match"', async () => {

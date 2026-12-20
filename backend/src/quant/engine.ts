@@ -146,44 +146,42 @@ export async function ingestBars5m(db: DB, bars: IngestBarInput[], now = Date.no
     // Reject invalid prices, future timestamps (> now + 60s), or non-5m bars
     if (
       !SUPPORTED_SYMBOLS.has(sym) ||
-      !(b.open > 0 && b.high > 0 && b.low > 0 && b.close > 0) ||
+      ![b.open, b.high, b.low, b.close].every(price => Number.isFinite(price) && price > 0) ||
+      (b.volume != null && (!Number.isFinite(b.volume) || b.volume < 0)) ||
       !Number.isFinite(vf) || !Number.isFinite(vt) || !Number.isFinite(fa) ||
       vt <= vf || vt - vf < 240_000 || vt - vf > 360_000 ||
-      vt > now + 60_000
+      vt > now + 60_000 || fa > now + 60_000
     ) {
       skipped++;
       continue;
     }
 
-    const existing = await db.prepare(
-      'SELECT id, open, high, low, close, volume FROM quant_bars_5m WHERE symbol=? AND valid_from=? AND system_valid_to IS NULL ORDER BY system_valid_from DESC LIMIT 1',
-    ).bind(sym, new Date(vf).toISOString()).first<any>();
-
-    if (existing) {
-      const unchanged =
-        Math.abs(existing.open - b.open) < 1e-6 &&
-        Math.abs(existing.high - b.high) < 1e-6 &&
-        Math.abs(existing.low - b.low) < 1e-6 &&
-        Math.abs(existing.close - b.close) < 1e-6;
-      if (unchanged) {
-        skipped++;
-        continue;
-      }
-      // Close prior version without mutating historical OHLCV
-      await db.prepare('UPDATE quant_bars_5m SET system_valid_to=? WHERE id=?').bind(nowIso, existing.id).run();
-      superseded++;
-    }
-
-    const id = makeId('bar', [sym, new Date(vf).toISOString(), nowIso, String(b.close)]);
-    await db.prepare(
-      `INSERT INTO quant_bars_5m (id,symbol,open,high,low,close,volume,source,valid_from,valid_to,fetched_at,system_valid_from,system_valid_to)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO NOTHING`,
-    ).bind(
-      id, sym, b.open, b.high, b.low, b.close, b.volume ?? null,
-      String(b.source || 'unknown').slice(0, 60),
-      new Date(vf).toISOString(), new Date(vt).toISOString(), new Date(fa).toISOString(), nowIso,
-    ).run();
-    inserted++;
+    const id = `bar_${crypto.randomUUID()}`;
+    const from = new Date(vf).toISOString();
+    const to = new Date(vt).toISOString();
+    const fetched = new Date(fa).toISOString();
+    const volume = b.volume ?? null;
+    const [added, retired] = await db.batch([
+      db.prepare(
+        `INSERT INTO quant_bars_5m (id,symbol,open,high,low,close,volume,source,valid_from,valid_to,fetched_at,system_valid_from,system_valid_to)
+         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,NULL
+         WHERE NOT EXISTS (
+           SELECT 1 FROM quant_bars_5m WHERE symbol=? AND valid_from=? AND system_valid_to IS NULL
+           AND (fetched_at > ? OR system_valid_from > ? OR
+             (valid_to=? AND volume IS ? AND abs(open-?) < 0.000001 AND abs(high-?) < 0.000001
+              AND abs(low-?) < 0.000001 AND abs(close-?) < 0.000001))
+         )`,
+      ).bind(id, sym, b.open, b.high, b.low, b.close, volume, String(b.source || 'unknown').slice(0, 60), from, to, fetched, nowIso,
+        sym, from, fetched, nowIso, to, volume, b.open, b.high, b.low, b.close),
+      db.prepare(
+        `UPDATE quant_bars_5m SET system_valid_to=?
+         WHERE symbol=? AND valid_from=? AND system_valid_to IS NULL AND id<>?
+           AND EXISTS (SELECT 1 FROM quant_bars_5m WHERE id=?)`,
+      ).bind(nowIso, sym, from, id, id),
+    ]);
+    inserted += added.meta.changes;
+    superseded += retired.meta.changes;
+    if (!added.meta.changes) skipped++;
   }
   return { inserted, superseded, skipped };
 }

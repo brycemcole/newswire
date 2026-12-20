@@ -25,10 +25,29 @@ struct ChatThread: Identifiable, Codable, Hashable {
 @Observable final class ChatHistory {
     static let shared = ChatHistory()
     private(set) var threads: [ChatThread] = []
+    private(set) var loaded = false
+    @ObservationIgnored private var loadingTask: Task<Void, Never>?
     nonisolated private static let url = URL.applicationSupportDirectory.appending(path: "ask-chats.json")
 
     init() {
-        if let data = try? Data(contentsOf: Self.url), let saved = try? JSONDecoder().decode([ChatThread].self, from: data) { threads = saved }
+        loadingTask = Task { [weak self] in
+            await self?.loadFromDisk()
+        }
+    }
+
+    func preload() async {
+        await loadingTask?.value
+    }
+
+    private func loadFromDisk() async {
+        let saved = await Task.detached(priority: .userInitiated) { () -> [ChatThread]? in
+            guard let data = try? Data(contentsOf: Self.url) else { return nil }
+            return try? JSONDecoder().decode([ChatThread].self, from: data)
+        }.value
+        if let saved, threads.isEmpty {
+            threads = saved
+        }
+        loaded = true
     }
 
     func save(_ thread: ChatThread) {
@@ -107,7 +126,7 @@ struct AskSheet: View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 28) {
+                    LazyVStack(alignment: .leading, spacing: 28) {
                         if chat.messages.isEmpty { emptyState }
                         ForEach(chat.messages) { message in
                             if message.user { questionBubble(message.text) } else { answer(message) }
@@ -176,8 +195,14 @@ struct AskSheet: View {
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isAtLatest)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) { composer }
-                .onChange(of: AppNavigator.shared.askReselections) {
-                    if embedded { jumpToLatest(reader) }
+                .task {
+                    guard embedded, chat.messages.isEmpty, !chat.busy else { return }
+                    await history.preload()
+                    guard chat.messages.isEmpty, !chat.busy,
+                          let latest = history.threads.first(where: { $0.symbol.isEmpty }),
+                          latest.id != thread.id else { return }
+                    thread = latest
+                    chat.messages = latest.messages
                 }
             }
             .navigationTitle(market ? "Ask" : "Ask about \(thread.symbol)")
@@ -332,7 +357,7 @@ struct AskSheet: View {
         Text(text)
             .textSelection(.enabled)
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
+            .background(.fill.tertiary, in: .rect(cornerRadius: 20, style: .continuous))
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.leading, 48)
     }
@@ -343,24 +368,22 @@ struct AskSheet: View {
                 .environment(\.openURL, OpenURLAction { open($0, sources: message.sources) })
             if !message.sources.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    GlassEffectContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(message.sources.enumerated()), id: \.element.id) { index, source in
-                                Button {
-                                    _ = open(source.url, sources: message.sources)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Text("\(index + 1)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.tint)
-                                        Text(source.title).lineLimit(1)
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12).frame(minHeight: 32).frame(maxWidth: 240)
-                                    .contentShape(.capsule)
+                    HStack(spacing: 8) {
+                        ForEach(Array(message.sources.enumerated()), id: \.element.id) { index, source in
+                            Button {
+                                _ = open(source.url, sources: message.sources)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("\(index + 1)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.tint)
+                                    Text(source.title).lineLimit(1)
                                 }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.primary)
-                                .glassEffect(.regular.interactive(), in: .capsule)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12).frame(minHeight: 32).frame(maxWidth: 240)
+                                .contentShape(.capsule)
                             }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.primary)
+                            .background(.fill.tertiary, in: .capsule)
                         }
                     }
                 }
@@ -520,9 +543,27 @@ struct MarkdownText: View {
     @State private var tableWidth: CGFloat = 0
     @Environment(\.openURL) private var openURL
 
+    private final class ParsedBlocks: NSObject {
+        let blocks: [Block]
+        init(_ blocks: [Block]) { self.blocks = blocks }
+    }
+
+    nonisolated(unsafe) private static let parseCache: NSCache<NSString, ParsedBlocks> = {
+        let cache = NSCache<NSString, ParsedBlocks>()
+        cache.countLimit = 80
+        return cache
+    }()
+
     /// `options` are the quotes behind any ```options or ```strategy widget blocks in `source`; `sources` resolve [n] citations and ```stories blocks.
     init(_ source: String, options: [ChatOption] = [], sources: [StockSource] = [], keepsOrder: Bool = false) {
-        blocks = Self.parse(source, keepsOrder: keepsOrder)
+        let cacheKey = "\(keepsOrder ? "1" : "0")|\(source)" as NSString
+        if let hit = Self.parseCache.object(forKey: cacheKey) {
+            blocks = hit.blocks
+        } else {
+            let parsed = Self.parse(source, keepsOrder: keepsOrder)
+            Self.parseCache.setObject(ParsedBlocks(parsed), forKey: cacheKey)
+            blocks = parsed
+        }
         self.options = options
         self.sources = sources
     }

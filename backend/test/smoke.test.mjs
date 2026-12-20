@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.NEWSWIRE_WRITER_TOKEN = 'test-only';
-const { checks, run, publisherFreshness } = await import('../../scripts/smoke/check.mjs');
+const { checks, evaluateAlerts, run, publisherFreshness } = await import('../../scripts/smoke/check.mjs');
 
 test('publisher freshness uses actual receipts, ignores future/invalid times and unrelated rules', () => {
   const now = Date.parse('2026-10-20T03:00:00Z');
@@ -37,4 +37,26 @@ test('production check flags HTTP errors, bad shapes and timeouts per app reques
   assert.equal(results.length, checks.length);
   assert.deepEqual(results.filter(r => !r.ok).map(r => [r.name, r.error]), [
     ['Outlook QQQ', 'HTTP 503: Worker exceeded resource limits'], ['Research SPY', 'unexpected response shape']]);
+});
+
+test('evaluateAlerts ignores a single transient failure and only alerts recovery after an outage alert', () => {
+  const first = evaluateAlerts({}, [{ name: 'Outlook DAL', ok: false, error: 'timed out after 20 s' }], checks, '2026-11-30T13:36:00Z');
+  assert.deepEqual(first.failing, ['Outlook DAL']);
+  assert.deepEqual(first.alerted, []);
+  assert.equal(first.notification, null);
+
+  // Recovering from a single transient blip does not push "Newswire recovered".
+  const transientRecovery = evaluateAlerts(first, [{ name: 'Outlook DAL', ok: true }], checks, '2026-11-30T14:06:00Z');
+  assert.deepEqual(transientRecovery.failing, []);
+  assert.deepEqual(transientRecovery.alerted, []);
+  assert.equal(transientRecovery.notification, null);
+
+  // Two consecutive failures trigger one outage alert, and subsequent recovery alerts once.
+  const second = evaluateAlerts(first, [{ name: 'Outlook DAL', ok: false, error: 'timed out after 20 s' }], checks, '2026-11-30T14:06:00Z');
+  assert.deepEqual(second.alerted, ['Outlook DAL']);
+  assert.equal(second.notification?.title, 'Newswire is failing');
+
+  const sustainedRecovery = evaluateAlerts(second, [{ name: 'Outlook DAL', ok: true }], checks, '2026-11-30T14:36:00Z');
+  assert.deepEqual(sustainedRecovery.alerted, []);
+  assert.equal(sustainedRecovery.notification?.title, 'Newswire recovered');
 });

@@ -87,7 +87,7 @@ targets:
   SessionUITests:
     type: bundle.ui-testing
     platform: iOS
-    sources: [SessionUITests]
+    sources: [SessionUITests, UITests]
     dependencies:
       - target: Newswire
     settings:

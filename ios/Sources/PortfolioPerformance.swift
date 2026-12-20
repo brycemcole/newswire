@@ -34,8 +34,31 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
     private var signature: Data?
     private(set) var errors: [ChartRange: String] = [:]
     private let publishesWidgets: Bool
+    @ObservationIgnored private var inFlightRanges: Set<ChartRange> = []
 
-    init(publishesWidgets: Bool = true) { self.publishesWidgets = publishesWidgets }
+    init(publishesWidgets: Bool = true) {
+        self.publishesWidgets = publishesWidgets
+        if publishesWidgets {
+            Task { [weak self] in
+                await self?.restoreCached()
+            }
+        }
+    }
+
+    private func restoreCached() async {
+        guard series.isEmpty else { return }
+        let cached = await Task.detached(priority: .utility) {
+            DiskCache.load(namespace: "portfolio-performance", key: "series", as: SavedPerformance.self)
+        }.value?.value
+        guard let cached, series.isEmpty else { return }
+        signature = cached.signature
+        for (raw, value) in cached.series {
+            if let r = ChartRange(rawValue: raw) { series[r] = value }
+        }
+        for (raw, stamp) in cached.fetchedAt {
+            if let r = ChartRange(rawValue: raw) { fetchedAt[r] = stamp }
+        }
+    }
 
     #if DEBUG
     func previewFailure(_ range: ChartRange, message: String) {
@@ -54,7 +77,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
         let fetchedAt: [String: Date]
     }
 
-    private static func contentSignature(for snapshot: PortfolioSnapshot) -> Data? {
+    private nonisolated static func contentSignature(for snapshot: PortfolioSnapshot) -> Data? {
         var normalized = snapshot
         normalized.updated = nil
         let encoder = JSONEncoder()
@@ -63,7 +86,10 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
     }
 
     func refresh(_ snapshot: PortfolioSnapshot) async {
-        let key = Self.contentSignature(for: snapshot)
+        let key = await Task.detached(priority: .userInitiated) {
+            Self.contentSignature(for: snapshot)
+        }.value
+        guard !Task.isCancelled else { return }
         var changed = key != signature
         if changed {
             signature = key
@@ -71,7 +97,8 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             recorded = [:]
             errors = [:]
             fetchedAt = [:]
-            if let key, let cached = await Task.detached(priority: .utility, operation: {
+            inFlightRanges.removeAll()
+            if publishesWidgets, let key, let cached = await Task.detached(priority: .utility, operation: {
                 DiskCache.load(namespace: "portfolio-performance", key: "series", as: SavedPerformance.self)
             }).value?.value, cached.signature == key {
                 for (raw, value) in cached.series {
@@ -82,33 +109,57 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
                 }
             }
         }
-        let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 300 : 1800
+        let now = Date.now
+        let ttl: TimeInterval = MarketClock.is24HourTrading(now) ? 300 : 1800
+        let sessionStart = MarketClock.tradingDayStart(for: now)
+        let wantedRanges = Array(Set([ChartRange.day, range])).filter { wanted in
+            if inFlightRanges.contains(wanted) { return false }
+            if let stamp = fetchedAt[wanted] {
+                if wanted == .day, stamp < sessionStart { return true }
+                if now.timeIntervalSince(stamp) < ttl { return false }
+            }
+            return true
+        }
+        guard !wantedRanges.isEmpty else {
+            if changed && publishesWidgets { WidgetFeed.publish(snapshot, day: series[.day]) }
+            return
+        }
+        inFlightRanges.formUnion(wantedRanges)
+        defer { inFlightRanges.subtract(wantedRanges) }
         var updatedDisk = false
-        for wanted in Set([ChartRange.day, range]) {
-            if let stamp = fetchedAt[wanted], Date.now.timeIntervalSince(stamp) < ttl { continue }
-            let observations = await PortfolioBalanceHistory.points(snapshot: snapshot, range: wanted)
-            guard key == signature else { return }
+        let results = await withTaskGroup(of: (ChartRange, [PerformancePoint], Result<PerformanceSeries, Error>).self) { group in
+            for wanted in wantedRanges {
+                group.addTask {
+                    async let observations = PortfolioBalanceHistory.points(snapshot: snapshot, range: wanted)
+                    let built: Result<PerformanceSeries, Error>
+                    do { built = .success(try await Self.build(snapshot: snapshot, range: wanted)) }
+                    catch { built = .failure(error) }
+                    return (wanted, await observations, built)
+                }
+            }
+            var collected: [(ChartRange, [PerformancePoint], Result<PerformanceSeries, Error>)] = []
+            for await item in group { collected.append(item) }
+            return collected
+        }
+        guard key == signature else { return }
+        for (wanted, observations, built) in results {
             recorded[wanted] = observations
-            do {
-                let built = try await Self.build(snapshot: snapshot, range: wanted)
-                guard key == signature else { return }
-                series[wanted] = built
+            switch built {
+            case .success(let value):
+                series[wanted] = value
                 errors[wanted] = nil
+                fetchedAt[wanted] = .now
                 updatedDisk = true
-            } catch {
-                guard key == signature else { return }
+            case .failure(let error):
                 if series[wanted] == nil { errors[wanted] = error.localizedDescription }
             }
-            fetchedAt[wanted] = .now
             if wanted == .day { changed = true }
         }
-        if updatedDisk, let key {
+        if publishesWidgets, updatedDisk, let key {
             let encodedSeries = Dictionary(uniqueKeysWithValues: series.map { ($0.key.rawValue, $0.value) })
             let encodedStamps = Dictionary(uniqueKeysWithValues: fetchedAt.map { ($0.key.rawValue, $0.value) })
             let payload = SavedPerformance(signature: key, series: encodedSeries, fetchedAt: encodedStamps)
-            Task.detached(priority: .utility) {
-                DiskCache.save(namespace: "portfolio-performance", key: "series", value: payload)
-            }
+            DiskCache.save(namespace: "portfolio-performance", key: "series", value: payload)
         }
         if changed && publishesWidgets { WidgetFeed.publish(snapshot, day: series[.day]) }
     }
@@ -141,6 +192,7 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             for await (id, quote) in group { if let quote { found[id] = quote } }
             return found
         }
+        async let nightBars = Overnight.bars(symbols)
         let charts = await withTaskGroup(of: (String, MarketChart?).self) { group in
             for symbol in symbols { group.addTask { (symbol, try? await MarketClient.chart(symbol, range: .day)) } }
             var found: [String: MarketChart] = [:]
@@ -148,16 +200,15 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             return found
         }
         let quotes = await fetchedQuotes
-        let night = await Overnight.bars(symbols)
+        let night = await nightBars
         guard charts.count == symbols.count else { return nil }
         guard let grid = charts.values.map(\.points).max(by: { $0.count < $1.count }), grid.count > 2 else { return nil }
-        // The line runs from midnight New York time on the latest day with any trade, overnight ones included.
-        let calendar = PortfolioLedger.calendar
+        // The line runs from 8:00 PM ET the evening before (when overnight trading opens) through the latest trade.
         let nightDates = night.values.flatMap { $0.map(\.date) }
         guard let latestTrade = (nightDates + grid.map(\.date)).max() else { return nil }
-        let midnight = calendar.startOfDay(for: latestTrade)
+        let sessionStart = MarketClock.tradingDayStart(for: latestTrade)
         let outsideGrid = nightDates.filter { $0 < grid[0].date || $0 > grid[grid.count - 1].date }
-        let times = Set(grid.map(\.date) + outsideGrid).filter { $0 >= midnight }.sorted()
+        let times = Set(grid.map(\.date) + outsideGrid).filter { $0 >= sessionStart }.sorted()
         let tracks = Dictionary(uniqueKeysWithValues: charts.map { symbol, chart in
             let regular = chart.points.map { (date: $0.date, close: $0.close) }
             let extra = (night[symbol] ?? []).filter { bar in
@@ -166,10 +217,10 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             }
             return (symbol, (regular + extra).sorted { $0.date < $1.date })
         })
-        // Before the first trade of a new day, the chart source still describes the previous one, so its price is the prior close.
+        // Before pre-market opens for the new trading day, the chart source still describes the previous one, so its price is the prior close.
         func previousClose(_ symbol: String) -> Double? {
             guard let chart = charts[symbol] else { return nil }
-            if let last = chart.points.last?.date, last < midnight { return chart.price }
+            if let last = chart.points.last?.date, last <= sessionStart { return chart.price }
             return chart.previousClose
         }
 
@@ -191,13 +242,33 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             for position in stocks {
                 let symbol = position.proxySymbol ?? ticker(position.symbol)
                 guard let price = prior ? previousClose(symbol) : close(symbol, at: date), let last = latest(symbol), last > 0, price > 0 else { return nil }
-                sum += (position.value ?? 0) * price / last
+                if prior, let basis = IntradayPositionBasis.resolve(for: position, in: snapshot, now: latestTrade) {
+                    let todayBase = basis.todayCost ?? (basis.todayQuantity / position.quantity) * (position.value ?? 0)
+                    sum += (basis.priorQuantity / position.quantity) * (position.value ?? 0) * price / last + todayBase
+                } else {
+                    sum += (position.value ?? 0) * price / last
+                }
             }
             for option in priced {
                 let multiplier = 100 * option.detail.contracts
                 guard let model = option.model else { sum += option.position.value ?? 0; continue }
                 // The starting value is the contract's last trade, the same baseline its row's "since last trade" move uses.
-                if prior { sum += model.quote.last > 0 ? model.quote.last * multiplier : model.quote.mark * multiplier; continue }
+                if prior {
+                    if let basis = IntradayPositionBasis.resolve(for: option.position, in: snapshot, now: latestTrade) {
+                        let currentValue = latest(option.underlying).map { model.perShare(at: $0) * multiplier } ?? (option.position.value ?? 0)
+                        let todayBase = basis.todayCost ?? (option.detail.contracts != 0 ? currentValue * (basis.todayQuantity / option.detail.contracts) : 0)
+                        if abs(basis.priorQuantity) <= 1e-9 {
+                            sum += todayBase
+                        } else {
+                            let prevShare = model.quote.change.flatMap { PositionMoversCard.sessionChange(model.quote, now: latestTrade) != nil ? model.quote.last - $0 : nil }
+                                ?? (model.quote.last > 0 ? model.quote.last : model.quote.mark)
+                            sum += basis.priorQuantity * 100 * prevShare + todayBase
+                        }
+                    } else {
+                        sum += model.quote.last > 0 ? model.quote.last * multiplier : model.quote.mark * multiplier
+                    }
+                    continue
+                }
                 guard let spot = close(option.underlying, at: date), spot > 0 else { return nil }
                 // Priced as of now, like the holdings rows, so the line follows the stock's moves rather than a model time decay
                 // drawn across the day, and its last point equals the value shown for the contract.
@@ -205,9 +276,13 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             }
             return sum.isFinite ? sum : nil
         }
+        guard !times.isEmpty, let baseline = total(at: times[0], prior: true) else { return nil }
         var values: [(Date, Double)] = []
         for time in times { if let value = total(at: time, prior: false) { values.append((time, value)) } }
-        guard values.count > 1, let baseline = total(at: times[0], prior: true) else { return nil }
+        if values.count == 1, values[0].0 > sessionStart {
+            values.insert((sessionStart, baseline), at: 0)
+        }
+        guard values.count > 1 else { return nil }
         let points = values.enumerated().map { PerformancePoint(id: $0.offset, date: $0.element.0, value: $0.element.1) }
         return PerformanceSeries(points: points, baseline: baseline, estimatedFromHoldings: true)
     }
@@ -284,7 +359,7 @@ struct PortfolioCard: View {
     let open: () -> Void
     @State private var store = PortfolioStore.shared
     @State private var performance = PortfolioPerformance.shared
-    @State private var selected: PerformancePoint?
+    @State private var scrub = PerformanceScrub()
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -315,8 +390,8 @@ struct PortfolioCard: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .onChange(of: performance.range) { selected = nil }
-        .onChange(of: store.snapshot.updated) { selected = nil }
+        .onChange(of: performance.range) { scrub.point = nil }
+        .onChange(of: store.snapshot.updated) { scrub.point = nil }
         .task(id: performance.range) { await performance.refresh(store.snapshot) }
         .task(id: store.snapshot.updated) { await performance.refresh(store.snapshot) }
         .task(id: store.snapshot.failedItemIDs) { await performance.refresh(store.snapshot) }
@@ -367,7 +442,7 @@ struct PortfolioCard: View {
             Group {
                 if connected {
                     VStack(alignment: .leading, spacing: 12) {
-                        summary
+                        PortfolioCardSummary(store: store, performance: performance, shown: shown, scrub: scrub)
                         chart
                         if expanded {
                             rangePicker.transition(.opacity)
@@ -393,50 +468,6 @@ struct PortfolioCard: View {
             }
     }
 
-    private var summary: some View {
-        let today = performance.series[.day]
-        let current = performance.series[shown]
-        let value = selected?.value ?? today?.last ?? store.snapshot.totalValue
-        return VStack(alignment: .leading, spacing: 3) {
-            if store.snapshot.itemIDs.contains(where: { store.snapshot.isStale($0) }) {
-                Text("Not fully synced · showing cached values").font(.caption).foregroundStyle(.orange)
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text(Money.text(value))
-                    .font(.system(.title, design: .rounded).weight(.bold).monospacedDigit())
-                    .numericTextTransition(value: value)
-                Spacer()
-                if let selected {
-                    Text(selected.date.formatted(shown.intraday ? .dateTime.month(.abbreviated).day().hour().minute() : .dateTime.month(.abbreviated).day().year()))
-                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                }
-            }
-            if let selected, let current {
-                changeLine(current.change(at: selected), percent: current.percent(at: selected), label: shown == .day ? "Today" : shown.caption)
-            } else {
-                if let today { changeLine(today.change, percent: today.percent, label: today.estimatedFromHoldings ? "Today · est." : "Today") }
-                if shown != .day, let current {
-                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est. from current holdings" : shown.caption)
-                }
-                if today == nil {
-                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded balances · Includes funding" : performance.errors[shown] ?? "Loading performance…")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func changeLine(_ change: Double, percent: Double?, label: String) -> some View {
-        HStack(spacing: 6) {
-            Text(Money.signed(change) + (percent.map { " (" + Money.percent($0) + ")" } ?? ""))
-                .foregroundStyle(Money.tint(change))
-                .numericTextTransition(value: change)
-            Text(label).foregroundStyle(.secondary)
-        }
-        .font(.subheadline.weight(.semibold).monospacedDigit())
-    }
-
     @ViewBuilder
     private var chart: some View {
         let current = performance.series[shown]
@@ -459,12 +490,6 @@ struct PortfolioCard: View {
                         .foregroundStyle(.secondary.opacity(0.5))
                         .lineStyle(StrokeStyle(lineWidth: 0.75, dash: [2, 3]))
                 }
-                if let selected {
-                    RuleMark(x: .value("Selected", selected.id)).foregroundStyle(.secondary.opacity(0.6))
-                    PointMark(x: .value("Selected", selected.id), y: .value("Value", selected.value)).foregroundStyle(tint).symbolSize(40)
-                } else if let last = points.last {
-                    PointMark(x: .value("Time", last.id), y: .value("Value", last.value)).foregroundStyle(tint).symbolSize(28)
-                }
             }
             .chartXScale(domain: 0...max(points.count - 1, 1))
             .chartYScale(domain: (low - pad)...(high + pad))
@@ -473,23 +498,10 @@ struct PortfolioCard: View {
             .chartLegend(.hidden)
             .frame(height: compact ? 54 : 86)
             .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Rectangle().fill(.clear).contentShape(.rect).allowsHitTesting(!compact)
-                        .gesture(
-                            LongPressGesture(minimumDuration: 0.15)
-                                .sequenced(before: DragGesture(minimumDistance: 0))
-                                .onChanged { value in
-                                    guard case .second(true, let drag?) = value, let frame = proxy.plotFrame else { return }
-                                    let x = drag.location.x - geometry[frame].origin.x
-                                    guard let index: Int = proxy.value(atX: x) else { return }
-                                    let point = points[min(max(index, 0), points.count - 1)]
-                                    if point != selected { selected = point }
-                                }
-                                .onEnded { _ in selected = nil }
-                        )
+                PerformanceScrubOverlay(proxy: proxy, tint: tint, scrub: scrub, enabled: !compact, dotSize: 7, resting: points.last, x: \.id) { index in
+                    points[min(max(index, 0), points.count - 1)]
                 }
             }
-            .sensoryFeedback(.selection, trigger: selected?.id) { _, new in new != nil }
             .accessibilityLabel("\(current == nil ? "Recorded brokerage balances, includes funding" : "Portfolio value chart"), \(shown.caption)")
         } else {
             if !points.isEmpty {
@@ -513,6 +525,59 @@ struct PortfolioCard: View {
         }
         .pickerStyle(.segmented)
         .sensoryFeedback(.selection, trigger: performance.range)
+    }
+}
+
+/// The value and change above the Home portfolio chart. It alone follows the held point, so scrubbing redraws only these lines.
+private struct PortfolioCardSummary: View {
+    let store: PortfolioStore
+    let performance: PortfolioPerformance
+    let shown: ChartRange
+    let scrub: PerformanceScrub
+
+    var body: some View {
+        let today = performance.series[.day]
+        let current = performance.series[shown]
+        let selected = scrub.point
+        let value = selected?.value ?? today?.last ?? store.snapshot.totalValue
+        return VStack(alignment: .leading, spacing: 3) {
+            if store.snapshot.itemIDs.contains(where: { store.snapshot.isStale($0) }) {
+                Text("Not fully synced · showing cached values").font(.caption).foregroundStyle(.orange)
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text(Money.text(value))
+                    .font(.system(.title, design: .rounded).weight(.bold).monospacedDigit())
+                    .numericTextTransition(value: value, animated: selected == nil)
+                Spacer()
+                if let selected {
+                    Text(selected.date.formatted(shown.intraday ? .dateTime.month(.abbreviated).day().hour().minute() : .dateTime.month(.abbreviated).day().year()))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+            }
+            if let selected, let current {
+                changeLine(current.change(at: selected), percent: current.percent(at: selected), label: shown == .day ? "Today" : shown.caption, animated: false)
+            } else {
+                if let today { changeLine(today.change, percent: today.percent, label: today.estimatedFromHoldings ? "Today · est." : "Today") }
+                if shown != .day, let current {
+                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est. from current holdings" : shown.caption)
+                }
+                if today == nil {
+                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded balances · Includes funding" : performance.errors[shown] ?? "Loading performance…")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func changeLine(_ change: Double, percent: Double?, label: String, animated: Bool = true) -> some View {
+        HStack(spacing: 6) {
+            Text(Money.signed(change) + (percent.map { " (" + Money.percent($0) + ")" } ?? ""))
+                .foregroundStyle(Money.tint(change))
+                .numericTextTransition(value: change, animated: animated)
+            Text(label).foregroundStyle(.secondary)
+        }
+        .font(.subheadline.weight(.semibold).monospacedDigit())
     }
 }
 

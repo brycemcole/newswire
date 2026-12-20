@@ -94,15 +94,13 @@ struct MoverPillRows: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 8) {
-                LazyHGrid(rows: [GridItem(.fixed(44), spacing: 8), GridItem(.fixed(44), spacing: 8)], spacing: 8) {
-                    ForEach(pills) { pill in
-                        Button { onSelect(pill.symbol) } label: { MoverPillLabel(pill: pill) }
-                            .buttonStyle(PressSpringStyle())
-                    }
+            LazyHGrid(rows: [GridItem(.fixed(44), spacing: 8), GridItem(.fixed(44), spacing: 8)], spacing: 8) {
+                ForEach(pills) { pill in
+                    Button { onSelect(pill.symbol) } label: { MoverPillLabel(pill: pill) }
+                        .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -141,7 +139,8 @@ private struct MoverPillLabel: View {
         .padding(.horizontal, 12)
         .frame(width: 176, height: 44)
         .contentShape(.rect(cornerRadius: 14))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
     }

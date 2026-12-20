@@ -53,6 +53,8 @@ import SwiftUI
                     NavigationStack { ProactiveAgentView() }
                 } else if CommandLine.arguments.contains("-notificationSetupPreview") {
                     NavigationStack { PushSettingsView(preview: PushStatusPreview.fromArguments) }
+                } else if CommandLine.arguments.contains("-wireFeedPreview") {
+                    WireFeedPreview()
                 } else if CommandLine.arguments.contains("-savedStoriesPreview") {
                     SavedStoriesPreview()
                 } else if CommandLine.arguments.contains("-institutionalPreview") {
@@ -295,7 +297,7 @@ struct SavedStory: Codable, Identifiable {
     var color: Color { custom ?? accent.color }
 }
 
-private enum FeedDestination: Hashable { case explore }
+private enum FeedDestination: Hashable { case explore, quant }
 
 private struct ConditionalWireSearch: ViewModifier {
     @Binding var presented: Bool
@@ -308,6 +310,20 @@ private struct ConditionalWireSearch: ViewModifier {
                                placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search the wire") { filter in
                 Label(filter.title, systemImage: filter.symbol)
             }
+        } else {
+            content
+        }
+    }
+}
+
+private struct ConditionalDockGesture: ViewModifier {
+    let enabled: Bool
+    let excludedFrame: DockFrame
+    let onInteraction: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content.gesture(DockBackgroundInteraction(excludedFrame: excludedFrame, onInteraction: onInteraction))
         } else {
             content
         }
@@ -337,8 +353,20 @@ struct FeedView: View {
     @State private var alertSymbol: MarketSymbol?
     @State private var skyScroll = SkyScroll()
     @AppStorage("headlinesOnly") private var headlinesOnly = false
+    @AppStorage("feedLayout") private var feedLayout = "wire"
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isWireLayout: Bool { feedLayout != "editorial" }
+
+    private func openStory(_ story: Story) {
+        if Summarizer.shared.hasNativeContent(for: story) {
+            store.path.append(story)
+        } else {
+            ReadState.shared.mark(story)
+            InAppWeb.open(story.url)
+        }
+    }
 
     private var hidesMarketDock: Bool {
         TerminalExploreVisibility.shared.isVisible || DataScreen.designedPaths.contains(dataRoute?.path ?? "")
@@ -367,6 +395,10 @@ struct FeedView: View {
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 5, trailing: 16))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
+                        HomePortfolioCard(now: homeClock)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
                     }
                     if !store.configured && store.stories.isEmpty {
                         state("Connect to Newswire", message: "Add your server address in Settings to load stories.", icon: "antenna.radiowaves.left.and.right.slash")
@@ -374,7 +406,7 @@ struct FeedView: View {
                     } else if !store.restored {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
-                    } else if store.stories.isEmpty && store.error == nil && (store.loading || !store.hasLoaded) {
+                    } else if store.stories.isEmpty && (store.loading || (!store.hasLoaded && store.error == nil)) {
                         ProgressView("Loading stories…")
                             .frame(maxWidth: .infinity).padding(.vertical, 24)
                             .listRowBackground(Color.clear)
@@ -391,27 +423,79 @@ struct FeedView: View {
                             Button("Retry") { Task { await store.sync(.replace) } }
                         }.font(.caption).padding(.vertical, 8)
                     }
-                    let olderTrigger = store.olderTriggerID
-                    ForEach(store.stories) { story in
-                        StoryRow(story: story, showSummary: !headlinesOnly)
-                            .background { NavigationLink(value: story) { EmptyView() }.opacity(0) }
-                            .id(story.id)
+                    if isWireLayout {
+                        if showsHome && store.category.isEmpty {
+                            let partition = store.wirePartition
+                            let wireTrigger = store.cursor != nil ? (partition.wire.dropLast(12).last?.id ?? partition.wire.last?.id) : nil
+                            if !partition.top.isEmpty {
+                                WireSectionHeader(title: "Top Today", detail: nil)
+                                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 3, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                ForEach(Array(partition.top.enumerated()), id: \.element.id) { index, story in
+                                    Button { openStory(story) } label: {
+                                        WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.visible)
+                                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                }
+                            }
+                            ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
+                                WireSectionHeader(
+                                    title: dayIndex == 0 ? (day.isToday ? "Wire" : "Wire · \(day.label)") : day.label,
+                                    detail: dayIndex == 0 ? "Newest first" : nil
+                                )
+                                .listRowInsets(EdgeInsets(top: dayIndex == 0 ? 12 : 10, leading: 16, bottom: 3, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                ForEach(day.stories) { story in
+                                    Button { openStory(story) } label: {
+                                        WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.visible)
+                                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                    .onAppear {
+                                        if story.id == wireTrigger { Task { await store.loadOlder() } }
+                                    }
+                                }
+                            }
+                        } else {
+                            let olderTrigger = store.olderTriggerID
+                            ForEach(store.stories) { story in
+                                Button { openStory(story) } label: {
+                                    WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
+                                }
+                                .buttonStyle(.plain)
+                                .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.visible)
+                                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                .onAppear {
+                                    if story.id == olderTrigger { Task { await store.loadOlder() } }
+                                }
+                            }
+                        }
+                    } else {
+                        let olderTrigger = store.olderTriggerID
+                        ForEach(store.stories) { story in
+                            Button { openStory(story) } label: {
+                                StoryRow(story: story, showSummary: !headlinesOnly, isYours: store.yourStoryIDs.contains(story.id))
+                            }
+                            .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.visible)
                             .onAppear {
                                 // Start the next page well before the end so scrolling never waits on the network.
                                 if story.id == olderTrigger { Task { await store.loadOlder() } }
-                                if let index = store.stories.firstIndex(where: { $0.id == story.id }) {
-                                    for next in store.stories.dropFirst(index + 1).prefix(6).reversed() { Summarizer.shared.request(next, ahead: true) }
-                                }
                             }
-                    }
-                    if store.cursor != nil {
-                        Button { Task { await store.loadOlder() } } label: {
-                            HStack { Spacer(); Text(store.loadingOlder ? "Loading earlier stories…" : "Load earlier stories"); Spacer() }.frame(minHeight: 44)
-                        }.disabled(store.loadingOlder)
-                            .task(id: store.cursor) { await store.loadOlder() }
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -419,6 +503,7 @@ struct FeedView: View {
                 .listSectionSpacing(0)
                 .listSectionSeparator(.hidden)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: headlinesOnly)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: feedLayout)
                 .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
                 .scrollContentBackground(.hidden)
                 .background { TwilightSky(scroll: skyScroll) }
@@ -439,7 +524,10 @@ struct FeedView: View {
                     Summarizer.shared.scrolling = phase.isScrolling
                 }
                 .task(id: store.stories.prefix(40).map(\.id)) {
-                    Summarizer.shared.preload(store.stories)
+                    let partition = store.wirePartition
+                    let queue = partition.top.isEmpty ? Array(store.stories.prefix(35)) : (partition.top + Array(partition.wire.prefix(30)))
+                    WireHeadlineRewriter.shared.enqueue(queue, limit: 35)
+                    Summarizer.shared.preload(store.stories, prioritized: partition.top)
                 }
                 .modifier(ConditionalWireSearch(presented: $searchPresented, text: $search, filters: $store.filters))
                 .navigationDestination(for: Story.self) { story in
@@ -459,16 +547,27 @@ struct FeedView: View {
                     }
                     .asksAbout(AskContext(screen: "The Newswire data page \(route.path)" + (route.items.isEmpty ? "" : " with " + route.items.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")) + "."))
                 }
-                .navigationDestination(for: FeedDestination.self) { _ in
-                    TerminalExploreView { token in
-                        marketDepth = nil
-                        open(quote: token)
+                .navigationDestination(for: FeedDestination.self) { destination in
+                    switch destination {
+                    case .explore:
+                        TerminalExploreView { token in
+                            marketDepth = nil
+                            open(quote: token)
+                        }
+                    case .quant:
+                        QuantForecastView(pushed: true).dockClearance()
                     }
                 }
                 .navigationTitle(Date.now.formatted(.dateTime.month(.abbreviated).day()))
                 .navigationSubtitle(subtitle)
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { store.path.append(FeedDestination.quant) } label: {
+                            Image(systemName: "waveform.path.ecg").frame(width: 32, height: 32).contentShape(.rect)
+                        }
+                        .accessibilityLabel("Quant forecasts")
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button { store.path.append(MarketOutlookRoute()) } label: { Label("Market Outlook", systemImage: "chart.line.uptrend.xyaxis") }
@@ -479,6 +578,11 @@ struct FeedView: View {
                             Button { showingSaved = true } label: { Label("Saved Stories", systemImage: "bookmark") }
                             Divider()
                             Button { searchPresented = true } label: { Label("Search the Wire", systemImage: "magnifyingglass") }
+                            Button {
+                                feedLayout = isWireLayout ? "editorial" : "wire"
+                            } label: {
+                                Label(isWireLayout ? "Card View" : "Wire View", systemImage: isWireLayout ? "rectangle.grid.1x2" : "list.bullet.below.rectangle")
+                            }
                         } label: {
                             Image(systemName: "ellipsis")
                                 .frame(width: 32, height: 32)
@@ -515,29 +619,38 @@ struct FeedView: View {
             guard phase == .active else { return }
             homeClock = .now
             await store.ready()
-            // Skipped when background refresh just brought the feed up to date; at launch the feed-key task
-            // above usually wins and this returns at once because a load is already in flight. After an hour
-            // away the list is re-ranked as it opens rather than gaining a block of new stories over stale ones.
+            await store.rebuildPartition(now: homeClock)
+            // Run independent foreground syncs in parallel so portfolio, alerts, and live activities don't wait behind feed sync.
             let age = store.lastUpdated.map { -$0.timeIntervalSinceNow } ?? .infinity
-            if store.hasLoaded && age > 5 {
-                await store.sync(age > 3600 ? .replace : .merge, quiet: true)
-            }
-            PortfolioStore.shared.reloadFromKeychain()
-            await PushDelegate.syncStockAlerts()
-            if (PortfolioStore.shared.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300 {
-                await PortfolioStore.shared.sync()
-            }
+            let needsFeedSync = store.hasLoaded && age > 5
+            let needsPortfolioSync = (PortfolioStore.shared.snapshot.updated ?? .distantPast).timeIntervalSinceNow < -300
+            await PortfolioStore.shared.reloadFromKeychain()
+            guard !Task.isCancelled else { return }
             GoalStore.shared.kick()
-            await PriceWatchStore.shared.restoreActivities()
+            await withTaskGroup(of: Void.self) { group in
+                if needsFeedSync {
+                    group.addTask { await store.sync(age > 3600 ? .replace : .merge, quiet: true) }
+                }
+                group.addTask { await PushDelegate.syncStockAlerts() }
+                if needsPortfolioSync {
+                    group.addTask { await PortfolioStore.shared.sync() }
+                }
+                group.addTask { await PriceWatchStore.shared.restoreActivities() }
+            }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                let previousClock = homeClock
                 homeClock = .now
+                if !Calendar.current.isDate(previousClock, inSameDayAs: homeClock) {
+                    await store.rebuildPartition(now: homeClock)
+                }
                 await store.sync(.merge, quiet: true)
                 await PushDelegate.syncStockAlerts()
             }
         }
         .task(id: phase == .active ? watchlist.symbols : []) {
             guard phase == .active else { return }
+            await store.rebuildPartition(now: homeClock)
             while !Task.isCancelled {
                 await board.refresh(quotes: watchlist.symbols, sparks: watchlist.symbols)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
@@ -547,13 +660,21 @@ struct FeedView: View {
 
     var body: some View {
         navigation
-        .gesture(DockBackgroundInteraction(excludedFrame: dockFrame) {
+        .modifier(ConditionalDockGesture(enabled: !marketSearchTab, excludedFrame: dockFrame) {
             if dock != .peek {
                 withAnimation(selectionAnimation) { dock = .peek }
             }
         })
         .onChange(of: settings) { _, _ in dock = .peek }
         .onChange(of: portfolio) { _, _ in dock = .peek }
+        .onChange(of: AppNavigator.shared.dismissModalsCount) { _, _ in
+            settings = false
+            showingSaved = false
+            portfolio = false
+            alertSymbol = nil
+            asking = nil
+            dock = .peek
+        }
         .overlay {
             if marketSearchTab {
                 StorySuggestionsReader(source: storySuggestions) { suggestedSymbols in
@@ -589,39 +710,6 @@ struct FeedView: View {
         }
         .environment(\.feedStore, store)
         .environment(\.openURL, OpenURLAction { InAppWeb.handle($0) })
-        .onOpenURL { url in
-            guard url.scheme == "newswire" || url.scheme == "newswire-beta" else { return }
-            settings = false
-            dock = .peek
-            switch url.host() {
-            case "portfolio": AppNavigator.shared.select(.portfolio)
-            case "quote":
-                portfolio = false
-                guard let symbol = url.pathComponents.dropFirst().first else { return }
-                open(quote: symbol)
-            case "data":
-                portfolio = false
-                if let token = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "token" })?.value,
-                   token.hasPrefix("data:") {
-                    open(quote: token)
-                }
-            case "story":
-                portfolio = false
-                guard let id = url.pathComponents.dropFirst().first else { return }
-                if let story = store.story(id: id) {
-                    store.path = NavigationPath([story])
-                } else if let link = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value,
-                          let web = URL(string: link), web.scheme == "https" {
-                    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-                    let title = items.first(where: { $0.name == "title" })?.value ?? web.host() ?? "Market story"
-                    store.path = NavigationPath([Story(id: id, externalId: id, title: title, summary: "", body: "",
-                                                        source: web.host() ?? "News", url: web, publishedAt: .now, receivedAt: .now,
-                                                        category: "markets", priority: "normal", tickers: [], tags: ["headlines", "markets"],
-                                                        agent: "market-feed", imageUrl: nil)])
-                }
-            default: break
-            }
-        }
         #if DEBUG
         .task {
             if HomeBriefingDemo.active {
@@ -694,6 +782,7 @@ struct FeedView: View {
 struct StoryRow: View {
     let story: Story
     var showSummary = true
+    var isYoursOverride: Bool? = nil
     @AppStorage private var largeImage: Bool
     @Environment(\.feedStore) private var feedStore
     @State private var savedStories = SavedStories.shared
@@ -703,9 +792,10 @@ struct StoryRow: View {
     @State private var generated: String?
     @State private var hasVideo: Bool
 
-    init(story: Story, showSummary: Bool = true) {
+    init(story: Story, showSummary: Bool = true, isYours: Bool? = nil) {
         self.story = story
         self.showSummary = showSummary
+        self.isYoursOverride = isYours
         _largeImage = AppStorage(wrappedValue: story.priority == "breaking" || story.priority == "urgent", "largeStoryImage.\(story.id)")
         let key = story.url.absoluteString
         _imageURL = State(initialValue: Summarizer.shared.poster(for: story))
@@ -764,12 +854,6 @@ struct StoryRow: View {
             }
             ShareLink(item: story.url)
         }
-        .task(id: story.id) {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            Summarizer.shared.request(story)
-        }
-        .onDisappear { Summarizer.shared.withdraw(story) }
         .onReceive(Summarizer.shared.updates(for: story.url.absoluteString)) {
             let key = story.url.absoluteString
             withAnimation(.easeOut(duration: 0.2)) {
@@ -801,7 +885,7 @@ struct StoryRow: View {
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Urgent")
                 }
-                if HomeSymbols.isYours(story) {
+                if isYoursOverride ?? HomeSymbols.isYours(story) {
                     Image(systemName: "star.circle.fill")
                         .font(.caption)
                         .foregroundStyle(Color.wireAccent)
@@ -868,6 +952,7 @@ struct StoryDetail: View {
     @State private var savedStories = SavedStories.shared
     @State private var selectedQuote: Quote?
     @State private var asking = false
+    @State private var summaryTick = 0
     private var key: String { story.url.absoluteString }
     private var quotes: [Quote] { QuoteStore.shared.quotes(for: story) }
     private var lead: String? {
@@ -883,8 +968,8 @@ struct StoryDetail: View {
         Array((Summarizer.shared.texts[key] ?? "").split(separator: "\n").map(String.init))
     }
     var body: some View {
-        // The summarizer's dictionaries are unobserved; this makes the detail (and only the detail) update live.
-        let _ = Summarizer.shared.revision
+        // Only re-render when *this* story's summarizer data changes, not when background preloads finish other stories.
+        let _ = summaryTick
         let excerpt = self.excerpt
         let lead = self.lead
         let quotes = self.quotes
@@ -990,7 +1075,11 @@ struct StoryDetail: View {
         }
         .navigationDestination(item: $selectedQuote) { QuoteDetail(symbol: $0.symbol).dockClearance() }
         .sheet(isPresented: $asking) { AskSheet() }
+        .onReceive(Summarizer.shared.updates(for: key)) {
+            summaryTick += 1
+        }
         .task(id: attempt) {
+            await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) {
                 loading = true
                 await pending.value
@@ -998,12 +1087,16 @@ struct StoryDetail: View {
             }
             guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
             loading = true
+            let useBrowser = rerender
             defer { loading = false; rerender = false }
-            // Let the navigation push finish first: extraction can create a web view, which would drop frames mid-transition.
-            if attempt == 0 {
-                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            let target = story
+            if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser, onPartial: { partial in
+                await MainActor.run { Summarizer.shared.applyPartial(partial, for: target) }
+            }), ArticleQuality.assess(page.text) != .invalid {
+                Summarizer.shared.remember(page, for: story, reload: useBrowser)
+            } else if self.excerpt.isEmpty {
+                Summarizer.shared.markUnextractable(story)
             }
-            if let page = await Summarizer.page(story.url, force: rerender) { Summarizer.shared.remember(page, for: story, reload: rerender) }
         }
         .task(id: excerpt.count) {
             if savedStories.contains(story), let article = Summarizer.shared.texts[key] {
@@ -1013,8 +1106,9 @@ struct StoryDetail: View {
         }
         .task(id: excerpt.count) {
             guard !story.isBrain else { return }
-            await Summarizer.shared.digest(story)
-            await Summarizer.shared.brief(story)
+            async let d: Void = Summarizer.shared.digest(story)
+            async let b: Void = Summarizer.shared.brief(story)
+            _ = await (d, b)
         }
         .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { url in
@@ -1205,7 +1299,14 @@ struct StoryDetail: View {
                 Text(related.title).font(.title3.weight(.semibold)).padding(.bottom, 6)
                 ForEach(Array(related.stories.enumerated()), id: \.element.id) { index, other in
                     if index > 0 { Divider() }
-                    NavigationLink(value: other) {
+                    Button {
+                        if Summarizer.shared.hasNativeContent(for: other) {
+                            feedStore?.path.append(other)
+                        } else {
+                            ReadState.shared.mark(other)
+                            InAppWeb.open(other.url)
+                        }
+                    } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(other.source) · \(other.publishedAt.wireAge)")
                                 .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
@@ -1424,7 +1525,6 @@ struct SafariView: UIViewControllerRepresentable {
         let configuration = SFSafariViewController.Configuration()
         configuration.entersReaderIfAvailable = true
         let controller = SFSafariViewController(url: url, configuration: configuration)
-        controller.preferredControlTintColor = .tintColor
         return controller
     }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
@@ -1627,7 +1727,7 @@ extension Story {
     var isTweet: Bool { tags.contains("x") && ["x.com", "twitter.com"].contains(url.host?.lowercased() ?? "") && url.path.contains("/status/") }
     var opensInReader: Bool { !isTweet && (tags.contains("headlines") || (isBrain && body.isEmpty)) && ["http", "https"].contains(url.scheme?.lowercased() ?? "") }
     private static let topicCache = NSCache<NSString, NSArray>()
-    private static let symbolCache = NSCache<NSString, NSArray>()
+    private nonisolated(unsafe) static let symbolCache = NSCache<NSString, NSArray>()
 
     /// Read for every feed story whenever a story detail or the home feed renders, so the regex result is kept per story.
     var matchedTopics: [String] {
@@ -1642,7 +1742,7 @@ extension Story {
     }
 
     /// Symbols written in the headline and teaser, scanned once per story rather than on every home feed render.
-    var textSymbols: [String] {
+    nonisolated var textSymbols: [String] {
         let key = "\(id)|\(title.count)|\(summary.count)" as NSString
         if let cached = Self.symbolCache.object(forKey: key) as? [String] { return cached }
         let symbols = TickerScanner.symbols(in: "\(title)\n\(summary)")
@@ -1671,6 +1771,7 @@ extension Story {
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("headlinesOnly") private var headlinesOnly = false
+    @AppStorage("feedLayout") private var feedLayout = "wire"
     @AppStorage("homeOrder") private var homeOrder = "marketsFirst"
     let store: FeedStore
     var body: some View {
@@ -1682,13 +1783,15 @@ struct SettingsView: View {
                     NavigationLink { PriceWatchView() } label: { SettingsLabel("Price Targets", "chart.line.uptrend.xyaxis", .blue) }
                 }
                 Section {
-                    Toggle(isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 })) {
-                        SettingsLabel("Show Summaries", "text.alignleft", .gray)
+                    Picker(selection: $feedLayout) {
+                        Text("Wire").tag("wire")
+                        Text("Cards").tag("editorial")
+                    } label: { SettingsLabel("Feed Style", "list.bullet.below.rectangle", .orange) }
+                    if feedLayout == "editorial" {
+                        Toggle(isOn: Binding(get: { !headlinesOnly }, set: { headlinesOnly = !$0 })) {
+                            SettingsLabel("Show Summaries", "text.alignleft", .gray)
+                        }
                     }
-                    Picker(selection: $homeOrder) {
-                        Text("Markets First").tag("marketsFirst")
-                        Text("News First").tag("newsFirst")
-                    } label: { SettingsLabel("Home Order", "list.bullet", .indigo) }
                     ColorPicker(selection: Binding(get: { Theme.shared.color }, set: { Theme.shared.custom = $0 }), supportsOpacity: false) {
                         SettingsLabel("Accent Color", "paintpalette.fill", Theme.shared.color)
                     }

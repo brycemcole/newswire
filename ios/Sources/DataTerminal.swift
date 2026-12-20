@@ -184,7 +184,7 @@ nonisolated struct TerminalFunction: Identifiable, Sendable {
         TerminalFunction(code: "MAPS", title: "Ship map", symbol: "map.fill", route: DataRoute("ships", ["area": "hormuz"]), summary: "Vessels near Hormuz, Suez and other chokepoints"),
         TerminalFunction(code: "WEO", title: "IMF outlook", symbol: "globe.europe.africa.fill", route: DataRoute("world"), summary: "IMF growth and inflation forecasts"),
         TerminalFunction(code: "INST", title: "13F filers", symbol: "building.2.fill", route: DataRoute("sec/institution-search"), summary: "What BlackRock, Berkshire and other managers hold"),
-        TerminalFunction(code: "FLOW", title: "Institutional flow", symbol: "arrow.up.arrow.down", route: DataRoute("finviz/institutional-flow", ["side": "buying"]), summary: "Stocks where institutions added or cut the most"),
+        TerminalFunction(code: "FLOW", title: "13F activity", symbol: "arrow.up.arrow.down", route: DataRoute("sec/institutional-activity", ["side": "buying"]), summary: "Stocks active 13F managers bought or sold"),
         TerminalFunction(code: "PTR", title: "House trades", symbol: "person.text.rectangle.fill", route: DataRoute("congress/ptrs", ["days": "90"]), summary: "Stock trades disclosed by House members"),
         TerminalFunction(code: "SCRM", title: "Up over 3 months", symbol: "chart.line.uptrend.xyaxis", route: DataRoute("screens", ["preset": "momentum_3m"]), summary: "Large US stocks with the biggest 3-month price gains"),
         TerminalFunction(code: "SCRE", title: "Earnings ahead", symbol: "calendar.badge.clock", route: DataRoute("screens", ["preset": "earnings_soon", "days": "14"]), summary: "Large US companies reporting in the next two weeks"),
@@ -293,19 +293,41 @@ nonisolated enum TerminalCommand: Hashable, Sendable {
 
 /// Last good response per route, so screens open on known values and refresh behind them.
 nonisolated enum DataCache {
+    private final class Box: @unchecked Sendable {
+        let payload: DataPayload
+        let savedAt: Date
+        init(payload: DataPayload, savedAt: Date) { self.payload = payload; self.savedAt = savedAt }
+    }
+
     private static let directory = URL.cachesDirectory.appending(path: "data-v1", directoryHint: .isDirectory)
     private static let maximumBytes = 300 * 1024 * 1024
+    nonisolated(unsafe) private static let memory: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 96
+        return cache
+    }()
 
     private static func file(_ route: DataRoute) -> URL {
         let name = route.token.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }.joined()
         return directory.appending(path: String(name.prefix(180)) + ".json")
     }
 
-    static func store(_ data: Data, for route: DataRoute) {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = file(route)
-        try? data.write(to: url, options: .atomic)
-        trim(keeping: url)
+    /// Synchronous memory lookup so screens that have been viewed or preloaded render on frame 0 without a spinner.
+    static func peek(_ route: DataRoute) -> (payload: DataPayload, age: TimeInterval)? {
+        guard let hit = memory.object(forKey: route.token as NSString) else { return nil }
+        return (hit.payload, -hit.savedAt.timeIntervalSinceNow)
+    }
+
+    static func store(_ data: Data, payload: DataPayload? = nil, for route: DataRoute) {
+        if let payload {
+            memory.setObject(Box(payload: payload, savedAt: .now), forKey: route.token as NSString)
+        }
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = file(route)
+            try? data.write(to: url, options: .atomic)
+            trim(keeping: url)
+        }
     }
 
     private static func trim(keeping newest: URL) {
@@ -325,10 +347,12 @@ nonisolated enum DataCache {
     }
 
     static func load(_ route: DataRoute) async -> (payload: DataPayload, age: TimeInterval)? {
-        await Task.detached(priority: .userInitiated) {
+        if let hit = peek(route) { return hit }
+        return await Task.detached(priority: .userInitiated) {
             let url = file(route)
             guard let data = try? Data(contentsOf: url), let payload = try? NewswireAPI.decoder().decode(DataPayload.self, from: data) else { return nil }
             let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            memory.setObject(Box(payload: payload, savedAt: modified), forKey: route.token as NSString)
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
             return (payload, -modified.timeIntervalSinceNow)
         }.value
@@ -339,7 +363,7 @@ extension NewswireAPI {
     @concurrent func data(_ route: DataRoute) async throws -> DataPayload {
         let bytes = try await dataBytes("v1/data/\(route.path)", route.items)
         let payload = try Self.decoder().decode(DataPayload.self, from: bytes)
-        DataCache.store(bytes, for: route)
+        DataCache.store(bytes, payload: payload, for: route)
         return payload
     }
 
@@ -395,12 +419,12 @@ struct DataScreen: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// Screens laid out as native grouped cards rather than the generic row list.
-    static let designedPaths: Set<String> = ["sec/institutions", "sec/institution-search", "finviz/institutional-flow", "congress/ptrs", "ships"]
+    static let designedPaths: Set<String> = ["sec/institutions", "sec/institution-search", "sec/institutional-activity", "finviz/institutional-flow", "congress/ptrs", "ships"]
 
     init(route: DataRoute, previewPayload: DataPayload? = nil) {
         self.route = route
         preview = previewPayload != nil
-        _payload = State(initialValue: previewPayload)
+        _payload = State(initialValue: previewPayload ?? DataCache.peek(route)?.payload)
         _institutionalManager = State(initialValue: route.items["manager"] ?? "0002012383")
         _institutionalOffset = State(initialValue: Int(route.items["offset"] ?? "0") ?? 0)
         _institutionalFlowSide = State(initialValue: route.items["side"] ?? "buying")
@@ -438,7 +462,7 @@ struct DataScreen: View {
         if route.path == "sec/institution-search" { result.items["q"] = submittedSearch }
         if route.path == "congress/ptrs" { result.items["member"] = submittedSearch.isEmpty ? nil : submittedSearch }
         if route.path == "ships" { result.items["area"] = shipArea }
-        if route.path == "finviz/institutional-flow" { result.items["side"] = institutionalFlowSide }
+        if route.path == "finviz/institutional-flow" || route.path == "sec/institutional-activity" { result.items["side"] = institutionalFlowSide }
         return result
     }
     private var awaitingSearch: Bool { route.path == "sec/institution-search" && submittedSearch.isEmpty }
@@ -453,6 +477,7 @@ struct DataScreen: View {
         switch route.path {
         case "sec/institutions": "13F Holdings"
         case "sec/institution-search": "13F Filers"
+        case "sec/institutional-activity": "13F Activity"
         case "finviz/institutional-flow": "Institutional Flow"
         case "congress/ptrs": "House Trades"
         case "ships": "Ship Map"
@@ -462,7 +487,7 @@ struct DataScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: designed ? 22 : 12) {
+            LazyVStack(alignment: .leading, spacing: designed ? 22 : 12) {
                 if awaitingSearch {
                     institutionSearchHome
                 } else if let payload {
@@ -507,6 +532,7 @@ struct DataScreen: View {
                     switch route.path {
                     case "sec/institutions": institutionalReport(payload)
                     case "sec/institution-search": institutionSearchReport(payload)
+                    case "sec/institutional-activity": institutionalActivityReport(payload)
                     case "finviz/institutional-flow": finvizInstitutionalReport(payload)
                     case "congress/ptrs": congressionalPTRReport(payload)
                     case "ships": shipReport(payload)
@@ -551,7 +577,7 @@ struct DataScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: payload)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: payload?.asOf)
         }
         .defaultScrollAnchor(preview && CommandLine.arguments.contains("-historyListPreview") ? .bottom : .top)
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
@@ -566,15 +592,23 @@ struct DataScreen: View {
         .navigationDestination(item: $institutionSearchRoute) { DataScreen(route: $0) }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await load(); await loadHistory() }
+        .refreshable {
+            async let a: Void = load()
+            async let b: Void = loadHistory()
+            _ = await (a, b)
+        }
         .onChange(of: window) { _, value in
             historyLimit = 24
             UserDefaults.standard.set(value.rawValue, forKey: "economicHistoryWindow")
         }
-        .task(id: payload?.title) { await loadHistory() }
+        .task(id: route.path.hasPrefix("series/") ? route.path : (payload?.title ?? "")) { await loadHistory() }
         .task(id: phase == .active ? requestRoute : nil) {
             guard phase == .active, !preview, !awaitingSearch else { return }
-            if payload == nil, let cached = await DataCache.load(requestRoute) {
+            if let cached = DataCache.peek(requestRoute) {
+                payload = cached.payload
+                if route.path == "sec/institutions" { institutionalOffset = cached.payload.page?.offset ?? 0 }
+                if !live && cached.age < 300 { return }
+            } else if let cached = await DataCache.load(requestRoute) {
                 payload = cached.payload
                 if route.path == "sec/institutions" { institutionalOffset = cached.payload.page?.offset ?? 0 }
                 if !live && cached.age < 300 { return }
@@ -1235,6 +1269,121 @@ struct DataScreen: View {
         }
     }
 
+    // MARK: 13F institutional activity
+
+    private func institutionalActivityReport(_ payload: DataPayload) -> some View {
+        let sections = payload.sections.filter { !$0.rows.isEmpty }
+        return VStack(alignment: .leading, spacing: 22) {
+            Text("Quarter-over-quarter SEC Form 13F buys and sells across active institutional managers.")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+            Picker("13F activity direction", selection: $institutionalFlowSide) {
+                Text("Buying").tag("buying")
+                Text("Selling").tag("selling")
+            }
+            .pickerStyle(.segmented)
+            ForEach(sections, id: \.title) { section in
+                let isFilers = section.title.hasPrefix("Included 13F filers")
+                DataCard(title: section.title) {
+                    ForEach(Array(section.rows.enumerated()), id: \.offset) { index, row in
+                        if isFilers {
+                            activityFilerRow(row)
+                        } else {
+                            activityStockRow(row)
+                        }
+                        if index < section.rows.count - 1 { RowDivider() }
+                    }
+                }
+            }
+            if sections.isEmpty {
+                ContentUnavailableView("No matching 13F moves", systemImage: "building.2", description: Text("No qualifying buys or sells were reported in this quarter."))
+            }
+            if let note = payload.note { aboutCard("About this data", [note]) }
+        }
+    }
+
+    @ViewBuilder
+    private func activityStockRow(_ row: DataPayload.Row) -> some View {
+        let parts = (row.detail ?? "").components(separatedBy: " · ")
+        let company = parts.first.map(DataText.name) ?? row.label
+        let managers = parts.count > 1 ? parts[1] : ""
+        let buying = (row.change ?? 0) >= 0 && !row.value.hasPrefix("−") && !row.value.hasPrefix("-")
+        let badge = (row.changeLabel ?? "")
+            .lowercased()
+            .replacingOccurrences(of: "filers", with: "filers")
+            .replacingOccurrences(of: "new", with: "new")
+            .replacingOccurrences(of: "exited", with: "exited")
+        let content = HStack(alignment: .center, spacing: 12) {
+            Monogram(text: row.symbol ?? row.label)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(company)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !managers.isEmpty {
+                    Text(managers)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(row.value)
+                    .font(.body.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(buying ? Color.green : .orange)
+                if !badge.isEmpty {
+                    Text(badge)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.vertical, 10)
+        .frame(minHeight: 58)
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
+
+        if let symbol = row.symbol {
+            NavigationLink { QuoteDetail(symbol: symbol) } label: { content }.buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func activityFilerRow(_ row: DataPayload.Row) -> some View {
+        let name = DataText.name(row.label)
+        let content = HStack(spacing: 12) {
+            Monogram(text: Monogram.initials(name), tint: .indigo, circle: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
+                if let detail = row.detail {
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(row.value).font(.footnote.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
+            if row.destination != nil {
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(minHeight: 58)
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
+
+        if let raw = row.destination, let route = DataRoute(token: raw) {
+            NavigationLink { DataScreen(route: route) } label: { content }.buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+
     // MARK: House disclosures
 
     private func congressionalPTRReport(_ payload: DataPayload) -> some View {
@@ -1856,15 +2005,13 @@ struct TerminalFunctionsRow: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    ForEach(functions) { function in
-                        Button { onSelect(function.route.token) } label: { TerminalCard(function: function) }
-                            .buttonStyle(PressSpringStyle())
-                    }
+            LazyHStack(spacing: 10) {
+                ForEach(functions) { function in
+                    Button { onSelect(function.route.token) } label: { TerminalCard(function: function) }
+                        .buttonStyle(PressSpringStyle())
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -1885,7 +2032,8 @@ struct TerminalCard: View {
         .padding(12)
         .frame(width: 124, alignment: .leading)
         .contentShape(.rect(cornerRadius: 18))
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.quaternary.opacity(0.6), lineWidth: 0.5) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(function.title), \(function.code)")
     }

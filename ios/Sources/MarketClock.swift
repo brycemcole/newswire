@@ -74,6 +74,68 @@ nonisolated enum MarketClock {
         return hour >= 4 && hour < 20
     }
 
+    /// True during US 24/5 overnight equity trading (20:00 ET the evening before a trading day through 04:00 ET).
+    static func isOvernightTrading(_ now: Date = .now) -> Bool {
+        let hour = calendar.component(.hour, from: now)
+        if hour >= 20 {
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) else { return false }
+            return session(on: tomorrow) != nil
+        }
+        if hour < 4 {
+            return session(on: now) != nil
+        }
+        return false
+    }
+
+    /// True during any US equity session, including overnight 24/5 trading.
+    static func is24HourTrading(_ now: Date = .now) -> Bool {
+        isExtendedTrading(now) || isOvernightTrading(now)
+    }
+
+    /// Start of the 24-hour trading day (20:00 ET the prior evening) that contains `date`.
+    /// A trade at 20:00:00 ET exact belongs to the closing after-hours session; trades strictly after 20:00 ET
+    /// on an active overnight night start the next trading day's window.
+    static func tradingDayStart(for date: Date) -> Date {
+        let evening = at(date, hour: 20)
+        if date > evening, isOvernightTrading(date) { return evening }
+        let previousDay = calendar.date(byAdding: .day, value: -1, to: date) ?? date
+        return at(previousDay, hour: 20)
+    }
+
+    /// The most recent regular session that has opened at or before `now`.
+    static func lastSession(at now: Date) -> MarketSession? {
+        for offset in 0..<10 {
+            if let day = calendar.date(byAdding: .day, value: -offset, to: now),
+               let session = session(on: day), session.start <= now { return session }
+        }
+        return nil
+    }
+
+    /// ET start-of-day for the most recent regular session that has opened at or before `now`.
+    static func sessionDay(for now: Date) -> Date? {
+        lastSession(at: now).map { calendar.startOfDay(for: $0.start) }
+    }
+
+    /// The regular session immediately preceding the calendar day of `sessionDay`.
+    static func previousSession(before sessionDay: Date) -> MarketSession? {
+        let dayStart = calendar.startOfDay(for: sessionDay)
+        for offset in 1..<14 {
+            if let day = calendar.date(byAdding: .day, value: -offset, to: dayStart),
+               let session = session(on: day) { return session }
+        }
+        return nil
+    }
+
+    /// ET start-of-day of the next regular trading session strictly after `sessionDay`.
+    static func nextSessionDay(after sessionDay: Date) -> Date? {
+        let dayStart = calendar.startOfDay(for: sessionDay)
+        for offset in 1..<14 {
+            if let day = calendar.date(byAdding: .day, value: offset, to: dayStart),
+               let session = session(on: day) { return calendar.startOfDay(for: session.start) }
+        }
+        return nil
+    }
+
     static func title(at now: Date) -> String {
         if let session = session(on: now) {
             if session.contains(now) { return "The market is open" }

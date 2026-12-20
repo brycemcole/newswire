@@ -177,7 +177,10 @@ extension NewswireAPI {
     private(set) var optionsBySymbol: [String: QuantOptionsResponse] = [:]
     private(set) var fetchedAtBySymbol: [String: Date] = [:]
     private(set) var loading = false
-    private(set) var failed = false
+    private(set) var failedBySymbol: Set<String> = []
+    @ObservationIgnored private var inFlight: Set<String> = []
+
+    var failed: Bool { failedBySymbol.contains(symbol) }
 
     var forecast: QuantForecastResponse? { forecastBySymbol[symbol] }
     var status: QuantStatusResponse? { statusBySymbol[symbol] }
@@ -205,6 +208,8 @@ extension NewswireAPI {
         await restoreIfNeeded(symbol: sym)
         let ttl: TimeInterval = MarketClock.isExtendedTrading() ? 60 : 15 * 60
         if !force, let last = fetchedAtBySymbol[sym], Date().timeIntervalSince(last) < ttl { return }
+        guard inFlight.insert(sym).inserted else { return }
+        defer { inFlight.remove(sym) }
         loading = true
         defer { loading = false }
         do {
@@ -212,23 +217,28 @@ extension NewswireAPI {
             async let sRaw = fetchRaw("v1/quant/status", symbol: sym)
             async let oRaw = fetchRaw("v1/quant/options", symbol: sym)
             let (fd, sd, od) = try await (fRaw, sRaw, oRaw)
-            let decoder = NewswireAPI.decoder()
-            let f = try decoder.decode(QuantForecastResponse.self, from: fd)
-            let s = try decoder.decode(QuantStatusResponse.self, from: sd)
-            let o = try decoder.decode(QuantOptionsResponse.self, from: od)
+            let (f, s, o) = try await Task.detached(priority: .userInitiated) {
+                let decoder = NewswireAPI.decoder()
+                return (
+                    try decoder.decode(QuantForecastResponse.self, from: fd),
+                    try decoder.decode(QuantStatusResponse.self, from: sd),
+                    try decoder.decode(QuantOptionsResponse.self, from: od)
+                )
+            }.value
+            guard !Task.isCancelled else { return }
             let now = Date()
             forecastBySymbol[sym] = f
             statusBySymbol[sym] = s
             optionsBySymbol[sym] = o
             fetchedAtBySymbol[sym] = now
-            failed = false
-            Task.detached(priority: .utility) {
-                DiskCache.save(namespace: "quant", key: "forecast-\(sym)", payload: fd, at: now)
-                DiskCache.save(namespace: "quant", key: "status-\(sym)", payload: sd, at: now)
-                DiskCache.save(namespace: "quant", key: "options-\(sym)", payload: od, at: now)
-            }
+            failedBySymbol.remove(sym)
+            DiskCache.save(namespace: "quant", key: "forecast-\(sym)", payload: fd, at: now)
+            DiskCache.save(namespace: "quant", key: "status-\(sym)", payload: sd, at: now)
+            DiskCache.save(namespace: "quant", key: "options-\(sym)", payload: od, at: now)
+        } catch is CancellationError {
+            return
         } catch {
-            failed = true
+            failedBySymbol.insert(sym)
         }
     }
 
@@ -242,7 +252,7 @@ extension NewswireAPI {
         statusBySymbol["SPY"] = QuantPreviewData.status
         optionsBySymbol["SPY"] = QuantPreviewData.options
         fetchedAtBySymbol["SPY"] = Date()
-        failed = false
+        failedBySymbol.removeAll()
     }
 }
 
@@ -332,8 +342,10 @@ struct QuantForecastView: View {
                     return
                 }
                 guard phase == .active else { return }
+                var first = true
                 while !Task.isCancelled {
-                    await store.refresh(force: true)
+                    await store.refresh(force: !first)
+                    first = false
                     do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 }
             }

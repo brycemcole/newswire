@@ -347,7 +347,7 @@ extension NewswireAPI {
         let started = startedAt ?? clock()
         let pulse = await fetchPulse()
         let chat = makeChat()
-        chat.customFormat = Self.format
+        chat.customInstructions = Self.format
         self.chat = chat
         let model = await modelName(chat)
         chat.send(Self.prompt(pulse: pulse, now: started), symbol: "", name: "Markets", price: nil)
@@ -601,8 +601,7 @@ struct MarketOutlookRow: View {
         #endif
         .task(id: phase == .active) {
             guard phase == .active else { return }
-            async let loadProactive: Void = proactive.ensureLoaded()
-            _ = await loadProactive
+            Task { await proactive.ensureLoaded() }
             while !Task.isCancelled {
                 store.ensure()
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
