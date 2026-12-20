@@ -242,13 +242,33 @@ nonisolated struct PerformanceSeries: Codable, Sendable {
             for position in stocks {
                 let symbol = position.proxySymbol ?? ticker(position.symbol)
                 guard let price = prior ? previousClose(symbol) : close(symbol, at: date), let last = latest(symbol), last > 0, price > 0 else { return nil }
-                sum += (position.value ?? 0) * price / last
+                if prior, let basis = IntradayPositionBasis.resolve(for: position, in: snapshot, now: latestTrade) {
+                    let todayBase = basis.todayCost ?? (basis.todayQuantity / position.quantity) * (position.value ?? 0)
+                    sum += (basis.priorQuantity / position.quantity) * (position.value ?? 0) * price / last + todayBase
+                } else {
+                    sum += (position.value ?? 0) * price / last
+                }
             }
             for option in priced {
                 let multiplier = 100 * option.detail.contracts
                 guard let model = option.model else { sum += option.position.value ?? 0; continue }
                 // The starting value is the contract's last trade, the same baseline its row's "since last trade" move uses.
-                if prior { sum += model.quote.last > 0 ? model.quote.last * multiplier : model.quote.mark * multiplier; continue }
+                if prior {
+                    if let basis = IntradayPositionBasis.resolve(for: option.position, in: snapshot, now: latestTrade) {
+                        let currentValue = latest(option.underlying).map { model.perShare(at: $0) * multiplier } ?? (option.position.value ?? 0)
+                        let todayBase = basis.todayCost ?? (option.detail.contracts != 0 ? currentValue * (basis.todayQuantity / option.detail.contracts) : 0)
+                        if abs(basis.priorQuantity) <= 1e-9 {
+                            sum += todayBase
+                        } else {
+                            let prevShare = model.quote.change.flatMap { PositionMoversCard.sessionChange(model.quote, now: latestTrade) != nil ? model.quote.last - $0 : nil }
+                                ?? (model.quote.last > 0 ? model.quote.last : model.quote.mark)
+                            sum += basis.priorQuantity * 100 * prevShare + todayBase
+                        }
+                    } else {
+                        sum += model.quote.last > 0 ? model.quote.last * multiplier : model.quote.mark * multiplier
+                    }
+                    continue
+                }
                 guard let spot = close(option.underlying, at: date), spot > 0 else { return nil }
                 // Priced as of now, like the holdings rows, so the line follows the stock's moves rather than a model time decay
                 // drawn across the day, and its last point equals the value shown for the contract.

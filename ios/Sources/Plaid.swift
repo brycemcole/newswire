@@ -193,6 +193,8 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
     var itemSyncedAt: [String: Date]?
     // Brokerages whose most recent refresh failed; their values are retained from the last success.
     var failedItemIDs: [String]?
+    // Per-brokerage opening positions for the current trading session, used to detect intraday buys before transactions post.
+    var sessionBaselines: [String: ItemSessionBaseline]?
 
     var itemIDs: Set<String> {
         Set(positions.map(\.itemID)).union(accountBalances?.map(\.itemID) ?? []).union(cashByItem.keys)
@@ -210,7 +212,8 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
                           updated: syncedAt(item: item), costMethodVersion: costMethodVersion,
                           accountBalances: accountBalances?.filter { $0.itemID == item }, histories: histories?.filter { $0.itemID == item },
                           balanceHistory: balanceHistory, itemSyncedAt: itemSyncedAt?.filter { $0.key == item },
-                          failedItemIDs: failedItemIDs?.filter { $0 == item })
+                          failedItemIDs: failedItemIDs?.filter { $0 == item },
+                          sessionBaselines: sessionBaselines?.filter { $0.key == item })
     }
     func isStale(_ item: String) -> Bool {
         failedItemIDs?.contains(item) == true || itemSyncedAt?[item] == nil
@@ -293,10 +296,11 @@ nonisolated struct PortfolioSnapshot: Codable, Sendable {
                 < ($1.symbol, $1.option == nil ? 0 : 1, $1.option?.expiration ?? .distantPast, $1.option?.strike ?? 0)
         }
         let balanceHistory = PortfolioBalanceHistory.recording(fresh, at: syncedAt, previous: previous.balanceHistory ?? [])
+        let sessionBaselines = IntradayPositionBasis.updatedBaselines(previous: previous, outcomes: outcomes, syncedAt: syncedAt)
         return PortfolioSnapshot(positions: sorted, cashByItem: cash,
                                  updated: failed.count == outcomes.count ? previous.updated : syncedAt,
                                  costMethodVersion: 2, accountBalances: balances, histories: histories, balanceHistory: balanceHistory,
-                                 itemSyncedAt: itemSyncedAt, failedItemIDs: failed.sorted())
+                                 itemSyncedAt: itemSyncedAt, failedItemIDs: failed.sorted(), sessionBaselines: sessionBaselines)
     }
 }
 
@@ -386,13 +390,13 @@ nonisolated struct PlaidClient: Sendable {
         do {
             parsed.history = try await transactions(item)
         } catch { parsed.historyError = error.localizedDescription }
-        guard let history = parsed.history?.transactions else { return parsed }
+        guard let history = parsed.history else { return parsed }
         parsed.positions = parsed.positions.map { position in
             guard position.reportedCost == nil else { return position }
             var position = position
-            let key = position.id.split(separator: "|").map(String.init)
-            let trades = history.filter { $0.accountId == key.first && $0.securityId == key.last }
-            position.reportedCost = HoldingsResponse.estimatedCost(quantity: position.quantity, trades: trades)
+            let trades = IntradayPositionBasis.matchedTrades(for: position, in: history)
+            position.reportedCost = HoldingsResponse.estimatedCost(quantity: IntradayPositionBasis.targetQuantity(for: position),
+                                                                   trades: trades, isOption: position.option != nil)
             position.costEstimated = position.reportedCost != nil
             return position
         }
@@ -478,7 +482,7 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
         return multiplier > 0.5 && multiplier < 2 ? quantity / 100 : quantity
     }
 
-    static func estimatedCost(quantity: Double, trades: [PlaidClient.Transactions.Transaction]) -> Double? {
+    static func estimatedCost(quantity: Double, trades: [PlaidClient.Transactions.Transaction], isOption: Bool = false) -> Double? {
         guard quantity != 0 else { return nil }
         let trades = InvestmentActivity.active(trades)
         guard trades.allSatisfy({ $0.type != "cancel" && ($0.quantity == 0 || $0.type == "buy" || $0.type == "sell") }) else { return nil }
@@ -486,22 +490,30 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
             .filter { ($0.element.type == "buy" || $0.element.type == "sell") && $0.element.quantity != 0 }
             .sorted { ($0.element.date, -$0.offset) < ($1.element.date, -$1.offset) }
             .map(\.element)
-        var lots: [(quantity: Double, unit: Double)] = []
-        for trade in ordered {
-            guard trade.quantity.isFinite, trade.amount.isFinite else { return nil }
-            var size = (trade.type == "buy" ? 1.0 : -1.0) * abs(trade.quantity)
-            let unit = abs(trade.amount / trade.quantity)
-            while abs(size) > 1e-9, let first = lots.first, first.quantity * size < 0 {
-                let used = min(abs(size), abs(first.quantity))
-                lots[0].quantity += first.quantity > 0 ? -used : used
-                size += size > 0 ? -used : used
-                if abs(lots[0].quantity) <= 1e-9 { lots.removeFirst() }
+        let scales: [Double] = isOption ? [1.0, 0.01] : [1.0]
+        for scale in scales {
+            var lots: [(quantity: Double, unit: Double)] = []
+            var valid = true
+            for trade in ordered {
+                guard trade.quantity.isFinite, trade.amount.isFinite else { valid = false; break }
+                var size = (trade.type == "buy" ? 1.0 : -1.0) * abs(trade.quantity) * scale
+                guard size != 0 else { continue }
+                let unit = abs(trade.amount / size)
+                while abs(size) > 1e-9, let first = lots.first, first.quantity * size < 0 {
+                    let used = min(abs(size), abs(first.quantity))
+                    lots[0].quantity += first.quantity > 0 ? -used : used
+                    size += size > 0 ? -used : used
+                    if abs(lots[0].quantity) <= 1e-9 { lots.removeFirst() }
+                }
+                if abs(size) > 1e-9 { lots.append((size, unit)) }
             }
-            if abs(size) > 1e-9 { lots.append((size, unit)) }
+            guard valid else { return nil }
+            let open = lots.reduce(0) { $0 + $1.quantity }
+            if abs(open - quantity) <= max(1e-6, abs(quantity) * 1e-6) {
+                return lots.reduce(0) { $0 + $1.quantity * $1.unit }
+            }
         }
-        let open = lots.reduce(0) { $0 + $1.quantity }
-        guard abs(open - quantity) <= max(1e-6, abs(quantity) * 1e-6) else { return nil }
-        return lots.reduce(0) { $0 + $1.quantity * $1.unit }
+        return nil
     }
 
     func positions(item: PlaidItem) -> Parsed {
@@ -752,6 +764,7 @@ nonisolated struct HoldingsResponse: Decodable, Sendable {
         snapshot.histories?.removeAll { $0.itemID == item.id }
         snapshot.itemSyncedAt?[item.id] = nil
         snapshot.failedItemIDs?.removeAll { $0 == item.id }
+        snapshot.sessionBaselines?[item.id] = nil
         snapshot.balanceHistory = snapshot.balanceHistory?.compactMap { sample in
             var sample = sample
             sample.balances.removeAll { $0.itemID == item.id }

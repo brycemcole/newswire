@@ -163,12 +163,12 @@ struct LiveDayChange: Equatable {
     static func total(_ rows: [PositionMoversCard.Row]) -> (change: Double, estimated: Bool, partial: Bool)? {
         guard rows.contains(where: { $0.dollars != nil || $0.estimatedMove != nil }) else { return nil }
         return (rows.compactMap { $0.dollars ?? $0.estimatedMove }.reduce(0, +),
-                rows.contains { ($0.proxy != nil && $0.dollars != nil) || ($0.dollars == nil && $0.estimatedMove != nil) },
+                rows.contains { ($0.dayEstimated && $0.dollars != nil) || ($0.proxy != nil && $0.dollars != nil) || ($0.dollars == nil && $0.estimatedMove != nil) },
                 rows.contains { $0.dollars == nil && $0.estimatedMove == nil })
     }
 
     static func current(_ snapshot: PortfolioSnapshot, quotes: [String: MarketQuote], options: [String: OptionQuote], now: Date = .now) -> LiveDayChange? {
-        let rows = PositionMoversCard.rows(positions: snapshot.positions, quotes: quotes, options: options, now: now)
+        let rows = PositionMoversCard.rows(positions: snapshot.positions, quotes: quotes, options: options, now: now, snapshot: snapshot)
         guard let total = total(rows) else { return nil }
         return LiveDayChange(change: total.change, value: snapshot.totalValue + adjustment(rows, positions: snapshot.positions),
                              estimated: total.estimated, partial: total.partial)

@@ -47,13 +47,17 @@ nonisolated struct PortfolioLedger: Sendable {
         return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
     }
 
-    static func transactionDay(_ record: PlaidClient.Transactions.Transaction) -> Date? {
-        guard let timestamp = record.transactionDatetime else { return day(record.date) }
-        if timestamp.contains("T00:00:00") { return day(timestamp) }
+    static func timestamp(_ record: PlaidClient.Transactions.Transaction) -> Date? {
+        guard let raw = record.transactionDatetime, !raw.contains("T00:00:00") else { return nil }
         isoLock.lock()
-        let parsed = isoFormatter.date(from: timestamp) ?? isoFractionalFormatter.date(from: timestamp)
-        isoLock.unlock()
-        return parsed.map { calendar.startOfDay(for: $0) }
+        defer { isoLock.unlock() }
+        return isoFormatter.date(from: raw) ?? isoFractionalFormatter.date(from: raw)
+    }
+
+    static func transactionDay(_ record: PlaidClient.Transactions.Transaction) -> Date? {
+        if let parsed = timestamp(record) { return calendar.startOfDay(for: parsed) }
+        guard let timestamp = record.transactionDatetime else { return day(record.date) }
+        return day(timestamp)
     }
 
     static func start(for range: ChartRange, at end: Date) -> Date {
