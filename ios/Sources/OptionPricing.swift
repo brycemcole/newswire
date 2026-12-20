@@ -67,6 +67,7 @@ nonisolated struct OptionEstimate: Sendable {
     let quote: OptionQuote
     let volatility: Double
     let expiry: Date
+    let anchor: Date
     let isCall: Bool
     let strike: Double
 
@@ -79,12 +80,27 @@ nonisolated struct OptionEstimate: Sendable {
         self.quote = quote
         self.volatility = volatility
         self.expiry = expiry
+        self.anchor = anchor
         self.isCall = option.isCall
         self.strike = option.strike
     }
 
+    static func valuationDate(for date: Date, anchor: Date) -> Date {
+        if let current = MarketClock.session(on: date), current.contains(date) {
+            return date
+        }
+        guard let last = MarketClock.lastSession(at: date) else { return date }
+        // ETF options trade until 4:15 PM ET; keep any anchor from the latest session so closed-market
+        // repricing reflects underlying moves without artificial weekend or overnight theta decay.
+        if anchor >= last.start && anchor <= last.end.addingTimeInterval(20 * 60) {
+            return anchor
+        }
+        return min(date, last.end)
+    }
+
     func perShare(at spot: Double, on date: Date = .now) -> Double {
-        BlackScholes.price(call: isCall, spot: spot, strike: strike, years: BlackScholes.years(from: date, to: expiry), volatility: volatility)
+        let effective = Self.valuationDate(for: date, anchor: anchor)
+        return BlackScholes.price(call: isCall, spot: spot, strike: strike, years: BlackScholes.years(from: effective, to: expiry), volatility: volatility)
     }
 }
 

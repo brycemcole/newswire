@@ -102,6 +102,40 @@ nonisolated enum MarketClock {
         return at(previousDay, hour: 20)
     }
 
+    /// The most recent regular session that has opened at or before `now`.
+    static func lastSession(at now: Date) -> MarketSession? {
+        for offset in 0..<10 {
+            if let day = calendar.date(byAdding: .day, value: -offset, to: now),
+               let session = session(on: day), session.start <= now { return session }
+        }
+        return nil
+    }
+
+    /// ET start-of-day for the most recent regular session that has opened at or before `now`.
+    static func sessionDay(for now: Date) -> Date? {
+        lastSession(at: now).map { calendar.startOfDay(for: $0.start) }
+    }
+
+    /// The regular session immediately preceding the calendar day of `sessionDay`.
+    static func previousSession(before sessionDay: Date) -> MarketSession? {
+        let dayStart = calendar.startOfDay(for: sessionDay)
+        for offset in 1..<14 {
+            if let day = calendar.date(byAdding: .day, value: -offset, to: dayStart),
+               let session = session(on: day) { return session }
+        }
+        return nil
+    }
+
+    /// ET start-of-day of the next regular trading session strictly after `sessionDay`.
+    static func nextSessionDay(after sessionDay: Date) -> Date? {
+        let dayStart = calendar.startOfDay(for: sessionDay)
+        for offset in 1..<14 {
+            if let day = calendar.date(byAdding: .day, value: offset, to: dayStart),
+               let session = session(on: day) { return calendar.startOfDay(for: session.start) }
+        }
+        return nil
+    }
+
     static func title(at now: Date) -> String {
         if let session = session(on: now) {
             if session.contains(now) { return "The market is open" }
