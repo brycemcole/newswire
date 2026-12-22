@@ -19,13 +19,13 @@ nonisolated enum ArticleQuality {
 }
 
 nonisolated enum ArticleLoader {
-    /// Races direct extraction against the server extractor (hedged by `hedgeMs` on normal sites so fast
-    /// direct fetches never hit the server, or immediately in parallel on JS-heavy `rendersFirst` sites).
+    /// Races direct extraction against the server extractor, which starts after `hedgeMs` or as soon as the direct
+    /// result turns out not to be usable (and immediately in parallel on JS-heavy `rendersFirst` sites).
     /// Hidden browser rendering is only used when `render` is true (e.g. explicit reload).
     static func load(
         render: Bool,
         rendersFirst: Bool,
-        hedgeMs: Int = 350,
+        hedgeMs: Int = 1000,
         fetch: @escaping @Sendable (Bool) async -> ArticleExtractor.Result?,
         rendered: @escaping @Sendable () async -> ArticlePage?,
         extracted: @escaping @Sendable () async -> ArticlePage? = { nil },
@@ -36,20 +36,24 @@ nonisolated enum ArticleLoader {
             guard var candidate else { return }
             let image = candidate.image ?? best?.image
             let video = candidate.video ?? best?.video
+            let title = candidate.title ?? best?.title
             if ArticleQuality.assess(candidate.text) == .invalid { candidate.text = "" }
             if candidate.text.count > (best?.text.count ?? 0) || best == nil {
                 candidate.image = image
                 candidate.video = video
+                candidate.title = title
                 best = candidate
             } else if var previous = best {
                 previous.image = previous.image ?? image
                 previous.video = previous.video ?? video
+                previous.title = previous.title ?? title
                 best = previous
             }
         }
 
         // Phase 1: Hedged/parallel race between direct HTML fetch and server Defuddle extraction.
         let delayMs = rendersFirst ? 0 : max(0, hedgeMs)
+        let (hedge, server) = AsyncStream.makeStream(of: Void.self)
         let raced: (best: ArticlePage?, direct: ArticleExtractor.Result?, usable: Bool) = await withTaskGroup(of: (isDirect: Bool, direct: ArticleExtractor.Result?, page: ArticlePage?).self) { group in
             group.addTask {
                 let initial = await fetch(false)
@@ -59,7 +63,9 @@ nonisolated enum ArticleLoader {
             }
             group.addTask {
                 if delayMs > 0 {
-                    do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return (false, nil, nil) }
+                    let timer = Task { try? await Task.sleep(for: .milliseconds(delayMs)); server.finish() }
+                    for await _ in hedge {}
+                    timer.cancel()
                 }
                 guard !Task.isCancelled else { return (false, nil, nil) }
                 return (false, nil, await extracted())
@@ -72,10 +78,12 @@ nonisolated enum ArticleLoader {
                 if var cand = candidate {
                     let image = cand.image ?? localBest?.image
                     let video = cand.video ?? localBest?.video
+                    let title = cand.title ?? localBest?.title
                     let quality = ArticleQuality.assess(cand.text)
                     if quality == .usable {
                         cand.image = image
                         cand.video = video
+                        cand.title = title
                         cand.validated = true
                         group.cancelAll()
                         return (cand, localDirect, true)
@@ -84,19 +92,18 @@ nonisolated enum ArticleLoader {
                     if cand.text.count > (localBest?.text.count ?? 0) || localBest == nil {
                         cand.image = image
                         cand.video = video
+                        cand.title = title
                         localBest = cand
                         if let onPartial, !cand.text.isEmpty { await onPartial(cand) }
                     } else if var prev = localBest {
                         prev.image = prev.image ?? image
                         prev.video = prev.video ?? video
+                        prev.title = prev.title ?? title
                         localBest = prev
                     }
                 }
-                // If direct fetch finished before the hedge timer expired with no usable content,
-                // don't wait for the hedge sleep—cancel the sleeping server task and start it immediately.
-                if isDirect && delayMs > 0 {
-                    // The server task is still running/sleeping; let it finish naturally (at most `delayMs`).
-                }
+                // The direct result was not usable, so there is nothing left to wait for.
+                if isDirect { server.finish() }
             }
             return (localBest, localDirect, false)
         }

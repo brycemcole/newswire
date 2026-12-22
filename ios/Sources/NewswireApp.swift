@@ -235,7 +235,7 @@ struct StorySuggestionsReader<Content: View>: View {
             items.remove(at: index)
         } else {
             let snapshot = Story(id: story.id, externalId: story.externalId,
-                                 title: String(story.title.prefix(500)), summary: String(story.summary.prefix(10_000)),
+                                 title: String(Summarizer.shared.headline(for: story).prefix(500)), summary: String(story.summary.prefix(10_000)),
                                  body: String(story.body.prefix(20_000)), source: String(story.source.prefix(300)),
                                  url: story.url, publishedAt: story.publishedAt, receivedAt: story.receivedAt,
                                  category: story.category, priority: story.priority, tickers: story.tickers,
@@ -998,7 +998,7 @@ struct StoryDetail: View {
                     articleHeader(cover: false)
                 }
                 if !story.isTweet, let video = Summarizer.shared.videos[key] {
-                    StoryVideoView(url: video, poster: Summarizer.shared.poster(for: story), page: story.url, title: story.title, source: story.source)
+                    StoryVideoView(url: video, poster: Summarizer.shared.poster(for: story), page: story.url, title: Summarizer.shared.headline(for: story), source: story.source)
                 }
                 if !quotes.isEmpty {
                     QuoteStrip(quotes: quotes, selected: $selectedQuote, glass: true)
@@ -1198,7 +1198,7 @@ struct StoryDetail: View {
     private func articleHeader(cover: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             categoryRow
-            Text(story.title)
+            Text(Summarizer.shared.headline(for: story))
                 .font((cover ? Font.title : .title2).weight(.bold))
                 .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .firstTextBaseline, spacing: 6) {

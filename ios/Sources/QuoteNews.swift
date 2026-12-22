@@ -112,7 +112,7 @@ nonisolated enum TickerNews {
         if let (data, response) = try? await URLSession.shared.data(for: request),
            (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
            let html = String(data: data.prefix(1_500_000), encoding: .utf8) {
-            paragraphs = ArticleExtractor.extract(html: html, baseURL: story.url).paragraphs
+            paragraphs = await ArticleExtractor.article(html: html, baseURL: story.url).paragraphs
         }
         var text = paragraphs.filter { !$0.hasPrefix("•") }.joined(separator: " ")
         if text.count < 200, let page = await Summarizer.extracted(story.url) {

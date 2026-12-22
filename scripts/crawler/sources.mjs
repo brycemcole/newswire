@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { articleBody } from './article/body.mjs';
 
 export function canonicalUrl(value) {
   try {
@@ -66,7 +67,6 @@ export function extractLinks(html, baseUrl, limit = 12) {
 }
 
 export function articleText(html) {
-  const withoutNoise = html.replace(/<(script|style|nav|header|footer|aside|form)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
   const title = metaValue(html, ['og:title'])
     ?? /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]
     ?? /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1] ?? '';
@@ -75,8 +75,7 @@ export function articleText(html) {
     ?? /<time\b[^>]*datetime=["']([^"']+)/i.exec(html)?.[1]
     ?? /["']datePublished["']\s*:\s*["']([^"']+)/i.exec(html)?.[1] ?? '';
   const publishedMs = Date.parse(decode(published));
-  const article = /<(?:article|main)\b[^>]*>([\s\S]*?)<\/(?:article|main)>/i.exec(withoutNoise)?.[1] ?? withoutNoise;
-  const body = decode(article.replace(/<(script|style|svg|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 30000);
+  const body = articleBody(html).slice(0, 200000);
   return { title: decode(title.replace(/<[^>]+>/g, ' ').trim()), summary: decode(description).slice(0, 3000), body,
     published_at: Number.isFinite(publishedMs) ? new Date(publishedMs).toISOString() : null };
 }

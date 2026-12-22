@@ -9,7 +9,7 @@ nonisolated struct StoryChatContext: Codable, Hashable, Sendable {
     let hasArticle: Bool
 
     @MainActor init(story: Story, article: String) {
-        title = story.title
+        title = Summarizer.shared.headline(for: story)
         source = story.source
         url = story.url
         publishedAt = story.publishedAt

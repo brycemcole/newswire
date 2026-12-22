@@ -7,6 +7,7 @@ nonisolated enum ArticleExtractor {
         let complete: Bool
         var targeted = false
         var video: URL?
+        var title: String?
         var text: String { paragraphs.joined(separator: "\n") }
     }
 
@@ -27,9 +28,24 @@ nonisolated enum ArticleExtractor {
         options: [.caseInsensitive]
     )
 
+    /// The article as the trained model reads it. The page's embedded data is used instead when the markup holds only
+    /// a teaser, and the rules below take over when the model cannot run.
+    static func article(html: String, baseURL: URL) async -> Result {
+        guard let found = await ArticleModel.shared.paragraphs(in: html) else { return extract(html: html, baseURL: baseURL) }
+        var paragraphs = clean(found, minimum: 0)
+        if !Summarizer.rendersFirst(baseURL), ArticleQuality.assess(paragraphs.joined(separator: "\n")) != .usable {
+            let page = extract(html: html, baseURL: baseURL)
+            if page.complete, ArticleQuality.assess(page.text) == .usable { return page }
+        }
+        let complete = !paragraphs.isEmpty
+        if !complete, let summary = metaDescription(in: html) { paragraphs = [summary] }
+        return Result(paragraphs: paragraphs, image: metaImage(in: html, relativeTo: baseURL), complete: complete, video: video(in: html, relativeTo: baseURL), title: metaTitle(in: html))
+    }
+
     static func extract(html: String, baseURL: URL) -> Result {
         var result = content(html: html, baseURL: baseURL)
         result.video = video(in: html, relativeTo: baseURL)
+        result.title = metaTitle(in: html)
         return result
     }
 
@@ -129,7 +145,7 @@ nonisolated enum ArticleExtractor {
                 .replacing(/\s+/, with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let bullet = text.hasPrefix("• ")
-            guard text.count > (bullet ? 20 : minimum), !isBoilerplate(text), !looksLikeCode(text), seen.insert(text).inserted else { return nil }
+            guard text.count > (bullet ? min(20, minimum) : minimum), !isBoilerplate(text), !looksLikeCode(text), seen.insert(text).inserted else { return nil }
             return text
         }
     }
@@ -189,6 +205,19 @@ nonisolated enum ArticleExtractor {
             }
         }
         return nil
+    }
+
+    /// The page's share title, then its document title.
+    static func metaTitle(in html: String) -> String? {
+        let tags = metaTags(in: html)
+        for name in ["og:title", "twitter:title"] {
+            for tag in tags where (attribute("property", in: tag) ?? attribute("name", in: tag))?.lowercased() == name {
+                let title = strip(attribute("content", in: tag) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty { return title }
+            }
+        }
+        let title = html.firstMatch(of: /(?i)<title\b[^>]*>([^<]+)</).map { strip(String($0.1)).trimmingCharacters(in: .whitespacesAndNewlines) }
+        return title?.isEmpty == false ? title : nil
     }
 
     private static func metaDescription(in html: String) -> String? {

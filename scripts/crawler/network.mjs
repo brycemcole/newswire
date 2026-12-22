@@ -31,7 +31,7 @@ function pinnedFetch(value, { pinnedAddresses, timeoutMs = 12000, maxBytes = 150
     else callback(null, addresses[0].address, addresses[0].family ?? isIP(addresses[0].address));
   };
   return new Promise((resolve, reject) => {
-    const req = request(url, { method: 'GET', headers, lookup: lookupPinned, timeout: timeoutMs, signal });
+    const req = request(url, { method: 'GET', headers, lookup: lookupPinned, timeout: timeoutMs, signal, maxHeaderSize: 131072 });
     req.on('response', response => {
       const chunks = []; let size = 0;
       response.on('data', chunk => {
@@ -39,7 +39,11 @@ function pinnedFetch(value, { pinnedAddresses, timeoutMs = 12000, maxBytes = 150
         if (size > maxBytes) { req.destroy(new Error('Response exceeds byte limit')); return; }
         chunks.push(chunk);
       });
-      response.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: response.statusCode, headers: response.headers })));
+      response.on('end', () => {
+        const empty = [204, 205, 304].includes(response.statusCode);
+        try { resolve(new Response(empty ? null : Buffer.concat(chunks), { status: response.statusCode, headers: response.headers })); }
+        catch (error) { reject(error); }
+      });
       response.on('error', reject);
     });
     req.on('timeout', () => req.destroy(new Error(`Request timed out after ${timeoutMs}ms`)));

@@ -8,16 +8,18 @@ nonisolated struct ArticlePage: Sendable {
     var text: String
     var image: URL?
     var video: URL?
+    var title: String?
     var validated = false
 
-    init(text: String, image: URL?, video: URL?) {
+    init(text: String, image: URL?, video: URL?, title: String? = nil) {
         self.text = text
         self.image = image
         self.video = video
+        self.title = title
     }
 
     init(_ result: ArticleExtractor.Result) {
-        self.init(text: result.text, image: result.image, video: result.video)
+        self.init(text: result.text, image: result.image, video: result.video, title: result.title)
     }
 }
 
@@ -42,6 +44,7 @@ nonisolated struct ArticlePage: Sendable {
     @ObservationIgnored private(set) var images: [String: URL] = [:]
     @ObservationIgnored private(set) var videos: [String: URL] = [:]
     @ObservationIgnored private(set) var texts: [String: String] = [:]
+    @ObservationIgnored private var titles: [String: String] = [:]
     @ObservationIgnored private(set) var unextractable: Set<String> = []
     @ObservationIgnored private var validated: Set<String> = []
     @ObservationIgnored private var stamps: [String: Date] = [:]
@@ -102,6 +105,7 @@ nonisolated struct ArticlePage: Sendable {
         var glances: [String: [String]]?
         var briefs: [String: String]?
         var videos: [String: URL]?
+        var titles: [String: String]?
         var validated: Set<String>?
         var unextractable: Set<String>?
     }
@@ -125,6 +129,7 @@ nonisolated struct ArticlePage: Sendable {
             for (key, value) in saved.glances ?? [:] where glances[key] == nil { glances[key] = value }
             for (key, value) in saved.briefs ?? [:] where briefs[key] == nil { briefs[key] = value }
             for (key, value) in saved.videos ?? [:] where videos[key] == nil { videos[key] = value }
+            for (key, value) in saved.titles ?? [:] where titles[key] == nil { titles[key] = value }
             for (key, value) in saved.stamps ?? [:] where stamps[key] == nil { stamps[key] = value }
             validated.formUnion(saved.validated ?? [])
             unextractable.formUnion(saved.unextractable ?? [])
@@ -147,6 +152,7 @@ nonisolated struct ArticlePage: Sendable {
             cache.glances?[key] = nil
             cache.briefs?[key] = nil
             cache.videos?[key] = nil
+            cache.titles?[key] = nil
             stamps[key] = nil
             cache.validated?.remove(key)
             cache.unextractable?.remove(key)
@@ -168,6 +174,13 @@ nonisolated struct ArticlePage: Sendable {
             return images[key] ?? ArticleExtractor.youtubeID(video).flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") } ?? story.thumbnail
         }
         return images[key] ?? story.thumbnail
+    }
+
+    /// The story's headline, or the page's own share title for a story opened from a link that carried none.
+    func headline(for story: Story) -> String {
+        let title = story.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard title.isEmpty || title == story.url.host() else { return story.title }
+        return titles[story.url.absoluteString].map { WireHeadline.clean($0, source: story.source) } ?? story.title
     }
 
     private func needsWork(_ story: Story) -> Bool {
@@ -421,6 +434,7 @@ nonisolated struct ArticlePage: Sendable {
             }
             if page.validated, validated.insert(key).inserted { modified = true }
         }
+        if let title = page.title, titles[key] != title, ArticleQuality.assess(title) != .invalid { titles[key] = title; modified = true }
         if let video = page.video, videos[key] != video { videos[key] = video; modified = true }
         if images[key] == nil, let image = page.image {
             images[key] = image
@@ -460,7 +474,7 @@ nonisolated struct ArticlePage: Sendable {
         - the key numbers, dates or details
         - why it matters or what happens next
         Each point is under 20 words.
-        """, prompt: "Headline: \(story.title)\n\nArticle:\n\(article.prefix(AIRouter.inputLimit(for: .articleSummaries)))", temperature: 0.2, maxTokens: 220)
+        """, prompt: "Headline: \(headline(for: story))\n\nArticle:\n\(article.prefix(AIRouter.inputLimit(for: .articleSummaries)))", temperature: 0.2, maxTokens: 220)
         guard texts[key] == article else { return }
         let lines = (response ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         let summary = lines.first { $0.uppercased().hasPrefix("SUMMARY:") }.map { String($0.dropFirst(8)).trimmingCharacters(in: .whitespaces) } ?? ""
@@ -485,7 +499,7 @@ nonisolated struct ArticlePage: Sendable {
         guard available, briefs[key] == nil || staleBriefs.contains(key), let article = texts[key], article.count >= 800,
               writing.insert("brief " + key).inserted else { return }
         defer { writing.remove("brief " + key) }
-        guard let response = try? await AIRouter.generate(.articleSummaries, instructions: "You explain news stories for a news wire reader in two short paragraphs, 90 to 140 words in total. First paragraph: what happened, with the key names and numbers. Second paragraph: the background and what it means or what happens next. Use only facts from the article. Plain prose, no markdown, no preamble.", prompt: "Headline: \(story.title)\n\nArticle:\n\(article.prefix(AIRouter.inputLimit(for: .articleSummaries)))", temperature: 0.3, maxTokens: 280) else { return }
+        guard let response = try? await AIRouter.generate(.articleSummaries, instructions: "You explain news stories for a news wire reader in two short paragraphs, 90 to 140 words in total. First paragraph: what happened, with the key names and numbers. Second paragraph: the background and what it means or what happens next. Use only facts from the article. Plain prose, no markdown, no preamble.", prompt: "Headline: \(headline(for: story))\n\nArticle:\n\(article.prefix(AIRouter.inputLimit(for: .articleSummaries)))", temperature: 0.3, maxTokens: 280) else { return }
         guard texts[key] == article else { return }
         let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -515,7 +529,7 @@ nonisolated struct ArticlePage: Sendable {
     }
 
     private var snapshot: Cache {
-        Cache(summaries: summaries, images: images, articleText: texts, stamps: stamps, glances: glances, briefs: briefs, videos: videos, validated: validated, unextractable: unextractable)
+        Cache(summaries: summaries, images: images, articleText: texts, stamps: stamps, glances: glances, briefs: briefs, videos: videos, titles: titles, validated: validated, unextractable: unextractable)
     }
 
     /// Sites whose raw HTML carries related stories and app data that the static extractor mistakes for the article.
@@ -564,83 +578,21 @@ nonisolated struct ArticlePage: Sendable {
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
-              let html = String(data: data.prefix(1_500_000), encoding: .utf8) ?? String(data: data.prefix(1_500_000), encoding: .isoLatin1) else { return nil }
-        return ArticleExtractor.extract(html: html, baseURL: url)
+              let html = String(data: data.prefix(3_000_000), encoding: .utf8) ?? String(data: data.prefix(3_000_000), encoding: .isoLatin1) else { return nil }
+        return rendersFirst(url) ? ArticleExtractor.extract(html: html, baseURL: url) : await ArticleExtractor.article(html: html, baseURL: url)
     }
 }
 
 @MainActor enum RenderedPage {
-    private static let extract = """
+    /// The page once its HTML has been parsed, or nothing while it is still loading or asking for a captcha.
+    private static let source = """
     (() => {
-      if (document.querySelector('#px-captcha, [id^="px-captcha"], iframe[src*="captcha"]') || /are you a robot|verify you are human|access to this page has been denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 600))) {
-        return JSON.stringify({ image: '', paragraphs: [] });
-      }
-      const image = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]')?.content || '';
-      const junk = /(^|[\\s_-])(modal|overlay|popup|cookie|consent|newsletter|subscribe|signup|login|comments?|related|recirc|promo|banner|toast|social|footer|masthead|navigation|sidebar|outbrain|taboola)([\\s_-]|$)/i;
-      const skip = 'script,style,noscript,svg,nav,footer,aside,form,dialog,button,figure,iframe,[role=dialog],[role=alertdialog],[aria-modal=true],[role=navigation],[role=contentinfo],[role=complementary],[hidden],[aria-hidden=true]';
-      const blocked = (node) => {
-        if (node.closest(skip)) return true;
-        for (let el = node; el && el !== document.body; el = el.parentElement) {
-          if (junk.test(`${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`)) return true;
-          const position = getComputedStyle(el).position;
-          if (position === 'fixed' || position === 'sticky') return true;
-        }
-        return false;
-      };
-      const clean = (node) => (node.innerText || node.textContent || '').replace(/,? opens new tab/g, '').replace(/[\\u200B-\\u200D\\u2060\\uFEFF]/g, '').replace(/\\s+/g, ' ').trim();
-      const textLength = (el) => [...el.querySelectorAll('p')].reduce((sum, p) => sum + clean(p).length, 0);
-      const longest = (elements) => elements.map((el) => ({ el, length: textLength(el) })).sort((a, b) => b.length - a.length)[0];
-      let nodes = [...document.querySelectorAll('[data-testid^="paragraph-"], [data-testid^="unordered-"] li')];
-      const container = longest(['[data-test-id="content-container"]', '[data-test-id="article-content"]', '[data-component="body-content"]', '.body-content', '[class*="body-content"]', '[itemprop="articleBody"]', '[data-testid="article-body"]', '[class*="article-body"]']
-        .flatMap((selector) => [...document.querySelectorAll(selector)]).filter((el) => !blocked(el)));
-      if (!nodes.length && container && container.length >= 150) {
-        nodes = [...container.el.querySelectorAll('p, li')].filter((n) => !blocked(n) && !n.querySelector('div, img, picture, h1, h2, h3, h4, time'));
-      }
-      if (!nodes.length) {
-        const article = longest([...document.querySelectorAll('article')]);
-        const scope = article && article.length >= 150 ? article.el : document;
-        const candidates = [...scope.querySelectorAll('p')].filter((p) => clean(p).length >= 40 && !blocked(p));
-        const score = new Map();
-        for (const p of candidates) {
-          const length = clean(p).length;
-          let el = p.parentElement;
-          for (let depth = 0; el && el !== document.body && depth < 4; depth++, el = el.parentElement) {
-            score.set(el, (score.get(el) || 0) + length / (depth + 1));
-          }
-        }
-        let root = null, top = 0;
-        for (const [el, value] of score) if (value > top) { top = value; root = el; }
-        nodes = root ? [...root.querySelectorAll('p, li')].filter((n) => !blocked(n) && !n.querySelector('div, img, picture, h1, h2, h3, h4, time')) : candidates;
-      }
-      const seen = new Set();
-      const paragraphs = [];
-      for (const node of nodes) {
-        const text = (node.tagName === 'LI' ? '• ' : '') + clean(node);
-        if (text.length > 20 && !seen.has(text)) { seen.add(text); paragraphs.push(text); }
-      }
-      const meta = (selector) => document.querySelector(selector)?.content || '';
-      let video = meta('meta[property="og:video:secure_url"]') || meta('meta[property="og:video:url"]') || meta('meta[property="og:video"]') || meta('meta[name="twitter:player:stream"]');
-      if (!video) video = document.querySelector('iframe[src*="youtube.com/embed/"], iframe[src*="youtube-nocookie.com/embed/"]')?.src || '';
-      if (!video) {
-        for (const v of document.querySelectorAll('article video, main video')) {
-          const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
-          if (src && !src.startsWith('blob:')) { video = src; break; }
-        }
-      }
-      return JSON.stringify({ image, video, paragraphs: paragraphs.slice(0, 1000) });
+      if (document.readyState === 'loading') return null;
+      if (document.querySelector('#px-captcha, [id^="px-captcha"], iframe[src*="captcha-delivery"]') || /are you a robot|verify you are human|access to this page has been denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 600))) return null;
+      const video = [...document.querySelectorAll('article video, main video')].map((v) => v.currentSrc || v.src || v.querySelector('source')?.src || '').find((src) => src && !src.startsWith('blob:'));
+      return { html: document.documentElement.outerHTML, video: video || '' };
     })()
     """
-
-    private nonisolated struct Extracted: Decodable, Sendable { let image: String; let video: String?; let paragraphs: [String] }
-
-    @concurrent nonisolated private static func decode(_ json: String, relativeTo url: URL) async -> (page: ArticlePage, quality: ArticleQuality.Assessment)? {
-        guard let found = try? JSONDecoder().decode(Extracted.self, from: Data(json.utf8)) else { return nil }
-        let text = ArticleExtractor.clean(found.paragraphs, minimum: 30).joined(separator: "\n")
-        let image = URL(string: found.image, relativeTo: url)?.absoluteURL
-        let page = ArticlePage(text: text, image: image?.scheme == "https" ? image : nil,
-                               video: ArticleExtractor.playable(found.video ?? "", relativeTo: url))
-        return (page, ArticleQuality.assess(text))
-    }
 
     static func load(_ url: URL, refresh: Bool = false) async -> ArticlePage? {
         let configuration = WKWebViewConfiguration()
@@ -659,15 +611,14 @@ nonisolated struct ArticlePage: Sendable {
         defer { view.stopLoading(); view.removeFromSuperview() }
         view.load(URLRequest(url: url, cachePolicy: refresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy, timeoutInterval: 8))
         var best: ArticlePage?
-        var bestLength = 0
-        var previous = ""
-        var stable = 0
+        var html = ""
+        var text = ""
         var resolvedURL: URL?
         var serverResult: ArticlePage?
         var serverTask: Task<Void, Never>?
         defer { serverTask?.cancel() }
-        for _ in 0..<24 {
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
+        for _ in 0..<32 {
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return nil }
             if Summarizer.shared.scrolling { continue }
             let currentURL = view.url ?? url
             let currentHost = currentURL.host()?.lowercased() ?? ""
@@ -682,23 +633,27 @@ nonisolated struct ArticlePage: Sendable {
                     await MainActor.run { serverResult = found }
                 }
             }
-            if let defuddled = serverResult, ArticleQuality.assess(defuddled.text) == .usable {
-                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
+            if let found = try? await view.evaluateJavaScript(source) as? [String: String], let current = found["html"] {
+                let previous = text
+                if current != html {
+                    html = current
+                    var page = ArticlePage(await ArticleExtractor.article(html: html, baseURL: currentURL))
+                    guard !Task.isCancelled else { return nil }
+                    page.video = page.video ?? ArticleExtractor.playable(found["video"] ?? "", relativeTo: currentURL)
+                    text = page.text
+                    if ArticleQuality.assess(text) != .invalid, text.count >= best?.text.count ?? 0 { best = page }
+                }
+                // Ads and tickers keep a page changing for as long as it is open; the article settles long before that.
+                if text == previous, ArticleQuality.assess(text) == .usable { break }
             }
-            guard let json = try? await view.evaluateJavaScript(extract) as? String,
-                  let found = await decode(json, relativeTo: currentURL) else { continue }
-            guard !Task.isCancelled else { return nil }
-            let text = found.page.text
-            if found.quality != .invalid,
-               text.count > bestLength { best = found.page; bestLength = text.count }
-            stable = text == previous ? stable + 1 : 0
-            previous = text
-            if !view.isLoading, found.quality == .usable, (stable >= 1 || text.count >= 1200) { break }
+            if let defuddled = serverResult, ArticleQuality.assess(defuddled.text) == .usable {
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video, title: best?.title)
+            }
         }
         if let serverTask, ArticleQuality.assess(best?.text ?? "") != .usable {
             await serverTask.value
             if let defuddled = serverResult, defuddled.text.count > (best?.text.count ?? 0) {
-                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video)
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video, title: best?.title)
             }
         }
         return best
