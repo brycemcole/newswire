@@ -14,7 +14,7 @@ await mkdir(out, { recursive: true });
 
 const server = spawn('node', [fileURLToPath(new URL('./preview-web.mjs', import.meta.url))], { stdio: 'ignore' });
 await new Promise((r) => setTimeout(r, 800));
-const browser = await chromium.launch();
+const browser = await chromium.launch(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {});
 try {
   for (const [name, viewport] of [['desktop', { width: 1280, height: 800 }], ['phone', { width: 390, height: 844 }]]) {
     const page = await browser.newPage({ viewport });
