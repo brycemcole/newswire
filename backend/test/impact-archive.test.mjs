@@ -54,7 +54,7 @@ test('classifier outage leaves older unclassified headlines queued for recovery 
   const archiveFile = join(dir, 'raw-headlines.json'), verdictFile = join(dir, 'impact-verdicts.json');
   const now = Date.now();
   const entry = (title, hoursAgo) => ({ title, summary: '', publisher: 'Market Journal', url: `https://example.com/${title.replaceAll(' ', '-')}`, stamp: now - hoursAgo * 3600000, first_seen_at: new Date(now - hoursAgo * 3600000).toISOString() });
-  const archive = { oldest: entry('Oldest recoverable story', 5), next: entry('Next recoverable story', 4), expired: entry('Expired story', 49) };
+  const archive = { oldest: entry('Oldest recoverable Fed rate story for markets', 5), next: entry('Next recoverable inflation story for stocks', 4), expired: entry('Expired market story', 49) };
   await writeFile(archiveFile, JSON.stringify(archive));
   let outage = true;
   const prompts = [];
@@ -68,15 +68,15 @@ test('classifier outage leaves older unclassified headlines queued for recovery 
   assert.equal(unavailable.calls, 2);
   assert.equal(unavailable.backlog, 2);
   assert.equal(unavailable.expired, 1);
-  assert.match(prompts[0], /Oldest recoverable story/);
+  assert.match(prompts[0], /Oldest recoverable Fed rate story for markets/);
 
   outage = false;
   const recovered = await classifyImpacts({ ...options, now: now + 61000 });
   assert.equal(recovered.calls, 2);
   assert.equal(recovered.backlog, 0);
   assert.equal(recovered.expired, 1);
-  assert.match(prompts[2], /Oldest recoverable story/);
-  assert.match(prompts[3], /Next recoverable story/);
+  assert.match(prompts[2], /Oldest recoverable Fed rate story for markets/);
+  assert.match(prompts[3], /Next recoverable inflation story for stocks/);
   const classifierVersion = JSON.parse(await readFile(verdictFile, 'utf8')).oldest.classifier_version;
   const events = await readEvidence(`${archiveFile}.evidence.jsonl`, { type: 'impact_classification', classifierVersion, ids: ['oldest', 'next'], history: true });
   assert.deepEqual(events.filter(event => event.type === 'impact_classification').map(event => [event.id, event.status]), [
@@ -94,8 +94,8 @@ test('systemic events reach market analysis before routine coverage, preserve pr
   await archiveHeadlines([event], { file: archiveFile, now });
   const key = (publisher, guid) => `headlines:${publisher}:${createHash('sha256').update(guid).digest('hex').slice(0, 24)}`;
   await writeFile(headlineVerdictFile, JSON.stringify({
-    [key('wire', 'routine')]: { significance: 'routine-company-update' },
-    [key('ukmto', 'warning-123')]: { significance: 'systemic-event' },
+    [key('wire', 'routine')]: { topic: 'company-outlook', significance: 'routine-company-update' },
+    [key('ukmto', 'warning-123')]: { topic: 'geopolitical-security', significance: 'systemic-event' },
   }));
   const prompts = [], batches = [];
   const classify = async prompt => {
@@ -108,7 +108,8 @@ test('systemic events reach market analysis before routine coverage, preserve pr
   const failed = await classifyImpacts(options);
   assert.match(prompts[0], /Iran increases threat/);
   assert.equal(failed.posted, 0);
-  assert.equal(failed.backlog, 1);
+  assert.equal(failed.skipped, 1);
+  assert.equal(failed.backlog, 0);
   assert.equal(batches[0][0].source, 'UKMTO');
   assert.equal(batches[0][0].url, event.url);
   assert.equal(batches[0][0].published_at, new Date(event.stamp).toISOString());
@@ -125,7 +126,7 @@ test('malformed items do not block healthy stories and repeated failures reach d
   const archiveFile = join(dir, 'archive.json'), verdictFile = join(dir, 'verdicts.json');
   const now = Date.now();
   const entry = title => ({ title, publisher: 'Wire', stamp: now, first_seen_at: new Date(now).toISOString(), url: 'https://example.com/story' });
-  await writeFile(archiveFile, JSON.stringify({ bad: entry('Malformed story'), good: entry('Healthy macro release') }));
+  await writeFile(archiveFile, JSON.stringify({ bad: entry('Malformed Fed story'), good: entry('Healthy inflation release') }));
   const options = { archiveFile, verdictFile, post: false, now, classify: async prompt => prompt.startsWith('Malformed') ? {} : {
     market: { choice: 'higher', confidence: 0.9 }, channel: { choice: 'growth', confidence: 0.9 }, size: { choice: 'moderate', confidence: 0.9 },
   } };

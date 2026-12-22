@@ -4,46 +4,30 @@ on:
   push:
     branches: [main]
     paths:
-      - ios/**
+      - ios/Sources/**
+      - ios/Shared/**
+      - ios/Widget/**
+      - ios/Vendor/**
+      - ios/*.plist
+      - ios/*.entitlements
+      - ios/project.yml
+      - ios/ci/**
       - .github/workflows/testflight.yml
   workflow_dispatch:
-    inputs:
-      verify_build:
-        description: Check an existing build without uploading another
-        required: false
-        type: string
-
-concurrency:
-  group: testflight-${{ inputs.verify_build || 'upload' }}
-  cancel-in-progress: true
 
 permissions:
   actions: read
   contents: read
 
 jobs:
-  verify:
-    if: github.event_name == 'workflow_dispatch' && inputs.verify_build != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - name: Verify TestFlight availability
-        env:
-          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-          BUILD_NUMBER: ${{ inputs.verify_build }}
-        run: |
-          trap 'rm -f "$ASC_KEY_PATH"' EXIT
-          printf '%s' "$ASC_KEY" > "$ASC_KEY_PATH"
-          chmod 600 "$ASC_KEY_PATH"
-          ruby ios/ci/testflight_status.rb "$BUILD_NUMBER"
   upload:
-    if: github.event_name != 'workflow_dispatch' || inputs.verify_build == ''
+    concurrency:
+      group: testflight-upload
+      cancel-in-progress: true
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 30
+    outputs:
+      build_number: ${{ steps.build.outputs.build_number }}
     defaults:
       run:
         working-directory: ios
@@ -53,9 +37,8 @@ jobs:
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - name: Check App Store Connect secrets
+        id: build
         env:
           ASC_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
         run: |
@@ -63,8 +46,11 @@ jobs:
             [ -n "${!name}" ] || { echo "::error::Missing secret for $name"; exit 1; }
           done
           printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/AuthKey.p8"
-          echo "BUILD_NUMBER=$(( 100 + GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT ))" >> "$GITHUB_ENV"
-      - run: brew install xcodegen
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+          build_number=$(( 100 + GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT ))
+          echo "BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+      - run: command -v xcodegen >/dev/null || brew install xcodegen
       - run: xcodegen generate
       - name: Revoke CI signing certificates
         env:
@@ -88,39 +74,6 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             2>&1 | tee "$RUNNER_TEMP/upload.log"
           echo "Uploaded Newswire build $BUILD_NUMBER" >> "$GITHUB_STEP_SUMMARY"
-      - name: Write release notes
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-        run: |
-          prev=$(gh run list -R "$GITHUB_REPOSITORY" -w TestFlight -b main -s success -L 1 --json headSha -q '.[0].headSha')
-          if [ -n "$prev" ] && git merge-base --is-ancestor "$prev" HEAD; then range="$prev..HEAD"; else range="-20"; fi
-          git log --no-merges --format='- %s' $range -- . > "$RUNNER_TEMP/commits.txt"
-          [ -s "$RUNNER_TEMP/commits.txt" ] || git log -1 --format='- %s' > "$RUNNER_TEMP/commits.txt"
-          cp "$RUNNER_TEMP/commits.txt" "$RUNNER_TEMP/notes.txt"
-          if [ -n "$ANTHROPIC_API_KEY" ]; then
-            body=$(jq -n --rawfile commits "$RUNNER_TEMP/commits.txt" '{
-              model: "claude-opus-5-5", max_tokens: 2000, fallbacks: "default",
-              output_config: {effort: "low"},
-              messages: [{role: "user", content: ("These are the commits in a new TestFlight build of Newswire, an iOS app. Write the tester-facing What to Test notes: a short plain-text bulleted list (\"- \" bullets, no markdown headings or bold) of user-visible changes, grouped naturally, skipping CI, tooling and docs-only changes. If nothing is user-visible, write a single line saying it is a maintenance build. Keep it under 800 characters.\n\n" + $commits)}]
-            }')
-            res=$(curl -sS https://api.anthropic.com/v1/messages \
-              -H "Content-Type: application/json" -H "x-api-key: $ANTHROPIC_API_KEY" \
-              -H "anthropic-version: 2023-06-01" -H "anthropic-beta: server-side-fallback-2026-07-01" -d "$body")
-            if [ "$(jq -r '.stop_reason' <<<"$res")" = "end_turn" ]; then
-              jq -r '[.content[] | select(.type == "text") | .text] | join("")' <<<"$res" > "$RUNNER_TEMP/notes.txt"
-            else
-              echo "::warning::Claude summary unavailable, using commit list: $(jq -c '.error // .stop_reason' <<<"$res")"
-            fi
-          fi
-          { echo "### What to Test"; cat "$RUNNER_TEMP/notes.txt"; } >> "$GITHUB_STEP_SUMMARY"
-          ruby ci/set_whats_new.rb "$BUILD_NUMBER" "$RUNNER_TEMP/notes.txt"
-      - name: Verify TestFlight availability
-        env:
-          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-        run: ruby ci/testflight_status.rb "$BUILD_NUMBER"
       - name: Revoke this run's signing certificate
         if: always()
         continue-on-error: true
@@ -133,6 +86,44 @@ jobs:
         with:
           name: xcodebuild-logs
           path: ${{ runner.temp }}/*.log
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+  finalize:
+    needs: upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      BUILD_NUMBER: ${{ needs.upload.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Prepare App Store Connect key
+        env:
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+      - name: Write release notes
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+        run: |
+          prev=$(gh run list -R "$GITHUB_REPOSITORY" -w TestFlight -b main -s success -L 1 --json headSha -q '.[0].headSha')
+          if [ -n "$prev" ] && git merge-base --is-ancestor "$prev" HEAD; then range="$prev..HEAD"; else range="-20"; fi
+          git log --no-merges --format='- %s' $range -- ios > "$RUNNER_TEMP/notes.txt"
+          [ -s "$RUNNER_TEMP/notes.txt" ] || git log -1 --format='- %s' > "$RUNNER_TEMP/notes.txt"
+          { echo "### What to Test"; cat "$RUNNER_TEMP/notes.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          ruby ios/ci/set_whats_new.rb "$BUILD_NUMBER" "$RUNNER_TEMP/notes.txt"
+      - name: Verify TestFlight availability
+        env:
+          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+        run: ruby ios/ci/testflight_status.rb "$BUILD_NUMBER"
       - name: Remove key
         if: always()
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"

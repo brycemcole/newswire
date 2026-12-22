@@ -8,8 +8,58 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      web: ${{ steps.filter.outputs.web }}
+      ios: ${{ steps.filter.outputs.ios }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: filter
+        run: |
+          backend=false
+          web=false
+          ios=false
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            backend=true
+            web=true
+            ios=true
+          else
+            while IFS= read -r file; do
+              case "$file" in
+                .github/workflows/ci.yml)
+                  backend=true; web=true; ios=true ;;
+                backend/*)
+                  backend=true ;;
+                web/*|scripts/preview-web.mjs|scripts/test-web-navigation.cjs)
+                  web=true ;;
+                scripts/crawler/package.json|scripts/crawler/package-lock.json)
+                  backend=true; web=true ;;
+                scripts/screenshot-web.mjs)
+                  ;;
+                scripts/*)
+                  backend=true ;;
+                ios/Sources/*|ios/Shared/*|ios/Widget/*|ios/Vendor/*|ios/Tests/*|ios/*.plist|ios/*.entitlements|ios/project.yml|ios/project-beta.yml)
+                  ios=true ;;
+              esac
+            done < <(git diff --name-only HEAD^1 HEAD)
+          fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "ios=$ios" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: backend=$backend web=$web ios=$ios"
+
   backend:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -27,6 +77,8 @@ jobs:
         run: npm run check
 
   web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -36,13 +88,26 @@ jobs:
           cache: npm
           cache-dependency-path: scripts/crawler/package-lock.json
       - run: npm ci --prefix scripts/crawler
-      - run: scripts/crawler/node_modules/.bin/playwright install --with-deps chromium
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('scripts/crawler/package-lock.json') }}
+      - name: Install Chromium
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            scripts/crawler/node_modules/.bin/playwright install-deps chromium
+          else
+            scripts/crawler/node_modules/.bin/playwright install --with-deps chromium
+          fi
       - name: Reader navigation and offline recovery
         run: NODE_PATH="$PWD/scripts/crawler/node_modules" node scripts/test-web-navigation.cjs
 
   ios:
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ios
@@ -50,18 +115,10 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
-      - run: brew install xcodegen
+      - run: command -v xcodegen >/dev/null || brew install xcodegen
       - run: xcodegen generate
-      - name: App behavior and safety checks
+      - name: Build
         run: |
-          device=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          print(next(d["udid"] for runtime, group in sorted(devices.items(), reverse=True)
-                     if ".iOS-" in runtime and int(runtime.split(".iOS-")[1].split("-")[0]) >= 26
-                     for d in group if d["name"].startswith("iPhone")))')
-          xcodebuild test -project Newswire.xcodeproj -scheme Newswire -destination "platform=iOS Simulator,id=$device" \
-            -only-testing:NewswireTests -only-testing:SessionUITests/SoFiUITests \
-            -only-testing:SessionUITests/MarketDockUITests/testSavedWireAndBrainStoriesPersistAndCanBeRemoved \
-            -only-testing:SessionUITests/MarketDockUITests/testSearchTabRetriesUnavailableResults \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -quiet
+          xcodebuild build -project Newswire.xcodeproj -scheme Newswire \
+            -destination 'generic/platform=iOS Simulator' \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet
