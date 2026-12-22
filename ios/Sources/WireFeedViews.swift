@@ -21,7 +21,7 @@ struct WireSectionHeader: View {
     }
 }
 
-/// Dense, scannable Bloomberg-style wire row: monospaced rank or clock stamp on the left,
+/// Dense, scannable Bloomberg-style wire row: monospaced rank or story age on the left,
 /// crisp catalyst headline and single compact ticker/source line on the right.
 struct WireRow: View {
     let story: Story
@@ -50,7 +50,7 @@ struct WireRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(spacing: 8) {
             leftRail
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(headlineText)
@@ -61,8 +61,8 @@ struct WireRow: View {
                 metaLine
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(isSeen ? 0.48 : 1)
         }
-        .opacity(isSeen ? 0.48 : 1)
         .animation(.easeOut(duration: 0.2), value: isSeen)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
@@ -95,30 +95,31 @@ struct WireRow: View {
         if next != headlineText { headlineText = next }
     }
 
+    private var age: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            Text(story.publishedAt.wireAge(at: context.date, compactDays: true))
+        }
+        .font(.caption.monospacedDigit().weight(.medium))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+    }
+
     private var leftRail: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(spacing: 2) {
             if let rank {
                 Text("\(rank)")
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(railColor)
-                Text(story.publishedAt.wireAge)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+            }
+            age
+            if rank == nil && showDay && !Calendar.current.isDateInToday(story.publishedAt) {
+                Text(WireHeadline.shortDay(story.publishedAt))
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-            } else {
-                Text(WireHeadline.clockTime(story.publishedAt))
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(railColor)
-                    .lineLimit(1)
-                if showDay && !Calendar.current.isDateInToday(story.publishedAt) {
-                    Text(WireHeadline.shortDay(story.publishedAt))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
             }
         }
-        .frame(width: 38, alignment: .leading)
+        .frame(width: 38)
     }
 
     private var metaLine: some View {
