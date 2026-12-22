@@ -16,6 +16,10 @@
     pulseLoading: false,
     rotation: null,
     rotationError: null,
+    eventStudy: null,
+    eventStudyError: null,
+    eventStudySymbol: '',
+    eventStudyDays: 120,
     // Predictions & Quant
     horizon: '5d',
     signals: null,
@@ -39,6 +43,8 @@
     portfolio: null,
     portfolioError: null,
     portfolioLoading: false,
+    risk: null,
+    riskError: null,
     orderSymbol: 'NVDA',
     orderSide: 'buy',
     orderSizing: 'notional',
@@ -196,22 +202,120 @@
   // 1. PULSE & ROTATION WORKSPACE
   // -------------------------------------------------------------------------
 
+  async function loadEventStudy() {
+    if (!app.state.token) return;
+    desk.eventStudyError = null;
+    const qs = new URLSearchParams({ days: String(desk.eventStudyDays || 120) });
+    if (desk.eventStudySymbol) qs.set('symbol', desk.eventStudySymbol);
+    try {
+      desk.eventStudy = await app.apiFetch(`/v1/trading/event-study?${qs.toString()}`, AbortSignal.timeout(15000));
+    } catch (err) {
+      desk.eventStudyError = err.message || 'News event study unavailable';
+    }
+    renderPulse();
+  }
+
   async function loadPulse() {
     if (!app.state.token) return;
     desk.pulseLoading = true;
     desk.pulseError = null;
     desk.rotationError = null;
+    desk.eventStudyError = null;
     renderPulse();
-    const [pulseRes, rotRes] = await Promise.allSettled([
+    const qs = new URLSearchParams({ days: String(desk.eventStudyDays || 120) });
+    if (desk.eventStudySymbol) qs.set('symbol', desk.eventStudySymbol);
+    const [pulseRes, rotRes, esRes] = await Promise.allSettled([
       app.apiFetch(`/v1/market-pulse?symbol=${encodeURIComponent(desk.pulseSymbol)}`, AbortSignal.timeout(15000)),
       app.apiFetch('/v1/proactive/rotation?limit=20', AbortSignal.timeout(15000)),
+      app.apiFetch(`/v1/trading/event-study?${qs.toString()}`, AbortSignal.timeout(15000)),
     ]);
     desk.pulseLoading = false;
     if (pulseRes.status === 'fulfilled') desk.pulse = pulseRes.value;
     else desk.pulseError = pulseRes.reason?.message || 'Market pulse unavailable';
     if (rotRes.status === 'fulfilled') desk.rotation = rotRes.value;
     else desk.rotationError = rotRes.reason?.message || 'Rotation radar unavailable';
+    if (esRes.status === 'fulfilled') desk.eventStudy = esRes.value;
+    else desk.eventStudyError = esRes.reason?.message || 'News event study unavailable';
     renderPulse();
+  }
+
+  function renderEventStudySection() {
+    const es = desk.eventStudy;
+    const symOpts = ['', 'NVDA', 'SPY', 'AAPL', 'TSLA'];
+    const symPills = symOpts.map((s) => `<button type="button" class="pill-btn ${desk.eventStudySymbol === s ? 'selected' : ''}" data-es-symbol="${s}">${s || 'All'}</button>`).join('');
+    const dayBtns = [30, 120, 365].map((d) => `<button type="button" class="pill-btn ${desk.eventStudyDays === d ? 'selected' : ''}" data-es-days="${d}">${d}d</button>`).join('');
+
+    const fmtBucket = (b) => {
+      if (!b || !b.matched) return '<span class="muted">—</span>';
+      if (b.meanAbnormalPct != null) {
+        return `<span class="${clsSign(b.meanAbnormalPct)}">${fmtPct(b.meanAbnormalPct)}</span><small class="cell-sub">${b.positiveRatePct != null ? `${b.positiveRatePct.toFixed(0)}% pos` : ''}</small>`;
+      }
+      if (b.meanRawPct != null) {
+        return `<span class="${clsSign(b.meanRawPct)}">${fmtPct(b.meanRawPct)}</span><small class="cell-sub">raw only</small>`;
+      }
+      return '<span class="muted">—</span>';
+    };
+
+    const groupTable = (title, groups) => {
+      if (!Array.isArray(groups) || !groups.length) return '';
+      return `<div class="risk-subcard">
+        <div class="sub-head">${escape(title)}</div>
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>Bucket</th><th>N</th><th>1d vs SPY</th><th>5d vs SPY</th><th>20d vs SPY</th></tr></thead>
+          <tbody>${groups.map((g) => `<tr>
+            <td style="text-transform:capitalize"><strong>${escape(g.key)}</strong></td>
+            <td>${g.events}</td>
+            <td>${fmtBucket(g.h1d)}</td>
+            <td>${fmtBucket(g.h5d)}</td>
+            <td>${fmtBucket(g.h20d)}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+      </div>`;
+    };
+
+    let inner = '';
+    if (desk.eventStudyError && !es) {
+      inner = `<p class="error-text">${escape(desk.eventStudyError)}</p>`;
+    } else if (!es) {
+      inner = '<p class="muted">Loading causal headline event study…</p>';
+    } else if (es.status === 'unavailable' || !es.matched_events) {
+      inner = `<p class="muted">${escape(es.reason || 'No historical tagged headlines overlapped with stored daily bars yet.')}</p>`;
+    } else {
+      const recent = Array.isArray(es.recent_events) ? es.recent_events.slice(0, 8) : [];
+      inner = `<p class="risk-meta-line">
+          <span class="status-tag ${escape(es.status)}">${escape(es.status)}</span>
+          · ${es.matched_events} matched events from ${es.stories_examined} stories
+          · Benchmark vs SPY: <strong>${es.benchmark_available ? 'active' : 'unavailable (raw returns)'}</strong>
+          ${es.reason ? ` · ${escape(es.reason)}` : ''}
+        </p>
+        <div class="event-study-grid">
+          ${groupTable('Abnormal return by sentiment', es.by_sentiment)}
+          ${groupTable('Abnormal return by priority', es.by_priority)}
+        </div>
+        ${(es.by_source?.length || recent.length) ? `<details class="diagnostics-drawer">
+          <summary>Source breakdown &amp; recent matched headlines (${recent.length})</summary>
+          ${es.by_source?.length ? `<div style="margin-top:10px">${groupTable('By source', es.by_source)}</div>` : ''}
+          ${recent.length ? `<div class="sub-head">Recent causal headline observations</div><div class="table-wrap"><table class="data-table"><thead><tr><th>Symbol</th><th>Headline</th><th>Sent</th><th>Base close</th><th>1d</th><th>5d</th></tr></thead><tbody>${recent.map((e) => `<tr>
+            <td><button type="button" class="ticker" data-jump-predict="${escape(e.symbol)}">${escape(e.symbol)}</button></td>
+            <td class="event-headline-cell" title="${escape(e.title)}">${escape(e.title)}</td>
+            <td style="text-transform:capitalize">${escape(e.sentiment)}</td>
+            <td>${escape(e.baselineDate)}</td>
+            <td class="${clsSign(e.abnormal1dPct)}">${e.abnormal1dPct != null ? fmtPct(e.abnormal1dPct) : '—'}</td>
+            <td class="${clsSign(e.abnormal5dPct)}">${e.abnormal5dPct != null ? fmtPct(e.abnormal5dPct) : '—'}</td>
+          </tr>`).join('')}</tbody></table></div>` : ''}
+        </details>` : ''}`;
+    }
+
+    return `<div class="desk-section" id="event-study-section">
+      <div class="section-header-row">
+        <div class="sub-head">News-to-price event study</div>
+        <div class="desk-controls">
+          <div class="pill-group" role="group" aria-label="Event study symbol">${symPills}</div>
+          <div class="pill-group" role="group" aria-label="Event study lookback">${dayBtns}</div>
+        </div>
+      </div>
+      ${inner}
+    </div>`;
   }
 
   function renderPulse() {
@@ -280,14 +384,15 @@
         : '<p class="muted">No sector rotation divergences recorded yet.</p>';
 
     el.innerHTML = `<div class="desk-head">
-        <div><h1>Market pulse &amp; rotation</h1><p class="desk-sub">Point-in-time macro conditions and unreacted sector ETF rotations.</p></div>
+        <div><h1>Market pulse &amp; rotation</h1><p class="desk-sub">Point-in-time macro conditions, sector ETF rotations, and causal news-to-price impact.</p></div>
         <div class="desk-controls">${symPills}<button type="button" data-desk-action="refresh-pulse" ${desk.pulseLoading ? 'disabled' : ''}>↻ Refresh</button></div>
       </div>
       ${pulseBody}
       <div class="desk-section">
         <div class="sub-head">Sector rotation radar${typeof desk.rotation?.unreacted_count === 'number' ? ` · ${desk.rotation.unreacted_count} unreacted` : ''}</div>
         ${rotRows}
-      </div>`;
+      </div>
+      ${renderEventStudySection()}`;
   }
 
   // -------------------------------------------------------------------------
@@ -589,15 +694,102 @@
     if (!app.state.token) return;
     desk.portfolioLoading = true;
     desk.portfolioError = null;
+    desk.riskError = null;
     renderPaper();
-    try {
-      desk.portfolio = await app.apiFetch('/v1/trading/portfolio', AbortSignal.timeout(15000));
-    } catch (err) {
-      desk.portfolioError = err.message || 'Could not load paper trading portfolio';
-    } finally {
-      desk.portfolioLoading = false;
-      renderPaper();
+    const [portRes, riskRes] = await Promise.allSettled([
+      app.apiFetch('/v1/trading/portfolio', AbortSignal.timeout(15000)),
+      app.apiFetch('/v1/trading/risk', AbortSignal.timeout(15000)),
+    ]);
+    desk.portfolioLoading = false;
+    if (portRes.status === 'fulfilled') desk.portfolio = portRes.value;
+    else desk.portfolioError = portRes.reason?.message || 'Could not load paper trading portfolio';
+    if (riskRes.status === 'fulfilled') desk.risk = riskRes.value;
+    else desk.riskError = riskRes.reason?.message || 'Portfolio risk engine unavailable';
+    renderPaper();
+  }
+
+  function renderRiskSection() {
+    const r = desk.risk;
+    if (desk.riskError && !r) {
+      return `<div class="desk-section" id="risk-section"><div class="sub-head">Portfolio risk &amp; stress tests</div><p class="error-text">${escape(desk.riskError)}</p></div>`;
     }
+    if (!r) {
+      return '<div class="desk-section" id="risk-section"><div class="sub-head">Portfolio risk &amp; stress tests</div><p class="muted">Evaluating Value-at-Risk and correlations…</p></div>';
+    }
+    if (r.status === 'empty' || r.status === 'unavailable') {
+      return `<div class="desk-section" id="risk-section">
+        <div class="sub-head">Portfolio risk &amp; stress tests · <span class="status-tag ${escape(r.status)}">${escape(r.status)}</span></div>
+        <p class="muted">${escape(r.reason || 'Open a paper position with at least 20 daily sessions stored to evaluate VaR and stress tests.')}</p>
+      </div>`;
+    }
+
+    const m = r.metrics || {};
+    const warnings = Array.isArray(r.warnings) ? r.warnings : [];
+    const scenarios = Array.isArray(r.stress_scenarios) ? r.stress_scenarios : [];
+    const corrs = Array.isArray(r.correlations) ? r.correlations.slice(0, 8) : [];
+    const posRisk = Array.isArray(r.positions) ? r.positions : [];
+
+    const warnHtml = warnings.length
+      ? `<div class="risk-warnings">${warnings.map((w) => `<div class="risk-warn-item">${escape(w)}</div>`).join('')}</div>`
+      : '';
+
+    const stressTable = scenarios.length
+      ? `<div class="risk-subcard">
+          <div class="sub-head">Macro stress scenarios</div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Scenario</th><th>SPY</th><th>Est. P&amp;L</th><th>Port %</th></tr></thead>
+            <tbody>${scenarios.map((sc) => `<tr>
+              <td class="stress-label">${escape(sc.label)}</td>
+              <td class="${clsSign(sc.spyShockPct)}">${fmtPct(sc.spyShockPct, 0)}</td>
+              <td class="${clsSign(sc.estimatedPnlUsd)}">${fmtSignedUsd(sc.estimatedPnlUsd)}</td>
+              <td class="${clsSign(sc.estimatedPortfolioPct)}">${fmtPct(sc.estimatedPortfolioPct)}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>
+        </div>`
+      : `<div class="risk-subcard"><div class="sub-head">Macro stress scenarios</div><p class="muted">Unavailable without overlapping SPY benchmark history.</p></div>`;
+
+    const secondCard = corrs.length
+      ? `<div class="risk-subcard">
+          <div class="sub-head">Pairwise correlations</div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Pair</th><th>Corr (r)</th><th>Sessions</th><th>Flag</th></tr></thead>
+            <tbody>${corrs.map((c) => `<tr>
+              <td><strong>${escape(c.a)} / ${escape(c.b)}</strong></td>
+              <td class="${c.warning ? 'corr-warn' : ''}">${Number(c.correlation).toFixed(2)}</td>
+              <td>${c.overlappingSessions}</td>
+              <td>${c.warning ? '<span class="badge amber">High overlap</span>' : '<span class="muted">Diversified</span>'}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>
+        </div>`
+      : `<div class="risk-subcard">
+          <div class="sub-head">Holding risk attribution</div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Symbol</th><th>Ann. Vol</th><th>SPY β</th><th>Comp. VaR</th></tr></thead>
+            <tbody>${posRisk.map((pr) => `<tr>
+              <td><strong>${escape(pr.symbol)}</strong></td>
+              <td>${pr.annualizedVolPct != null ? `${pr.annualizedVolPct.toFixed(1)}%` : '<span class="muted">Excl.</span>'}</td>
+              <td>${pr.betaToSpy != null ? pr.betaToSpy.toFixed(2) : '—'}</td>
+              <td>${pr.componentVar95Usd != null ? fmtUsd(pr.componentVar95Usd) : '—'}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>
+        </div>`;
+
+    const obsRange = r.oldest_bar_observed_at && r.newest_bar_observed_at
+      ? `${r.oldest_bar_observed_at.slice(0, 10)} → ${r.newest_bar_observed_at.slice(0, 10)}`
+      : '—';
+
+    return `<div class="desk-section" id="risk-section">
+      <div class="sub-head">Portfolio risk &amp; stress tests · <span class="status-tag ${escape(r.status)}">${escape(r.status)}</span></div>
+      <p class="risk-meta-line">${r.aligned_sessions} aligned sessions · bars ${escape(obsRange)} · covered gross ${fmtUsd(r.covered_gross_usd)}</p>
+      ${warnHtml}
+      <div class="kpi-strip compact">
+        <div class="kpi"><span class="kpi-label">1d VaR (95%)</span><strong class="kpi-val">${m.var_95_1d_usd != null ? fmtUsd(m.var_95_1d_usd) : 'Unavailable'}</strong><small>${m.var_95_1d_pct != null ? `${m.var_95_1d_pct.toFixed(2)}% eq` : '—'}${m.var_95_5d_usd != null ? ` · 5d ${fmtUsd(m.var_95_5d_usd)}` : ''}</small></div>
+        <div class="kpi"><span class="kpi-label">1d CVaR / Tail</span><strong class="kpi-val">${m.cvar_95_1d_usd != null ? fmtUsd(m.cvar_95_1d_usd) : 'Unavailable'}</strong><small>${m.var_99_1d_usd != null ? `99% VaR ${fmtUsd(m.var_99_1d_usd)}` : '—'}</small></div>
+        <div class="kpi"><span class="kpi-label">Ann. volatility</span><strong class="kpi-val">${m.annualized_vol_pct != null ? `${m.annualized_vol_pct.toFixed(1)}%` : 'Unavailable'}</strong><small>${m.diversification_ratio != null ? `Div ratio ${m.diversification_ratio.toFixed(2)}×` : 'Single-asset or n/a'}</small></div>
+        <div class="kpi"><span class="kpi-label">SPY beta</span><strong class="kpi-val">${m.portfolio_beta_spy != null ? m.portfolio_beta_spy.toFixed(2) : 'Unavailable'}</strong><small>Net ${m.net_exposure_pct != null ? `${m.net_exposure_pct.toFixed(1)}%` : '—'} · Gross ${m.gross_exposure_pct != null ? `${m.gross_exposure_pct.toFixed(1)}%` : '—'}</small></div>
+      </div>
+      <div class="risk-split">${stressTable}${secondCard}</div>
+    </div>`;
   }
 
   async function submitOrder() {
@@ -753,6 +945,7 @@
           </div>
           <div class="sub-head">Open positions (${positions.length})</div>
           ${posRows}
+          ${renderRiskSection()}
           <div class="sub-head">Prediction scorecard</div>
           <div class="scorecard-grid">${scorecardHtml}</div>
           <div class="sub-head">Recent orders (${orders.length})</div>
@@ -824,6 +1017,20 @@
     if (pulseSym) {
       desk.pulseSymbol = pulseSym.dataset.pulseSymbol;
       loadPulse();
+      return;
+    }
+
+    const esSym = event.target.closest('[data-es-symbol]');
+    if (esSym) {
+      desk.eventStudySymbol = esSym.dataset.esSymbol;
+      loadEventStudy();
+      return;
+    }
+
+    const esDays = event.target.closest('[data-es-days]');
+    if (esDays) {
+      desk.eventStudyDays = Number(esDays.dataset.esDays) || 120;
+      loadEventStudy();
       return;
     }
 
