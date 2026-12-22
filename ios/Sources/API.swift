@@ -348,4 +348,12 @@ nonisolated enum DiskCache {
         guard let payload = try? encoder.encode(value) else { return }
         save(namespace: namespace, key: key, payload: payload, at: date)
     }
+
+    static func remove(namespace: String, key: String) {
+        memory.removeObject(forKey: memoryKey(namespace: namespace, key: key))
+        let url = fileURL(namespace: namespace, key: key)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
 }

@@ -194,30 +194,85 @@ struct LiveDayChange: Equatable {
 /// One set of option quotes for every screen that values held contracts, so they price them identically and fetch once.
 @Observable final class HeldOptionQuotes {
     static let shared = HeldOptionQuotes()
+
+    nonisolated private struct SavedQuotes: Codable, Sendable {
+        let quotes: [String: OptionQuote]
+        let fetchedAt: Date
+        let fetchedIDs: [String]
+    }
+
     private(set) var quotes: [String: OptionQuote] = [:]
-    private var fetchedAt: Date?
+    private(set) var fetchedAt: Date?
     private var fetchedIDs: Set<String> = []
     private var inFlight: Task<Void, Never>?
+    @ObservationIgnored private let fetchQuote: @Sendable (String, OptionDetail) async throws -> OptionQuote?
+    @ObservationIgnored private let clock: () -> Date
+    @ObservationIgnored private let persistsToDisk: Bool
+    @ObservationIgnored private let cacheNamespace: String
+
+    init(
+        fetchQuote: @escaping @Sendable (String, OptionDetail) async throws -> OptionQuote? = { try await OptionChain.quote(symbol: $0, option: $1) },
+        clock: @escaping () -> Date = { .now },
+        persistsToDisk: Bool = true,
+        cacheNamespace: String = "held-options"
+    ) {
+        self.fetchQuote = fetchQuote
+        self.clock = clock
+        self.persistsToDisk = persistsToDisk
+        self.cacheNamespace = cacheNamespace
+        if persistsToDisk, let saved = DiskCache.load(namespace: cacheNamespace, key: "quotes", as: SavedQuotes.self)?.value {
+            quotes = saved.quotes
+            fetchedAt = saved.fetchedAt
+            fetchedIDs = Set(saved.fetchedIDs)
+        }
+    }
 
     func refresh(_ positions: [Position], maxAge: TimeInterval = 25) async {
-        let held = positions.filter { ($0.option?.daysLeft ?? -1) >= 0 }
-        let ids = Set(held.map(\.id))
-        guard !held.isEmpty else { quotes = [:]; return }
+        let held = positions.compactMap { position in position.option.flatMap { $0.daysLeft >= 0 ? (position, $0) : nil } }
+        let ids = Set(held.map { $0.0.id })
+        guard !held.isEmpty else {
+            quotes = [:]
+            fetchedAt = nil
+            fetchedIDs = []
+            if persistsToDisk { DiskCache.remove(namespace: cacheNamespace, key: "quotes") }
+            return
+        }
         if let inFlight { await inFlight.value }
-        if let fetchedAt, ids.isSubset(of: fetchedIDs), Date.now.timeIntervalSince(fetchedAt) < maxAge { return }
+        let now = clock()
+        let sessionStart = MarketClock.tradingDayStart(for: now)
+        if let fetchedAt, ids.isSubset(of: fetchedIDs), fetchedAt >= sessionStart {
+            let age = now.timeIntervalSince(fetchedAt)
+            if age >= 0 && age < maxAge { return }
+        }
+        let fetch = fetchQuote
         let task = Task {
-            let found = await withTaskGroup(of: (String, OptionQuote?).self) { group in
-                for position in held {
-                    group.addTask { (position.id, try? await OptionChain.quote(symbol: HomeSymbols.normalize(position.symbol), option: position.option!)) }
+            let outcome = await withTaskGroup(of: (String, OptionQuote?, Bool).self) { group in
+                for (position, option) in held {
+                    let symbol = HomeSymbols.normalize(position.symbol)
+                    group.addTask {
+                        do { return (position.id, try await fetch(symbol, option), true) }
+                        catch { return (position.id, nil, false) }
+                    }
                 }
                 var result: [String: OptionQuote] = [:]
-                for await (id, quote) in group { if let quote { result[id] = quote } }
-                return result
+                var anySucceeded = false
+                for await (id, quote, succeeded) in group {
+                    if succeeded { anySucceeded = true }
+                    if let quote { result[id] = quote }
+                }
+                return (result, anySucceeded)
             }
             // A failed fetch drops the contract back to its synced value rather than keeping an older quote as current.
-            quotes = found
-            fetchedAt = .now
-            fetchedIDs = ids
+            quotes = outcome.0
+            if outcome.1 {
+                let stamp = clock()
+                fetchedAt = stamp
+                fetchedIDs = ids
+                if persistsToDisk {
+                    let saved = SavedQuotes(quotes: outcome.0, fetchedAt: stamp, fetchedIDs: ids.sorted())
+                    DiskCache.save(namespace: cacheNamespace, key: "quotes", value: saved, at: stamp)
+                }
+            }
         }
         inFlight = task
         await task.value
