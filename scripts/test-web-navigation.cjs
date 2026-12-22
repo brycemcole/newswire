@@ -167,12 +167,16 @@ assert.match(await fpage.locator('#clock').innerText(),/ET$/);
 await fpage.click('#clock');
 assert.match(await fpage.locator('#clock').innerText(),/Local$/);
 
-// Switch to Pulse & Rotation workspace -> verify score, factor bars, and unreacted rotation cards
+// Switch to Pulse & Rotation workspace -> verify score, factor bars, unreacted rotation cards, and News-to-Price Event Study
 await fpage.click('#mode-tabs [data-mode="pulse"]');
 await fpage.waitForSelector('#pulse-panel .factor-row');
 assert.match(await fpage.locator('#pulse-panel').innerText(),/62\/100/);
 assert.ok(await fpage.locator('#pulse-panel .rot-card.unreacted').count()>=2);
-await fpage.screenshot({path:out+'/newswire-'+name+'-pulse.png'});
+await fpage.waitForSelector('#event-study-section .data-table');
+assert.match(await fpage.locator('#event-study-section').innerText(),/34 matched events/i);
+await fpage.click('#event-study-section [data-es-symbol="NVDA"]');
+await fpage.waitForFunction(()=>/12 matched events/i.test(document.querySelector('#event-study-section')?.innerText||''));
+await fpage.screenshot({path:out+'/newswire-'+name+'-pulse.png',fullPage:true});
 
 // Switch to Predictions & Quant -> verify signal table, 6-factor detail, Quant strip, and Walk-Forward Backtester SVG
 await fpage.click('#mode-tabs [data-mode="predict"]');
@@ -185,22 +189,26 @@ await fpage.waitForSelector('#backtest-section .equity-svg');
 assert.match(await fpage.locator('#backtest-section').innerText(),/13\.84%/);
 await fpage.screenshot({path:out+'/newswire-'+name+'-predict.png',fullPage:name==='desktop'});
 
-// Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position & close it
+// Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position, Portfolio Risk VaR/correlation warning & close it
 await fpage.locator('.detail-card [data-prefill-trade]').click();
 await fpage.waitForSelector('#paper-panel .order-ticket');
+await fpage.waitForSelector('#risk-section .kpi-val');
 await fpage.fill('#ord-symbol','AMD');
 await fpage.fill('#ord-amount','4000');
 await fpage.click('#paper-order-form button[type="submit"]');
 await fpage.waitForSelector('#paper-panel .desk-feedback.ok');
 assert.match(await fpage.locator('#paper-panel .desk-feedback.ok').innerText(),/Filled BUY/i);
 assert.match(await fpage.locator('#paper-panel').innerText(),/AMD/);
-await fpage.screenshot({path:out+'/newswire-'+name+'-paper.png',fullPage:name==='desktop'});
+await fpage.waitForSelector('#risk-section .risk-warn-item');
+assert.match(await fpage.locator('#risk-section').innerText(),/High correlation/i);
+assert.match(await fpage.locator('#risk-section').innerText(),/Macro stress scenarios/i);
+await fpage.screenshot({path:out+'/newswire-'+name+'-paper.png',fullPage:true});
 await fpage.locator('[data-close-position="AMD"]').click();
 await fpage.waitForFunction(()=>!document.querySelector('[data-close-position="AMD"]'));
 
 assert.deepEqual(ferrors,[]);
 await fpage.close();
-console.log('PASS '+name+' features: market strip, safe HTML, extractor, ticker chart, saved list, timezone, pulse, predict+backtest, paper desk');
+console.log('PASS '+name+' features: market strip, safe HTML, extractor, ticker chart, saved list, timezone, pulse+event-study, predict+backtest, paper+risk');
 }
 }finally{await browser?.close();server.kill();}
 })().catch(e=>{console.error(e);process.exit(1)});

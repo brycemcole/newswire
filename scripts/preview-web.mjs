@@ -405,6 +405,118 @@ const server = createServer(async (request, response) => {
       response.end(JSON.stringify(buildPortfolioPayload()));
       return;
     }
+    if (url.pathname === '/v1/trading/risk') {
+      const p = buildPortfolioPayload();
+      const nowIso = new Date().toISOString();
+      if (!p.positions.length) {
+        response.end(JSON.stringify({
+          as_of: nowIso,
+          status: 'empty',
+          stale: false,
+          reason: 'No open paper positions to evaluate risk.',
+          equity_usd: p.summary.equity_usd,
+          covered_gross_usd: 0,
+          excluded_symbols: [],
+          aligned_sessions: 0,
+          oldest_bar_observed_at: null,
+          newest_bar_observed_at: null,
+          metrics: { annualized_vol_pct: null, portfolio_beta_spy: null, net_exposure_pct: 0, gross_exposure_pct: 0, var_95_1d_usd: null, var_95_1d_pct: null, cvar_95_1d_usd: null, var_99_1d_usd: null, var_95_5d_usd: null, parametric_var_95_1d_usd: null, diversification_ratio: null },
+          positions: [],
+          correlations: [],
+          stress_scenarios: [],
+          warnings: [],
+        }));
+        return;
+      }
+      const gross = p.positions.reduce((s, x) => s + Math.abs(x.market_value_usd), 0);
+      const eq = p.summary.equity_usd;
+      const var95 = Math.round(gross * 0.031 * 100) / 100;
+      const cvar95 = Math.round(var95 * 1.34 * 100) / 100;
+      const var99 = Math.round(var95 * 1.52 * 100) / 100;
+      const hasMulti = p.positions.length >= 2;
+      response.end(JSON.stringify({
+        as_of: nowIso,
+        status: 'ok',
+        stale: false,
+        reason: null,
+        equity_usd: eq,
+        covered_gross_usd: Math.round(gross * 100) / 100,
+        excluded_symbols: [],
+        aligned_sessions: 64,
+        oldest_bar_observed_at: new Date(Date.now() - 92 * 86400000).toISOString(),
+        newest_bar_observed_at: new Date(Date.now() - 4 * 3600000).toISOString(),
+        metrics: {
+          annualized_vol_pct: Math.round((gross / eq) * 41.2 * 10) / 10,
+          portfolio_beta_spy: Math.round((gross / eq) * 1.48 * 100) / 100,
+          net_exposure_pct: Math.round((gross / eq) * 1000) / 10,
+          gross_exposure_pct: Math.round((gross / eq) * 1000) / 10,
+          var_95_1d_usd: var95,
+          var_95_1d_pct: Math.round((var95 / eq) * 10000) / 100,
+          cvar_95_1d_usd: cvar95,
+          var_99_1d_usd: var99,
+          var_95_5d_usd: Math.round(var95 * Math.sqrt(5) * 100) / 100,
+          parametric_var_95_1d_usd: Math.round(var95 * 0.96 * 100) / 100,
+          diversification_ratio: hasMulti ? 1.12 : 1.0,
+        },
+        positions: p.positions.map((pos) => ({
+          symbol: pos.symbol,
+          side: pos.side,
+          signedWeightPct: Math.round((pos.market_value_usd / eq) * 1000) / 10,
+          marketValueUsd: pos.market_value_usd,
+          annualizedVolPct: pos.symbol === 'NVDA' ? 42.5 : 38.4,
+          betaToSpy: pos.symbol === 'NVDA' ? 1.54 : 1.38,
+          componentVar95Usd: Math.round(pos.market_value_usd * 0.03 * 100) / 100,
+          riskSharePct: Math.round((pos.market_value_usd / gross) * 1000) / 10,
+          sessionsAvailable: 64,
+          included: true,
+        })),
+        correlations: hasMulti
+          ? [{ a: p.positions[0].symbol, b: p.positions[1].symbol, correlation: 0.81, overlappingSessions: 64, warning: true }]
+          : [],
+        stress_scenarios: [
+          { id: 'equity_selloff_5', label: 'Broad S&P −5% shock', spyShockPct: -5, volMultiplier: 1.5, estimatedPnlUsd: -Math.round(gross * 0.074 * 100) / 100, estimatedPortfolioPct: -Math.round((gross * 0.074 / eq) * 10000) / 100 },
+          { id: 'crash_10', label: 'Severe −10% market drawdown', spyShockPct: -10, volMultiplier: 2.2, estimatedPnlUsd: -Math.round(gross * 0.148 * 100) / 100, estimatedPortfolioPct: -Math.round((gross * 0.148 / eq) * 10000) / 100 },
+          { id: 'vol_spike', label: 'Rates +50bp / Growth −4%', spyShockPct: -4, volMultiplier: 1.8, estimatedPnlUsd: -Math.round(gross * 0.059 * 100) / 100, estimatedPortfolioPct: -Math.round((gross * 0.059 / eq) * 10000) / 100 },
+          { id: 'rally_4', label: 'Broad +4% melt-up', spyShockPct: 4, volMultiplier: 1.2, estimatedPnlUsd: Math.round(gross * 0.059 * 100) / 100, estimatedPortfolioPct: Math.round((gross * 0.059 / eq) * 10000) / 100 },
+        ],
+        warnings: hasMulti
+          ? [`High correlation (${p.positions[0].symbol}/${p.positions[1].symbol} r=0.81) reduces diversification.`]
+          : [],
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/event-study') {
+      const sym = (url.searchParams.get('symbol') || '').trim().toUpperCase() || null;
+      const nowIso = new Date().toISOString();
+      response.end(JSON.stringify({
+        as_of: nowIso,
+        symbol: sym,
+        status: 'ok',
+        reason: null,
+        stories_examined: 84,
+        matched_events: sym ? 12 : 34,
+        benchmark_available: true,
+        by_sentiment: [
+          { key: 'positive', events: sym ? 6 : 15, h1d: { matched: 15, meanAbnormalPct: 1.42, medianAbnormalPct: 1.15, meanRawPct: 1.58, positiveRatePct: 73.3 }, h5d: { matched: 14, meanAbnormalPct: 2.86, medianAbnormalPct: 2.40, meanRawPct: 3.12, positiveRatePct: 71.4 }, h20d: { matched: 10, meanAbnormalPct: 4.15, medianAbnormalPct: 3.80, meanRawPct: 5.10, positiveRatePct: 70.0 } },
+          { key: 'neutral', events: sym ? 3 : 11, h1d: { matched: 11, meanAbnormalPct: 0.11, medianAbnormalPct: 0.05, meanRawPct: 0.24, positiveRatePct: 54.5 }, h5d: { matched: 10, meanAbnormalPct: 0.28, medianAbnormalPct: 0.20, meanRawPct: 0.62, positiveRatePct: 50.0 }, h20d: { matched: 8, meanAbnormalPct: 0.45, medianAbnormalPct: 0.35, meanRawPct: 1.20, positiveRatePct: 50.0 } },
+          { key: 'negative', events: sym ? 3 : 8, h1d: { matched: 8, meanAbnormalPct: -1.85, medianAbnormalPct: -1.60, meanRawPct: -1.72, positiveRatePct: 25.0 }, h5d: { matched: 8, meanAbnormalPct: -3.12, medianAbnormalPct: -2.90, meanRawPct: -2.75, positiveRatePct: 25.0 }, h20d: { matched: 6, meanAbnormalPct: -2.40, medianAbnormalPct: -2.10, meanRawPct: -1.55, positiveRatePct: 33.3 } },
+        ],
+        by_priority: [
+          { key: 'breaking', events: sym ? 4 : 9, h1d: { matched: 9, meanAbnormalPct: 1.68, medianAbnormalPct: 1.40, meanRawPct: 1.82, positiveRatePct: 66.7 }, h5d: { matched: 8, meanAbnormalPct: 2.54, medianAbnormalPct: 2.10, meanRawPct: 2.95, positiveRatePct: 62.5 }, h20d: { matched: 6, meanAbnormalPct: 3.20, medianAbnormalPct: 2.85, meanRawPct: 4.10, positiveRatePct: 66.7 } },
+          { key: 'urgent', events: sym ? 4 : 13, h1d: { matched: 13, meanAbnormalPct: 0.42, medianAbnormalPct: 0.31, meanRawPct: 0.56, positiveRatePct: 53.8 }, h5d: { matched: 12, meanAbnormalPct: 0.94, medianAbnormalPct: 0.80, meanRawPct: 1.25, positiveRatePct: 58.3 }, h20d: { matched: 9, meanAbnormalPct: 1.65, medianAbnormalPct: 1.40, meanRawPct: 2.30, positiveRatePct: 55.6 } },
+          { key: 'normal', events: sym ? 4 : 12, h1d: { matched: 12, meanAbnormalPct: -0.18, medianAbnormalPct: -0.10, meanRawPct: -0.05, positiveRatePct: 41.7 }, h5d: { matched: 12, meanAbnormalPct: -0.25, medianAbnormalPct: -0.15, meanRawPct: 0.12, positiveRatePct: 41.7 }, h20d: { matched: 9, meanAbnormalPct: 0.15, medianAbnormalPct: 0.10, meanRawPct: 0.90, positiveRatePct: 44.4 } },
+        ],
+        by_source: [
+          { key: 'Reuters', events: 16, h1d: { matched: 16, meanAbnormalPct: 0.95, medianAbnormalPct: 0.80, meanRawPct: 1.12, positiveRatePct: 62.5 }, h5d: { matched: 15, meanAbnormalPct: 1.72, medianAbnormalPct: 1.50, meanRawPct: 2.05, positiveRatePct: 66.7 }, h20d: { matched: 11, meanAbnormalPct: 2.40, medianAbnormalPct: 2.15, meanRawPct: 3.10, positiveRatePct: 63.6 } },
+          { key: 'Bloomberg', events: 11, h1d: { matched: 11, meanAbnormalPct: 0.62, medianAbnormalPct: 0.50, meanRawPct: 0.78, positiveRatePct: 54.5 }, h5d: { matched: 10, meanAbnormalPct: 1.15, medianAbnormalPct: 0.95, meanRawPct: 1.48, positiveRatePct: 60.0 }, h20d: { matched: 7, meanAbnormalPct: 1.85, medianAbnormalPct: 1.60, meanRawPct: 2.55, positiveRatePct: 57.1 } },
+        ],
+        recent_events: [
+          { storyId: 'ev-101', symbol: sym || 'NVDA', title: 'Hyperscaler rack-scale orders accelerate ahead of Q4 guidance', source: 'Reuters', priority: 'breaking', sentiment: 'positive', eventAt: new Date(Date.now() - 4 * 86400000).toISOString(), baselineDate: '2026-12-17', abnormal1dPct: 2.45, abnormal5dPct: 4.18, abnormal20dPct: null },
+          { storyId: 'ev-102', symbol: sym || 'TSLA', title: 'Regulatory probe expands review of driver-assist telemetry', source: 'Bloomberg', priority: 'urgent', sentiment: 'negative', eventAt: new Date(Date.now() - 6 * 86400000).toISOString(), baselineDate: '2026-12-15', abnormal1dPct: -2.14, abnormal5dPct: -3.65, abnormal20dPct: null },
+        ],
+      }));
+      return;
+    }
     if (url.pathname === '/v1/trading/orders' && request.method === 'POST') {
       const body = await readJsonBody(request);
       const sym = String(body.symbol || 'NVDA').toUpperCase();
