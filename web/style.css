@@ -683,6 +683,9 @@ dialog .hint { font-size: 10px; }
 
 @media (hover: hover) and (pointer: fine) {
   button:hover:not(:disabled) { background: #ffffff12; }
+  button.primary:hover:not(:disabled) { background: var(--amber); filter: brightness(1.08); }
+  button.danger-btn:hover:not(:disabled) { background: #f0606024; }
+  button.selected-pill:hover:not(:disabled) { background: #ffb34022; }
   #clock:hover { background: #ffb34014; }
   .quote-chip:hover { background: #1a2129; }
   button.ticker:hover { background: #70c5ee28; }
@@ -1183,6 +1186,10 @@ dialog .hint { font-size: 10px; }
 .sizing-row { display: grid; grid-template-columns: 120px 1fr; gap: 8px; margin-top: 10px; }
 .sizing-row select, .sizing-row input { margin-top: 0; }
 .risk-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.risk-settings-drawer { margin-top: 14px; }
+.risk-settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+.risk-settings-grid label { margin-top: 0; font-size: 9px; }
+.risk-settings-grid input { padding: 7px 6px; font-size: 11px; }
 .halt-banner {
   display: flex;
   justify-content: space-between;
