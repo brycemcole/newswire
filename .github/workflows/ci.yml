@@ -106,19 +106,26 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios == 'true'
-    runs-on: xcode-27
-    timeout-minutes: 15
+    runs-on: macos-26-intel
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: ios
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
-      - run: command -v xcodegen >/dev/null || brew install xcodegen
-      - run: xcodegen generate
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+            mkdir -p "$RUNNER_TEMP/xg"
+            "$RUNNER_TEMP/xcodegen/install.sh" "$RUNNER_TEMP/xg"
+            echo "$RUNNER_TEMP/xg/bin" >> "$GITHUB_PATH"
+          fi
+      - run: xcodegen --version && xcodegen generate
       - name: Build
         run: |
+          xcodebuild -version
           xcodebuild build -project Newswire.xcodeproj -scheme Newswire \
             -destination 'generic/platform=iOS Simulator' \
-            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet
+            ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO -quiet
