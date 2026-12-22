@@ -97,7 +97,6 @@ jobs:
     env:
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-      ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
       BUILD_NUMBER: ${{ needs.upload.outputs.build_number }}
     steps:
       - uses: actions/checkout@v5
@@ -107,12 +106,13 @@ jobs:
         env:
           ASC_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
         run: |
-          printf '%s' "$ASC_KEY" > "$ASC_KEY_PATH"
-          chmod 600 "$ASC_KEY_PATH"
+          printf '%s' "$ASC_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
       - name: Write release notes
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
         run: |
           prev=$(gh run list -R "$GITHUB_REPOSITORY" -w TestFlight -b main -s success -L 1 --json headSha -q '.[0].headSha')
           if [ -n "$prev" ] && git merge-base --is-ancestor "$prev" HEAD; then range="$prev..HEAD"; else range="-20"; fi
@@ -121,7 +121,9 @@ jobs:
           { echo "### What to Test"; cat "$RUNNER_TEMP/notes.txt"; } >> "$GITHUB_STEP_SUMMARY"
           ruby ios/ci/set_whats_new.rb "$BUILD_NUMBER" "$RUNNER_TEMP/notes.txt"
       - name: Verify TestFlight availability
+        env:
+          ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
         run: ruby ios/ci/testflight_status.rb "$BUILD_NUMBER"
       - name: Remove key
         if: always()
-        run: rm -f "$ASC_KEY_PATH"
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
