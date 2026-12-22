@@ -4,6 +4,7 @@ import { filingTools, readerRoute } from './filings';
 import { lastCompletedSession, parseRating, tally, windowReturn } from './screens';
 
 import { optionContracts, providerData, type MarketDataEnv } from './market-providers';
+import { cleanHorizon, cleanTradingSymbol, getTradingPortfolio, predictForSymbol, TradingError } from './trading/engine';
 
 export interface DataEnv extends MarketDataEnv { FRED_API_KEY?: string }
 export { DataError } from './errors';
@@ -2485,6 +2486,95 @@ const filing13FCUSIPs = (cik: string, filing: HistoricalFiling) => {
 };
 
 tools.push(...filingTools({ cik, submissions }));
+
+tools.push(
+  {
+    name: 'stock_prediction',
+    path: 'trading/predict',
+    description: 'Strictly causal multi-factor stock movement forecast (1d, 5d, or 20d) with calibrated P(up), [q10, q50, q90] return range, stop/target levels, and factor breakdown. Read-only; reports stale/unavailable states honestly.',
+    params: {
+      symbol: { type: 'string', description: 'Ticker symbol (e.g. NVDA, AAPL, SPY)', required: true },
+      horizon: { type: 'string', description: 'Forecast horizon: 1d, 5d (default), or 20d', enum: ['1d', '5d', '20d'] },
+    },
+    async run(args, env) {
+      let symbol: string;
+      let horizon: '1d' | '5d' | '20d';
+      try {
+        symbol = cleanTradingSymbol(args.symbol);
+        horizon = cleanHorizon(args.horizon, '5d');
+      } catch (err) {
+        throw new DataError(400, err instanceof TradingError ? err.message : 'Invalid symbol or horizon');
+      }
+      const pred = await predictForSymbol(env.DB, symbol, { horizon, readOnly: true, fetchMissing: true });
+      const overviewRows: Row[] = [
+        { label: 'Action', value: pred.action, detail: `Status: ${pred.dataStatus} · target session ${pred.targetSession}` },
+        { label: 'Baseline price', value: pred.baselinePrice !== null ? `$${fmt(pred.baselinePrice)}` : 'Unavailable', date: pred.baselineObservedAt ?? undefined },
+        { label: 'Probability up', value: pred.probUp !== null ? `${fmt(pred.probUp * 100, 1)}%` : 'Unavailable', detail: pred.confidence !== null ? `Confidence ${(pred.confidence * 100).toFixed(0)}%` : undefined },
+        { label: 'Expected return', value: pred.expectedReturnPct !== null ? signed(pred.expectedReturnPct, 2, '%') : 'Unavailable', detail: pred.q10Pct !== null && pred.q90Pct !== null ? `80% range ${signed(pred.q10Pct, 1, '%')} to ${signed(pred.q90Pct, 1, '%')}` : undefined },
+      ];
+      if (pred.stopLossPrice !== null && pred.takeProfitPrice !== null) {
+        overviewRows.push({ label: 'Risk levels', value: `Stop $${fmt(pred.stopLossPrice)} · Target $${fmt(pred.takeProfitPrice)}`, detail: pred.suggestedPositionPct > 0 ? `Suggested size ${(pred.suggestedPositionPct * 100).toFixed(1)}%` : undefined });
+      }
+      return {
+        title: `${pred.symbol} ${pred.horizon} movement forecast`,
+        source: 'Newswire causal multi-factor predictor',
+        url: `https://bryce-newswire.bryce-e19.workers.dev/v1/trading/predict?symbol=${encodeURIComponent(pred.symbol)}&horizon=${pred.horizon}`,
+        as_of: pred.decisionAt,
+        note: `${pred.rationale} Coverage ${(pred.coverageRatio * 100).toFixed(0)}%. Experimental quantitative signal, not investment advice.`,
+        sections: [
+          { title: 'Forecast', rows: overviewRows },
+          {
+            title: 'Factor breakdown',
+            rows: pred.factors.map((f) => ({
+              label: f.label,
+              value: f.score === null ? 'Unavailable' : signed(f.score, 2),
+              detail: `${f.detail} (wt ${(f.weight * 100).toFixed(0)}%)`,
+            })),
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: 'paper_portfolio',
+    path: 'trading/portfolio',
+    description: 'Current paper trading desk equity, cash, realized/unrealized P&L, open positions, risk status, and settled prediction scorecard. Read-only.',
+    params: {},
+    async run(_args, env) {
+      const p = await getTradingPortfolio(env.DB);
+      const summaryRows: Row[] = [
+        { label: 'Equity', value: `$${fmt(p.summary.equity_usd)}`, change: p.summary.total_return_pct },
+        { label: 'Cash', value: `$${fmt(p.summary.cash_usd)}`, detail: `Positions $${fmt(p.summary.positions_value_usd)} · Gross exposure ${fmt(p.summary.gross_exposure_pct, 1)}%` },
+        { label: 'P&L', value: `Unrealized ${signed(p.summary.unrealized_pnl_usd, 2, ' USD')}`, detail: `Realized ${signed(p.summary.realized_pnl_usd, 2, ' USD')}` },
+        { label: 'Desk status', value: p.account.halted ? `Halted (${p.account.halt_reason ?? 'risk limit'})` : (p.account.auto_trade_enabled ? 'Auto-trade active' : 'Manual only'), detail: `${p.summary.open_positions} open · ${p.summary.closed_trades} closed` },
+      ];
+      const posRows: Row[] = p.positions.map((pos) => ({
+        label: `${pos.symbol} (${pos.side.toUpperCase()})`,
+        symbol: pos.symbol,
+        value: `$${fmt(pos.market_value_usd)}`,
+        change: pos.unrealized_pnl_pct,
+        detail: `${fmt(pos.shares, 2)} sh @ $${fmt(pos.avg_entry_price)} → $${fmt(pos.last_price)} (${pos.price_status})`,
+        date: pos.last_price_at,
+      }));
+      const scoreRows: Row[] = Object.entries(p.scorecard).map(([h, s]) => ({
+        label: `${h} horizon`,
+        value: s.hit_rate_pct !== null ? `${fmt(s.hit_rate_pct, 1)}% hit rate` : 'No settled directional calls',
+        detail: `${s.settled}/${s.total} settled${s.avg_brier !== null ? ` · Brier ${s.avg_brier.toFixed(4)}` : ''}`,
+      }));
+      return {
+        title: `${p.account.name} paper portfolio`,
+        source: 'Newswire paper trading engine',
+        url: 'https://bryce-newswire.bryce-e19.workers.dev/v1/trading/portfolio',
+        as_of: p.as_of,
+        sections: [
+          { title: 'Summary', rows: summaryRows },
+          { title: 'Open positions', rows: posRows.length ? posRows : [{ label: 'Positions', value: 'None open' }] },
+          { title: 'Prediction scorecard', rows: scoreRows },
+        ],
+      };
+    },
+  },
+);
 
 // Routing
 

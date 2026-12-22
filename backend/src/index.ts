@@ -16,6 +16,8 @@ import { handleQuantRoute } from './quant/routes';
 import { QuantError } from './quant/engine';
 import { handleProactiveRoute, isProactiveWriterRoute } from './proactive/routes';
 import { ProactiveError } from './proactive/engine';
+import { handleTradingRoute, isTradingWriterRoute } from './trading/routes';
+import { TradingError } from './trading/engine';
 
 interface Env {
   DB: D1Database;
@@ -478,6 +480,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     || path.startsWith('/v1/market-outlook/worker/')
     || (path.startsWith('/v1/quant/') && (request.method !== 'GET' || path === '/v1/quant/snapshot'))
     || isProactiveWriterRoute(path, request.method)
+    || isTradingWriterRoute(path, request.method)
     || (path.startsWith('/v1/research/') && !(path === '/v1/research/discovery' && request.method === 'GET')) || path === '/v1/ships' || path === '/v1/econ/events' || path === '/v1/econ/history' || path === '/v1/econ/series' || path === '/v1/econ/sources' || path === '/v1/market-pulse/impacts' || ['/v1/brain/posts', '/v1/brain/known', '/v1/brain/ai', '/v1/brain/taste'].includes(path);
   await authenticate(request, env, write);
   if (path.startsWith('/v1/quant/')) {
@@ -489,6 +492,11 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     const res = await handleProactiveRoute(request, path, url, env.DB, req => readBody(req, 1500000));
     if (res) return res;
     throw new ApiError(404, 'not_found', 'Proactive route not found');
+  }
+  if (path.startsWith('/v1/trading/')) {
+    const res = await handleTradingRoute(request, path, url, env.DB, req => readBody(req, 1500000));
+    if (res) return res;
+    throw new ApiError(404, 'not_found', 'Trading route not found');
   }
   if (path.startsWith('/v1/ai/')) {
     if (!ai) throw new AIError(503, 'AI compute is unavailable');
@@ -851,7 +859,7 @@ function compute(env: Env, name = 'compute-v2') { return env.COMPUTE!.get(env.CO
 async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: AIBroker, outlook?: OutlookBroker): Promise<Response> {
   let response: Response;
   try { response = await route(request, env, ctx, ai, outlook); } catch (error) {
-    if (!(error instanceof ApiError || error instanceof AIError || error instanceof OutlookError || error instanceof ForecastError || error instanceof QuantError || error instanceof ProactiveError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
+    if (!(error instanceof ApiError || error instanceof AIError || error instanceof OutlookError || error instanceof ForecastError || error instanceof QuantError || error instanceof ProactiveError || error instanceof TradingError || error instanceof AgentResearchError || error instanceof ExtractError || error instanceof DataError)) {
       console.error('Request failed', new URL(request.url).pathname, error instanceof Error ? error.message : 'Unknown error');
     }
     response = error instanceof ApiError ? json({ error: { code: error.code, message: error.message } }, error.status)
@@ -860,6 +868,7 @@ async function handle(request: Request, env: Env, ctx?: ExecutionContext, ai?: A
       : error instanceof ForecastError ? json({ error: { code: 'invalid_forecast', message: error.message } }, error.status)
       : error instanceof QuantError ? json({ error: { code: 'invalid_quant', message: error.message } }, error.status)
       : error instanceof ProactiveError ? json({ error: { code: 'proactive_error', message: error.message } }, error.status)
+      : error instanceof TradingError ? json({ error: { code: 'trading_error', message: error.message } }, error.status)
       : error instanceof AgentResearchError ? json({ error: { code: error.status === 400 ? 'invalid_request' : 'unavailable', message: error.message } }, error.status)
       : error instanceof ExtractError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 415 ? 'unsupported_media_type' : 'upstream_unavailable', message: error.message } }, error.status)
       : error instanceof DataError ? json({ error: { code: error.status === 400 ? 'invalid_request' : error.status === 404 ? 'not_found' : 'upstream_unavailable', message: error.message } }, error.status) : json({ error: { code: 'internal_error', message: 'Internal server error' } }, 500);
