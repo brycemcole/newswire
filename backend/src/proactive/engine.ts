@@ -1066,15 +1066,16 @@ export async function listRotationSignals(db: D1Database, limit = 24) {
   const safeLimit = Math.max(1, Math.min(60, Math.trunc(limit)));
   const rows = await db.prepare(
     `SELECT * FROM proactive_rotation_signals ORDER BY computed_at DESC, price_unreacted DESC, news_score DESC LIMIT ?`,
-  ).bind(safeLimit).all<Record<string, unknown>>();
-  const seenTitles = new Set<string>();
+  ).bind(safeLimit * 3).all<Record<string, unknown>>();
+  const seenKeys = new Set<string>();
   return rows.results
     .filter(r => {
-      const key = normalizedHeadlineKey(String(r.title ?? ''));
-      if (seenTitles.has(key)) return false;
-      seenTitles.add(key);
+      const key = `${String(r.macro_theme ?? '')}:${String(r.sector_etf ?? '')}`;
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
       return true;
     })
+    .slice(0, safeLimit)
     .map(r => ({
     id: String(r.id),
     as_of: String(r.as_of),
@@ -1198,20 +1199,56 @@ export async function draftDepositPick(
     thesisCase = `Trim ${trimSymbol} (thesis at risk: ${atRisk.what_breaks}) and deploy $${amountUsd.toFixed(2)} into ${symbol}. ${thesisCase}`;
   }
 
-  // Log into Paper Ledger automatically
-  const ledger = await logPaperCall(db, {
-    call_type: 'deposit_pick',
-    source_ref_id: depositDate,
-    symbol,
-    direction: 'long',
-    rationale: `${action === 'rebalance' && trimSymbol ? `Rebalance from ${trimSymbol} -> ` : 'Buy '}${symbol} ($${amountUsd.toFixed(2)}): ${newsCase}`,
-    entry_price: options.entry_price ?? null,
-    spy_entry_price: options.spy_entry_price ?? null,
-    price_observed_at: options.price_observed_at ?? null,
-    nowMs,
-  });
+  const existingPick = await db.prepare('SELECT id, status, ledger_id FROM proactive_deposit_picks WHERE deposit_date = ?')
+    .bind(depositDate).first<{ id: string; status: string; ledger_id: string | null }>();
 
-  const id = newId('pick');
+  const rationale = `${action === 'rebalance' && trimSymbol ? `Rebalance from ${trimSymbol} -> ` : 'Buy '}${symbol} ($${amountUsd.toFixed(2)}): ${newsCase}`;
+  let ledgerId = existingPick?.ledger_id ?? null;
+
+  if (ledgerId) {
+    const existingLedger = await db.prepare(
+      'SELECT id, settled_1w_at, settled_4w_at, settled_12w_at FROM proactive_paper_ledger WHERE id = ?',
+    ).bind(ledgerId).first<Record<string, unknown>>();
+    if (existingLedger && !existingLedger.settled_1w_at && !existingLedger.settled_4w_at && !existingLedger.settled_12w_at) {
+      const hasValidPrices = typeof options.entry_price === 'number' && Number.isFinite(options.entry_price) && options.entry_price > 0
+        && typeof options.spy_entry_price === 'number' && Number.isFinite(options.spy_entry_price) && options.spy_entry_price > 0;
+      await db.prepare(
+        `UPDATE proactive_paper_ledger
+         SET symbol = ?, rationale = ?,
+             entry_price = COALESCE(?, entry_price),
+             spy_entry_price = COALESCE(?, spy_entry_price),
+             price_observed_at = COALESCE(?, price_observed_at),
+             entry_status = CASE WHEN ? THEN 'valid' ELSE entry_status END
+         WHERE id = ?`,
+      ).bind(
+        symbol, rationale.slice(0, 500),
+        hasValidPrices ? options.entry_price : null,
+        hasValidPrices ? options.spy_entry_price : null,
+        hasValidPrices && options.price_observed_at ? isoTime(options.price_observed_at) : null,
+        hasValidPrices ? 1 : 0,
+        ledgerId,
+      ).run();
+    } else if (!existingLedger) {
+      ledgerId = null;
+    }
+  }
+
+  if (!ledgerId) {
+    const ledger = await logPaperCall(db, {
+      call_type: 'deposit_pick',
+      source_ref_id: depositDate,
+      symbol,
+      direction: 'long',
+      rationale,
+      entry_price: options.entry_price ?? null,
+      spy_entry_price: options.spy_entry_price ?? null,
+      price_observed_at: options.price_observed_at ?? null,
+      nowMs,
+    });
+    ledgerId = ledger.id;
+  }
+
+  const id = existingPick?.id ?? newId('pick');
   await db.prepare(
     `INSERT INTO proactive_deposit_picks
      (id, deposit_date, amount_usd, action, symbol, trim_symbol, thesis_case, news_case, story_ids, status, execution_note, ledger_id, created_at, updated_at)
@@ -1228,7 +1265,7 @@ export async function draftDepositPick(
        updated_at = excluded.updated_at`,
   ).bind(
     id, depositDate, amountUsd, action, symbol, trimSymbol, thesisCase, newsCase,
-    JSON.stringify(storyIds), ledger.id, nowIso, nowIso,
+    JSON.stringify(storyIds), ledgerId, nowIso, nowIso,
   ).run();
 
   const saved = await db.prepare('SELECT * FROM proactive_deposit_picks WHERE deposit_date = ?').bind(depositDate).first<Record<string, unknown>>();
@@ -1339,7 +1376,8 @@ export async function settlePaperLedger(
 
   const rows = await db.prepare(
     `SELECT * FROM proactive_paper_ledger
-     WHERE entry_status = 'pending' OR settled_1w_at IS NULL OR settled_4w_at IS NULL OR settled_12w_at IS NULL`,
+     WHERE entry_status = 'pending'
+        OR (entry_status = 'valid' AND (settled_1w_at IS NULL OR settled_4w_at IS NULL OR settled_12w_at IS NULL))`,
   ).all<Record<string, unknown>>();
 
   const nowIso = new Date(nowMs).toISOString();
@@ -1348,25 +1386,39 @@ export async function settlePaperLedger(
 
   for (const row of rows.results) {
     const sym = String(row.symbol).toUpperCase();
+    const calledMs = Date.parse(String(row.called_at));
+    const entryDeadlineMs = Number.isFinite(calledMs)
+      ? addTradingSessions(nyDate(calledMs), 1).close + 30 * 60_000
+      : nowMs;
+
     const obs = prices[sym];
-    if (!obs || !Number.isFinite(obs.price) || obs.price <= 0) continue;
-    const obsMs = Date.parse(obs.observed_at);
-    if (!Number.isFinite(obsMs)) continue;
+    const obsMs = obs && Number.isFinite(obs.price) && obs.price > 0 ? Date.parse(obs.observed_at) : NaN;
 
     let entryPrice = typeof row.entry_price === 'number' ? row.entry_price : null;
     let spyEntry = typeof row.spy_entry_price === 'number' ? row.spy_entry_price : null;
 
-    if (row.entry_status === 'pending' && obsMs >= Date.parse(String(row.called_at)) - 86400000) {
-      await db.prepare(
-        `UPDATE proactive_paper_ledger
-         SET entry_price = ?, spy_entry_price = ?, price_observed_at = ?, entry_status = 'valid'
-         WHERE id = ?`,
-      ).bind(obs.price, spyObs.price, new Date(Math.min(obsMs, spyObsMs)).toISOString(), row.id).run();
-      entryPrice = obs.price;
-      spyEntry = spyObs.price;
-      backfilled += 1;
+    if (row.entry_status === 'pending') {
+      const withinWindow = Number.isFinite(obsMs) && Number.isFinite(calledMs)
+        && obsMs >= calledMs - 86400000 && obsMs <= entryDeadlineMs
+        && spyObsMs >= calledMs - 86400000 && spyObsMs <= entryDeadlineMs;
+      if (withinWindow) {
+        await db.prepare(
+          `UPDATE proactive_paper_ledger
+           SET entry_price = ?, spy_entry_price = ?, price_observed_at = ?, entry_status = 'valid'
+           WHERE id = ?`,
+        ).bind(obs!.price, spyObs.price, new Date(Math.min(obsMs, spyObsMs)).toISOString(), row.id).run();
+        entryPrice = obs!.price;
+        spyEntry = spyObs.price;
+        backfilled += 1;
+      } else if (nowMs > entryDeadlineMs) {
+        await db.prepare(
+          `UPDATE proactive_paper_ledger SET entry_status = 'unavailable' WHERE id = ?`,
+        ).bind(row.id).run();
+        continue;
+      }
     }
 
+    if (!obs || !Number.isFinite(obs.price) || obs.price <= 0 || !Number.isFinite(obsMs)) continue;
     if (!entryPrice || !spyEntry) continue;
 
     const sign = row.direction === 'long' ? 1 : -1;
@@ -1386,7 +1438,8 @@ export async function settlePaperLedger(
       const rawRet = (obs.price - entryPrice) / entryPrice;
       const spyRet = (spyObs.price - spyEntry) / spyEntry;
       const directedRet = sign * rawRet;
-      const alpha = directedRet - spyRet;
+      // Excess return relative to SPY: long = rawRet - spyRet; short/trim/avoid = spyRet - rawRet
+      const alpha = sign * (rawRet - spyRet);
 
       await db.prepare(
         `UPDATE proactive_paper_ledger
