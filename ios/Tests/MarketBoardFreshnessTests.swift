@@ -29,7 +29,7 @@ struct MarketBoardFreshnessTests {
 
     @Test func failedRefreshKeepsCachedQuoteAndMarksItUnavailable() async throws {
         let feed = QuoteFeedStub(now: date("2026-10-19T15:00:00Z"))
-        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now })
+        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now }, persistsToDisk: false)
 
         feed.replies = [.success([try quote("SPY", observed: feed.now)])]
         await board.refresh(quotes: ["SPY"], sparks: [])
@@ -45,7 +45,7 @@ struct MarketBoardFreshnessTests {
 
     @Test func partialResponseMarksOnlyTheMissingSymbolAndRecovers() async throws {
         let feed = QuoteFeedStub(now: date("2026-10-19T15:00:00Z"))
-        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now })
+        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now }, persistsToDisk: false)
 
         feed.replies = [.success([try quote("SPY", observed: feed.now), try quote("QQQ", observed: feed.now)])]
         await board.refresh(quotes: ["SPY", "QQQ"], sparks: [])
@@ -70,7 +70,7 @@ struct MarketBoardFreshnessTests {
 
     @Test func unknownSymbolHasNoFreshnessUntilRequested() {
         let feed = QuoteFeedStub(now: date("2026-10-19T15:00:00Z"))
-        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now })
+        let board = MarketBoard(fetchQuotes: { try feed.fetch($0) }, fetchSparks: { _ in [:] }, clock: { feed.now }, persistsToDisk: false)
         #expect(board.freshness(of: "NVDA", now: feed.now) == nil)
     }
 }

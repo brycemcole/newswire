@@ -255,6 +255,11 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         "LMT", "T", "PFE", "ARM", "SMCI", "DELL", "ANET", "MRVL", "TSM", "ASML", "FDX",
     ]
 
+    nonisolated private struct SavedQuotes: Codable, Sendable {
+        let quotes: [String: MarketQuote]
+        let quotedAt: [String: Date]
+    }
+
     nonisolated private struct SavedSnapshot: Codable, Sendable {
         let quotes: [String: MarketQuote]
         let sparks: [String: Spark]
@@ -275,6 +280,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
     @ObservationIgnored private var restoreTask: Task<Void, Never>?
     @ObservationIgnored private var persistTask: Task<Void, Never>?
     @ObservationIgnored private let persistsToDisk: Bool
+    @ObservationIgnored private let cacheNamespace: String
     @ObservationIgnored private let fetchQuotes: ([String]) async throws -> [MarketQuote]
     @ObservationIgnored private let fetchSparks: ([String]) async throws -> [String: Spark]
     @ObservationIgnored private let clock: () -> Date
@@ -283,30 +289,53 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         fetchQuotes: @escaping ([String]) async throws -> [MarketQuote] = { try await MarketClient.quotes($0) },
         fetchSparks: @escaping ([String]) async throws -> [String: Spark] = { try await MarketClient.sparks($0) },
         clock: @escaping () -> Date = { .now },
-        persistsToDisk: Bool = true
+        persistsToDisk: Bool = true,
+        cacheNamespace: String = "market-board"
     ) {
         self.fetchQuotes = fetchQuotes
         self.fetchSparks = fetchSparks
         self.clock = clock
         self.persistsToDisk = persistsToDisk
+        self.cacheNamespace = cacheNamespace
         if persistsToDisk {
+            let loadedDedicated = restoreQuotesSync()
             restoreTask = Task { [weak self] in
-                await self?.restoreFromDisk()
+                await self?.restoreFromDisk(hadDedicatedQuotes: loadedDedicated)
             }
         }
     }
 
-    private func restoreFromDisk() async {
+    /// Restores quotes before the first frame so portfolio cards open on the last displayed balance.
+    /// Sparks and earnings history stay off the main thread in `restoreFromDisk`.
+    private func restoreQuotesSync() -> Bool {
+        guard let saved = DiskCache.load(namespace: cacheNamespace, key: "quotes", as: SavedQuotes.self)?.value else {
+            return false
+        }
+        var restoredEarnings = false
+        for (sym, quote) in saved.quotes {
+            quotes[sym] = quote
+            quotedAt[sym] = saved.quotedAt[sym]
+            quoteStatus[sym] = .ok
+            if quote.earnings != nil { restoredEarnings = true }
+        }
+        if restoredEarnings { rebuildUpcomingEarnings() }
+        return true
+    }
+
+    private func restoreFromDisk(hadDedicatedQuotes: Bool) async {
+        let namespace = cacheNamespace
         let loaded = await Task.detached(priority: .utility) {
-            DiskCache.load(namespace: "market-board", key: "snapshot", as: SavedSnapshot.self)
+            DiskCache.load(namespace: namespace, key: "snapshot", as: SavedSnapshot.self)
         }.value
         guard let saved = loaded?.value else { return }
         var restoredEarnings = false
+        var restoredLegacyQuotes = false
         for (sym, quote) in saved.quotes where quotes[sym] == nil {
             quotes[sym] = quote
             quotedAt[sym] = saved.quotedAt[sym]
             quoteStatus[sym] = .ok
             if quote.earnings != nil { restoredEarnings = true }
+            restoredLegacyQuotes = true
         }
         for (sym, spark) in saved.sparks where sparks[sym] == nil {
             sparks[sym] = spark
@@ -314,16 +343,27 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         }
         if earningsCheckedAt == nil { earningsCheckedAt = saved.earningsCheckedAt }
         if restoredEarnings { rebuildUpcomingEarnings() }
+        if !hadDedicatedQuotes && restoredLegacyQuotes { persistQuotes() }
+    }
+
+    private func persistQuotes() {
+        guard persistsToDisk else { return }
+        let saved = SavedQuotes(quotes: quotes, quotedAt: quotedAt)
+        DiskCache.save(namespace: cacheNamespace, key: "quotes", value: saved, at: clock())
     }
 
     private func schedulePersist() {
         guard persistsToDisk else { return }
         persistTask?.cancel()
+        let namespace = cacheNamespace
+        let stamp = clock()
+        let savedQuotes = SavedQuotes(quotes: quotes, quotedAt: quotedAt)
         let snapshot = SavedSnapshot(quotes: quotes, sparks: sparks, quotedAt: quotedAt, sparkedAt: sparkedAt, earningsCheckedAt: earningsCheckedAt)
         persistTask = Task.detached(priority: .utility) {
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
-            DiskCache.save(namespace: "market-board", key: "snapshot", value: snapshot)
+            DiskCache.save(namespace: namespace, key: "quotes", value: savedQuotes, at: stamp)
+            DiskCache.save(namespace: namespace, key: "snapshot", value: snapshot, at: stamp)
         }
     }
 
@@ -394,6 +434,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         let s = await sparkTask.value
         guard !Task.isCancelled else { return }
         var changed = false
+        var quotesChanged = false
         var earningsChanged = false
         switch quoteResult {
         case .success(let found):
@@ -405,6 +446,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
                 quotedAt[quote.symbol] = stamp
                 quoteStatus[quote.symbol] = .ok
                 changed = true
+                quotesChanged = true
             }
             for symbol in needQuotes where !returned.contains(symbol) { quoteStatus[symbol] = .missing }
         case .failure:
@@ -412,6 +454,7 @@ nonisolated struct MarketQuote: Codable, Sendable, Hashable, Identifiable {
         }
         for (symbol, spark) in s ?? [:] { sparks[symbol] = spark; sparkedAt[symbol] = clock(); changed = true }
         if earningsChanged { rebuildUpcomingEarnings() }
+        if quotesChanged { persistQuotes() }
         if changed { schedulePersist() }
     }
 

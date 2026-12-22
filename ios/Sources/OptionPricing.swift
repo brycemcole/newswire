@@ -38,7 +38,7 @@ nonisolated enum BlackScholes {
     }
 }
 
-nonisolated struct OptionQuote: Sendable, Equatable {
+nonisolated struct OptionQuote: Codable, Sendable, Equatable {
     let bid: Double
     let ask: Double
     let last: Double
