@@ -40,6 +40,8 @@ const {
   updateAccountSettings,
 } = await bundleMod('src/trading/engine.ts');
 const { handleTradingRoute, isTradingWriterRoute } = await bundleMod('src/trading/routes.ts');
+const { computePortfolioRisk, getTradingRisk } = await bundleMod('src/trading/risk.ts');
+const { computeNewsEventStudy, getNewsEventStudy } = await bundleMod('src/trading/event-study.ts');
 const { runTool } = await bundleMod('src/data.ts');
 
 const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -465,3 +467,231 @@ test('6. HTTP routes, writer auth gating, strict read-only GETs, and Ask AI / MC
     assert.ok(symBt.sessionsEvaluated > 20);
   });
 });
+
+test('7. Portfolio risk engine: VaR/CVaR ordering, partial coverage, missing SPY honesty, staleness, correlation & concentration warnings', () => {
+  const sessions = makeSessions('2026-06-01', 65);
+  const spy = makeDailyBars('SPY', sessions, { startPrice: 500, drift: 0.0005, waveAmp: 0.012, wavePeriod: 11 });
+  // NVDA and AMD track the same wave strongly (high positive correlation) while GLD moves inversely
+  const nvda = makeDailyBars('NVDA', sessions, { startPrice: 120, drift: 0.001, waveAmp: 0.024, wavePeriod: 11 });
+  const amd = makeDailyBars('AMD', sessions, { startPrice: 140, drift: 0.0008, waveAmp: 0.022, wavePeriod: 11 });
+  const thin = makeDailyBars('NEWCO', sessions.slice(-6), { startPrice: 50, drift: 0.001 });
+  const nowMs = spy.at(-1).observedAtMs + 60_000;
+
+  // Empty portfolio -> status 'empty', null risk numbers
+  const empty = computePortfolioRisk({ equityUsd: 100_000, positions: [], barsBySymbol: {}, spyBars: spy, nowMs });
+  assert.equal(empty.status, 'empty');
+  assert.equal(empty.metrics.var_95_1d_usd, null);
+
+  // Insufficient aligned history -> status 'unavailable', never 0% vol
+  const unavail = computePortfolioRisk({
+    equityUsd: 100_000,
+    positions: [{ symbol: 'NEWCO', side: 'long', shares: 100, lastPrice: 50, marketValueUsd: 5000 }],
+    barsBySymbol: { NEWCO: thin },
+    spyBars: spy,
+    nowMs,
+  });
+  assert.equal(unavail.status, 'unavailable');
+  assert.equal(unavail.metrics.annualized_vol_pct, null);
+  assert.deepEqual(unavail.excluded_symbols, ['NEWCO']);
+
+  // Full + partial coverage with high correlation & concentration
+  const partial = computePortfolioRisk({
+    equityUsd: 100_000,
+    positions: [
+      { symbol: 'NVDA', side: 'long', shares: 250, lastPrice: 120, marketValueUsd: 30_000 },
+      { symbol: 'AMD', side: 'long', shares: 70, lastPrice: 140, marketValueUsd: 9_800 },
+      { symbol: 'NEWCO', side: 'long', shares: 100, lastPrice: 50, marketValueUsd: 5_000 },
+    ],
+    barsBySymbol: { NVDA: nvda, AMD: amd, NEWCO: thin },
+    spyBars: spy,
+    nowMs,
+  });
+  assert.equal(partial.status, 'partial');
+  assert.equal(partial.stale, false);
+  assert.deepEqual(partial.excluded_symbols, ['NEWCO']);
+  assert.equal(partial.covered_gross_usd, 39_800);
+  assert.ok(partial.metrics.var_95_1d_usd > 0);
+  assert.ok(partial.metrics.cvar_95_1d_usd >= partial.metrics.var_95_1d_usd, 'CVaR95 must be >= VaR95');
+  assert.ok(partial.metrics.var_99_1d_usd >= partial.metrics.var_95_1d_usd, 'VaR99 must be >= VaR95');
+  assert.ok(partial.metrics.var_95_5d_usd >= partial.metrics.var_95_1d_usd * 2.2);
+  assert.ok(partial.metrics.portfolio_beta_spy !== null && partial.metrics.portfolio_beta_spy > 0.3);
+  assert.equal(partial.stress_scenarios.length, 4);
+  assert.ok(partial.stress_scenarios.find((s) => s.id === 'crash_10').estimatedPnlUsd < 0);
+  assert.ok(partial.correlations.some((c) => c.a === 'NVDA' && c.b === 'AMD' && c.warning && c.correlation > 0.9));
+  assert.ok(partial.warnings.some((w) => /concentration risk/i.test(w)));
+  assert.ok(partial.warnings.some((w) => /High correlation/i.test(w)));
+  assert.ok(partial.warnings.some((w) => /Excluded NEWCO/i.test(w)));
+  assert.equal(partial.positions.find((p) => p.symbol === 'NEWCO').included, false);
+
+  // Missing SPY benchmark -> beta null, stress_scenarios empty (never silently beta=1.0)
+  const noSpy = computePortfolioRisk({
+    equityUsd: 100_000,
+    positions: [{ symbol: 'NVDA', side: 'long', shares: 100, lastPrice: 120, marketValueUsd: 12_000 }],
+    barsBySymbol: { NVDA: nvda },
+    spyBars: [],
+    nowMs,
+  });
+  assert.equal(noSpy.status, 'ok');
+  assert.equal(noSpy.metrics.portfolio_beta_spy, null);
+  assert.equal(noSpy.stress_scenarios.length, 0);
+  assert.ok(noSpy.warnings.some((w) => /SPY benchmark history unavailable/i.test(w)));
+
+  // Stale stored bars (>7 days behind nowMs) -> stale: true, status 'stale', warning surfaced
+  const stale = computePortfolioRisk({
+    equityUsd: 100_000,
+    positions: [{ symbol: 'NVDA', side: 'long', shares: 100, lastPrice: 120, marketValueUsd: 12_000 }],
+    barsBySymbol: { NVDA: nvda },
+    spyBars: spy,
+    nowMs: nowMs + 14 * 86_400_000,
+  });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.status, 'stale');
+  assert.ok(stale.warnings.some((w) => /old/i.test(w)));
+});
+
+test('8. News-to-Price event study: strictly causal baseline, positive vs negative abnormal returns, missing SPY honesty, and read-only routes/tools', async () => {
+  const sessions = makeSessions('2026-07-01', 45);
+  // Flat SPY benchmark
+  const spy = makeDailyBars('SPY', sessions, { startPrice: 500, drift: 0, waveAmp: 0 });
+  // Construct NVDA series: +5% jump on session 11 (after positive story arrives after session 10 close)
+  // and -6% drop on session 26 (after negative story arrives after session 25 close)
+  const nvda = sessions.map((sessionDate, i) => {
+    let close = 100;
+    if (i >= 11 && i < 26) close = 105;
+    if (i >= 26) close = 98.7; // -6% from 105
+    const observedAtMs = Date.parse(`${sessionDate}T21:00:00Z`);
+    return { symbol: 'NVDA', sessionDate, open: close, high: close * 1.01, low: close * 0.99, close, volume: 2_000_000, observedAtMs };
+  });
+  const nowMs = nvda.at(-1).observedAtMs + 60_000;
+
+  // Story 1: published before close on session 10, but RECEIVED after session 10 close -> causal eventMs = max(pub, rec) uses session 10 as baseline!
+  const posStory = {
+    id: 'st-pos-1',
+    title: 'NVDA beats estimates and raises guidance on strong demand',
+    summary: 'Record revenue quarter.',
+    source: 'Reuters',
+    category: 'markets',
+    priority: 'breaking',
+    publishedAtMs: Date.parse(`${sessions[10]}T19:00:00Z`),
+    receivedAtMs: Date.parse(`${sessions[10]}T21:30:00Z`),
+    tickers: ['NVDA'],
+  };
+  const negStory = {
+    id: 'st-neg-1',
+    title: 'NVDA faces export ban warning and investigation',
+    summary: 'Cuts guidance.',
+    source: 'Reuters',
+    category: 'markets',
+    priority: 'urgent',
+    publishedAtMs: Date.parse(`${sessions[25]}T21:15:00Z`),
+    receivedAtMs: Date.parse(`${sessions[25]}T21:16:00Z`),
+    tickers: ['NVDA'],
+  };
+  // Future story after nowMs must be ignored
+  const futureStory = {
+    id: 'st-fut',
+    title: 'NVDA surge tomorrow',
+    summary: '',
+    source: 'Reuters',
+    category: 'markets',
+    priority: 'normal',
+    publishedAtMs: nowMs + 3_600_000,
+    receivedAtMs: nowMs + 3_600_000,
+    tickers: ['NVDA'],
+  };
+
+  const study = computeNewsEventStudy({
+    stories: [posStory, negStory, futureStory],
+    barsBySymbol: { NVDA: nvda },
+    spyBars: spy,
+    symbol: 'NVDA',
+    nowMs,
+  });
+  assert.equal(study.matched_events, 2);
+  assert.equal(study.benchmark_available, true);
+  assert.equal(study.status, 'partial'); // <5 matched events -> honest partial
+  const posGroup = study.by_sentiment.find((g) => g.key === 'positive');
+  const negGroup = study.by_sentiment.find((g) => g.key === 'negative');
+  assert.equal(posGroup.h1d.meanAbnormalPct, 5);
+  assert.equal(negGroup.h1d.meanAbnormalPct, -6);
+  // Check baselineDate on posStory was sessions[10] (strictly before receivedAtMs 21:30Z)
+  assert.equal(study.recent_events.find((e) => e.storyId === 'st-pos-1').baselineDate, sessions[10]);
+
+  // Missing SPY bars -> abnormal returns must be null (NEVER silently 0% benchmark!), while meanRawPct still populates
+  const noSpyStudy = computeNewsEventStudy({
+    stories: [posStory, negStory],
+    barsBySymbol: { NVDA: nvda },
+    spyBars: [],
+    symbol: 'NVDA',
+    nowMs,
+  });
+  assert.equal(noSpyStudy.benchmark_available, false);
+  assert.equal(noSpyStudy.status, 'partial');
+  assert.match(noSpyStudy.reason, /SPY benchmark bars missing/i);
+  const posNoSpy = noSpyStudy.by_sentiment.find((g) => g.key === 'positive');
+  assert.equal(posNoSpy.h1d.meanAbnormalPct, null);
+  assert.equal(posNoSpy.h1d.meanRawPct, 5);
+
+  // Full DB + HTTP route + Ask AI tool read-only smoke test
+  await withDB(async (db) => {
+    const req = async (method, path) => {
+      const url = new URL(`https://newswire.test${path}`);
+      const r = new Request(url, { method });
+      const res = await handleTradingRoute(r, url.pathname, url, db, async (rq) => rq.json());
+      assert.ok(res);
+      return { status: res.status, data: await res.json() };
+    };
+    assert.equal(isTradingWriterRoute('/v1/trading/risk', 'GET'), false);
+    assert.equal(isTradingWriterRoute('/v1/trading/event-study', 'GET'), false);
+
+    // Empty DB GETs must stay strictly read-only
+    const r0 = await req('GET', '/v1/trading/risk');
+    assert.equal(r0.status, 200);
+    assert.equal(r0.data.status, 'empty');
+    const es0 = await req('GET', '/v1/trading/event-study?symbol=NVDA&days=180');
+    assert.equal(es0.status, 200);
+    assert.equal(es0.data.status, 'unavailable');
+    const accCount = await db.prepare('SELECT COUNT(*) AS n FROM trading_accounts').first();
+    assert.equal(accCount.n, 0, 'GET /v1/trading/risk must not create account row');
+
+    // Seed bars + open paper position + recent tagged story, then verify DB risk & event-study + MCP tools
+    const recentSessions = makeSessions('2026-10-01', 45);
+    const recentSpy = makeDailyBars('SPY', recentSessions, { startPrice: 540, drift: 0.0005, waveAmp: 0.01 });
+    const recentNvda = makeDailyBars('NVDA', recentSessions, { startPrice: 130, drift: 0.002, waveAmp: 0.02 });
+    const seedNow = recentNvda.at(-1).observedAtMs;
+    await ingestDailyBars(db, [...toIngestBars(recentSpy), ...toIngestBars(recentNvda)], seedNow);
+    await placePaperOrder(db, { symbol: 'NVDA', side: 'buy', notional_usd: 9_000, reference_price: recentNvda.at(-1).close, nowMs: seedNow });
+    await db.prepare(
+      `INSERT INTO stories (id, external_id, title, summary, body, url, source, category, priority, published_at, received_at, tickers, tags, agent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      'ev-1',
+      'ext-ev-1',
+      'NVDA beats revenue target on strong AI demand',
+      'Upgrade follows earnings beat.',
+      'Full earnings dispatch.',
+      'https://example.com/nvda-ev1',
+      'Reuters',
+      'markets',
+      'urgent',
+      new Date(recentNvda[15].observedAtMs + 1_800_000).toISOString(),
+      new Date(recentNvda[15].observedAtMs + 1_800_000).toISOString(),
+      JSON.stringify(['NVDA']),
+      JSON.stringify(['earnings']),
+      'test-agent',
+    ).run();
+
+    const riskDb = await getTradingRisk(db, seedNow + 60_000);
+    assert.equal(riskDb.status, 'ok');
+    assert.ok(riskDb.metrics.var_95_1d_usd > 0);
+    const esDb = await getNewsEventStudy(db, { symbol: 'NVDA', days: 180, nowMs: seedNow + 60_000 });
+    assert.equal(esDb.matched_events, 1);
+
+    const toolRisk = await runTool('portfolio_risk', {}, { DB: db });
+    assert.match(toolRisk.title, /risk & stress report/i);
+    assert.match(toolRisk.text, /1d VaR \(95%\)/);
+    const toolStudy = await runTool('news_event_study', { symbol: 'NVDA', days: 180 }, { DB: db });
+    assert.match(toolStudy.title, /NVDA news-to-price event study/i);
+  });
+});
+

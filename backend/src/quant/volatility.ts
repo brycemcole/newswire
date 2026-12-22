@@ -110,9 +110,15 @@ export function computeHarRvJ(
 
   const dailySeries: DailyRVPoint[] = [];
   const days = [...byDay.keys()].sort();
+  let prevSessionClose: number | null = null;
   for (const day of days) {
     const list = byDay.get(day)!;
-    if (list.length < minBarsPerDay) continue;
+    if (list.length < minBarsPerDay) {
+      if (list.length > 0 && Number.isFinite(list[list.length - 1].close) && list[list.length - 1].close > 0) {
+        prevSessionClose = list[list.length - 1].close;
+      }
+      continue;
+    }
     const rets: number[] = [];
     for (let i = 1; i < list.length; i++) {
       // Skip gaps larger than 20 minutes inside session so overnight/halt gaps don't distort intraday BV
@@ -120,21 +126,30 @@ export function computeHarRvJ(
       const r = Math.log(list[i].close / list[i - 1].close);
       if (Number.isFinite(r)) rets.push(r);
     }
-    if (rets.length < minBarsPerDay - 1) continue;
+    if (rets.length < minBarsPerDay - 1) {
+      prevSessionClose = list[list.length - 1].close;
+      continue;
+    }
 
-    // Scale intraday RV to a full 78-bar (6.5h) regular session if partial day
+    // Scale intraday RV to a full 78-bar (6.5h) regular session if partial day,
+    // and include close-to-open overnight gap variance in total RV (while BV stays continuous intraday).
     const scaleFactor = Math.max(1, 78 / rets.length);
     const rawRv = rets.reduce((s, r) => s + r * r, 0);
     let rawBv = 0;
     for (let i = 1; i < rets.length; i++) {
       rawBv += Math.abs(rets[i]) * Math.abs(rets[i - 1]);
     }
+    const overnightRet = prevSessionClose !== null ? Math.log(list[0].open / prevSessionClose) : 0;
+    const overnightVar = Number.isFinite(overnightRet) ? overnightRet * overnightRet : 0;
     const bvScaled = (Math.PI / 2) * (rets.length / Math.max(1, rets.length - 1)) * rawBv * scaleFactor;
-    const rv = Math.max(EPS, rawRv * scaleFactor);
+    const rv = Math.max(EPS, rawRv * scaleFactor + overnightVar);
     const bv = Math.max(EPS, bvScaled);
     const jump = Math.max(rv - bv, 0);
     const continuous = Math.max(EPS, rv - jump);
-    const dailyLogReturn = Math.log(list[list.length - 1].close / list[0].open);
+    const dailyLogReturn = prevSessionClose !== null
+      ? Math.log(list[list.length - 1].close / prevSessionClose)
+      : Math.log(list[list.length - 1].close / list[0].open);
+    prevSessionClose = list[list.length - 1].close;
 
     dailySeries.push({
       sessionDate: day,

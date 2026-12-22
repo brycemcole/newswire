@@ -5,6 +5,8 @@ import { lastCompletedSession, parseRating, tally, windowReturn } from './screen
 
 import { optionContracts, providerData, type MarketDataEnv } from './market-providers';
 import { cleanHorizon, cleanTradingSymbol, getTradingPortfolio, predictForSymbol, TradingError } from './trading/engine';
+import { getTradingRisk } from './trading/risk';
+import { getNewsEventStudy } from './trading/event-study';
 
 export interface DataEnv extends MarketDataEnv { FRED_API_KEY?: string }
 export { DataError } from './errors';
@@ -2571,6 +2573,87 @@ tools.push(
           { title: 'Open positions', rows: posRows.length ? posRows : [{ label: 'Positions', value: 'None open' }] },
           { title: 'Prediction scorecard', rows: scoreRows },
         ],
+      };
+    },
+  },
+  {
+    name: 'portfolio_risk',
+    path: 'trading/risk',
+    description: 'Read-only portfolio Value-at-Risk (95%/99% historical & parametric), CVaR, SPY beta, pairwise holding correlations, Euler component VaR, and macro stress tests across open paper positions.',
+    params: {},
+    async run(_args, env) {
+      const r = await getTradingRisk(env.DB);
+      const summaryRows: Row[] = [
+        { label: 'Status', value: r.status.toUpperCase(), detail: r.reason ?? `${r.aligned_sessions} aligned sessions · covered $${fmt(r.covered_gross_usd)}` },
+        { label: '1d VaR (95%)', value: r.metrics.var_95_1d_usd !== null ? `$${fmt(r.metrics.var_95_1d_usd)}` : 'Unavailable', detail: r.metrics.var_95_1d_pct !== null ? `${fmt(r.metrics.var_95_1d_pct, 2)}% of equity · 5d $${fmt(r.metrics.var_95_5d_usd ?? 0)}` : undefined },
+        { label: '1d CVaR / Tail (95%)', value: r.metrics.cvar_95_1d_usd !== null ? `$${fmt(r.metrics.cvar_95_1d_usd)}` : 'Unavailable', detail: r.metrics.var_99_1d_usd !== null ? `99% VaR $${fmt(r.metrics.var_99_1d_usd)} · Parametric $${fmt(r.metrics.parametric_var_95_1d_usd ?? 0)}` : undefined },
+        { label: 'Volatility & Beta', value: r.metrics.annualized_vol_pct !== null ? `${fmt(r.metrics.annualized_vol_pct, 1)}% ann vol` : 'Unavailable', detail: `SPY beta ${r.metrics.portfolio_beta_spy !== null ? fmt(r.metrics.portfolio_beta_spy, 2) : 'unavailable'} · Div ratio ${r.metrics.diversification_ratio !== null ? fmt(r.metrics.diversification_ratio, 2) : 'n/a'}` },
+      ];
+      const stressRows: Row[] = r.stress_scenarios.map((sc) => ({
+        label: sc.label,
+        value: signed(sc.estimatedPnlUsd, 2, ' USD'),
+        change: sc.estimatedPortfolioPct,
+        detail: `SPY ${signed(sc.spyShockPct, 1, '%')}`,
+      }));
+      const corrRows: Row[] = r.correlations.slice(0, 10).map((c) => ({
+        label: `${c.a} / ${c.b}`,
+        value: fmt(c.correlation, 2),
+        detail: `${c.overlappingSessions} sessions${c.warning ? ' · high overlap warning' : ''}`,
+      }));
+      return {
+        title: 'Paper portfolio risk & stress report',
+        source: 'Newswire portfolio risk engine',
+        url: 'https://bryce-newswire.bryce-e19.workers.dev/v1/trading/risk',
+        as_of: r.as_of,
+        note: [
+          r.oldest_bar_observed_at && r.newest_bar_observed_at ? `Daily bar observation window ${r.oldest_bar_observed_at.slice(0, 10)} to ${r.newest_bar_observed_at.slice(0, 10)}.` : null,
+          ...r.warnings,
+        ].filter(Boolean).join(' '),
+        sections: [
+          { title: 'Risk summary', rows: summaryRows },
+          { title: 'Stress scenarios', rows: stressRows.length ? stressRows : [{ label: 'Stress scenarios', value: 'Unavailable' }] },
+          { title: 'Top correlations', rows: corrRows.length ? corrRows : [{ label: 'Correlations', value: 'Need ≥2 covered holdings' }] },
+        ],
+      };
+    },
+  },
+  {
+    name: 'news_event_study',
+    path: 'trading/event-study',
+    description: 'Strictly causal News-to-Price event study measuring historical 1d, 5d, and 20d excess returns vs SPY after tagged headlines, grouped by sentiment, priority, and news source. Read-only.',
+    params: {
+      symbol: { type: 'string', description: 'Optional ticker filter (e.g. NVDA, AAPL)' },
+      days: { type: 'number', description: 'Lookback window in calendar days (default 120, range 7-365)' },
+    },
+    async run(args, env) {
+      let symbol: string | null = null;
+      try {
+        if (args.symbol) symbol = cleanTradingSymbol(args.symbol);
+      } catch (err) {
+        throw new DataError(400, err instanceof TradingError ? err.message : 'Invalid symbol');
+      }
+      const days = args.days ? Math.max(7, Math.min(365, Math.floor(Number(args.days)))) : 120;
+      const report = await getNewsEventStudy(env.DB, { symbol, days });
+      const fmtGroup = (g: typeof report.by_sentiment[number]): Row => ({
+        label: `${g.key} (${g.events})`,
+        value: g.h5d.meanAbnormalPct !== null ? `5d ${signed(g.h5d.meanAbnormalPct, 2, '%')} abn` : (g.h5d.meanRawPct !== null ? `5d ${signed(g.h5d.meanRawPct, 2, '%')} raw` : 'Unavailable'),
+        detail: [
+          g.h1d.meanAbnormalPct !== null ? `1d ${signed(g.h1d.meanAbnormalPct, 2, '%')}` : null,
+          g.h20d.meanAbnormalPct !== null ? `20d ${signed(g.h20d.meanAbnormalPct, 2, '%')}` : null,
+          g.h5d.positiveRatePct !== null ? `5d hit ${fmt(g.h5d.positiveRatePct, 0)}%` : null,
+        ].filter(Boolean).join(' · ') || 'No matched forward sessions',
+      });
+      return {
+        title: symbol ? `${symbol} news-to-price event study` : 'Market news-to-price event study',
+        source: 'Newswire causal event-study engine',
+        url: `https://bryce-newswire.bryce-e19.workers.dev/v1/trading/event-study${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''}`,
+        as_of: report.as_of,
+        note: `${report.matched_events} matched events from ${report.stories_examined} stories (${report.status}).${report.reason ? ` ${report.reason}` : ''}`,
+        sections: [
+          { title: 'By sentiment', rows: report.by_sentiment.length ? report.by_sentiment.map(fmtGroup) : [{ label: 'Status', value: 'Unavailable' }] },
+          { title: 'By priority', rows: report.by_priority.map(fmtGroup) },
+          { title: 'By source', rows: report.by_source.map(fmtGroup) },
+        ].filter((s) => s.rows.length > 0),
       };
     },
   },
