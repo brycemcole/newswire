@@ -20,7 +20,12 @@ targets:
   Newswire:
     type: application
     platform: iOS
-    sources: [Sources, Shared]
+    sources:
+      - Sources
+      - Shared
+      - path: ../scripts/crawler/article
+        type: folder
+        buildPhase: resources
     dependencies:
       - framework: Vendor/LinkKit.xcframework
         embed: true

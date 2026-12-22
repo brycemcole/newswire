@@ -5,7 +5,7 @@ import { lookup } from 'node:dns/promises';
 import { collectScrolledLinks, playwrightFactory } from './browser.mjs';
 import { fetchPublicText, robotsAllows, validatePublicUrl } from './network.mjs';
 import { articleText, buildSearchQuestions, canonicalUrl, extractLinks, parseFeed, requestUrl, searchUrls, stableId } from './sources.mjs';
-import { readState, writeState } from './state.mjs';
+import { readState, savePage, writeState } from './state.mjs';
 
 const here = new URL('.', import.meta.url);
 const defaults = {
@@ -136,6 +136,10 @@ export function createCrawler({ config, stateFile = defaults.stateFile, fetchImp
           via: [...new Set([...(item.via ?? []), ...(task.provenance ?? [])])], query: task.query ?? null,
           question_id: task.question_id ?? null, event_id: task.event_id ?? null, search_role: task.search_role ?? null,
         });
+        if (!isFeed && !dryRun) {
+          try { await savePage(join(dirname(stateFile), 'pages'), stableId(canonicalUrl(data.url)), data.text); }
+          catch (saveError) { failures.push({ url: data.url, error: `save: ${saveError.message}` }); }
+        }
         const extracted = isFeed ? [] : articleText(data.text);
         const depth = task.depth ?? 0;
         if (!isFeed && (depth > 0 || task.kind === 'page') && extracted.body.length >= 400) {

@@ -6,7 +6,7 @@ struct ArticleReaderPreview: View {
 
     var body: some View {
         NavigationStack {
-            StoryDetail(story: Story(id: url.absoluteString, externalId: "article-preview", title: "Article recovery test", summary: "", body: "", source: "Reader QA", url: url, publishedAt: .now, receivedAt: .now, category: "economy", priority: "normal", tickers: [], tags: ["headlines"], agent: "preview", imageUrl: nil))
+            StoryDetail(story: Story(id: url.absoluteString, externalId: "article-preview", title: url.host() ?? "", summary: "", body: "", source: "Reader QA", url: url, publishedAt: .now, receivedAt: .now, category: "economy", priority: "normal", tickers: [], tags: ["headlines"], agent: "preview", imageUrl: nil))
         }
     }
 }

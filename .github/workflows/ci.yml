@@ -45,6 +45,8 @@ jobs:
                   backend=true; web=true ;;
                 scripts/screenshot-web.mjs)
                   ;;
+                scripts/crawler/article/*)
+                  backend=true; ios=true ;;
                 scripts/*)
                   backend=true ;;
                 ios/Sources/*|ios/Shared/*|ios/Widget/*|ios/Vendor/*|ios/Tests/*|ios/*.plist|ios/*.entitlements|ios/project.yml|ios/project-beta.yml)
