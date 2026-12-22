@@ -931,12 +931,15 @@ struct StoryRow: View {
 }
 
 extension Date {
-    var wireAge: String {
-        let seconds = Date.now.timeIntervalSince(self)
+    var wireAge: String { wireAge(at: .now) }
+
+    func wireAge(at now: Date, compactDays: Bool = false) -> String {
+        let seconds = now.timeIntervalSince(self)
         if seconds < 60 { return "now" }
         if seconds < 3600 { return "\(Int(seconds / 60))m" }
         if seconds < 86400 { return "\(Int(seconds / 3600))h" }
-        if Calendar.current.isDate(self, equalTo: .now, toGranularity: .year) { return formatted(.dateTime.month(.abbreviated).day()) }
+        if compactDays { return "\(Int(seconds / 86400))d" }
+        if Calendar.current.isDate(self, equalTo: now, toGranularity: .year) { return formatted(.dateTime.month(.abbreviated).day()) }
         return formatted(.dateTime.month(.abbreviated).day().year())
     }
 }

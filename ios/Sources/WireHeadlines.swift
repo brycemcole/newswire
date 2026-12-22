@@ -114,18 +114,6 @@ nonisolated enum WireHeadline {
         }
     }
 
-    /// Fixed-width 24-hour clock time (e.g. "15:08") like a Bloomberg terminal tape.
-    private static let clockFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    static func clockTime(_ date: Date) -> String {
-        clockFormatter.string(from: date)
-    }
-
     /// Short date label for wire rows shown outside day-grouped sections (e.g. search results).
     static func shortDay(_ date: Date, now: Date = .now) -> String {
         let calendar = Calendar.current
