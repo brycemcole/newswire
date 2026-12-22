@@ -146,3 +146,51 @@ Warm HTTP smoke test on Mini (`127.0.0.1:8088`):
 - Settled memory: `MemoryCurrent=2.04 GiB` (`MemoryPeak=2.86 GiB`, `2.5 GiB` available on Mini).
 
 Additional scripts in `scripts/d1/`: `build_full_multitask_data.py`, `train_multitask.py`, `train_bge_v2.py`, and `results/tier1-benchmark.json`.
+
+## 7. Zero-PyTorch ONNX-only upgrade (`duplicate` + `relevance` + `d1_ft_int8.onnx`)
+
+Over the first ~1.5 hours of live 2-tier traffic (`276` calls, `0` errors, `0` fallbacks), every Tier 1 route beat paid `jev-1.14.0` (`impact-detail`: `20 ms`, `topic`: `35 ms`, `market`: `46 ms`, `detail`: `51 ms` p50), while the two routes still falling through to PyTorch `d1-ft-v1` remained slower than Jev (`duplicate`: `768 ms` p50 vs `241 ms`; mixed `detail` with `relevance`: `1,021 ms` p50 vs `108 ms`).
+
+### Fast `duplicate` (`bge-small-en-v1.5` `int8`, `69.5 MB`)
+
+Evaluated against all `52` pre-switch `jev-1.14.0` `duplicate` calls (`new: 41`, `same_0: 10`, `same_1: 1`):
+
+| Scorer | Size | Mini p50 (p95) | AUC | vs `jev-1.14.0` |
+| --- | ---: | ---: | ---: | ---: |
+| `d1-ft-v1` PyTorch `fp32` | 2.9 GB | 575.7 ms (1,323.4) | — | 44/52 (84.6%) |
+| `d1_ft_int8.onnx` | 556 MB | 121.3 ms (200.8) | — | 41/52 (78.8%) |
+| `stsb-distilroberta-base` | 328 MB | — | 0.7698 | 43/52 (82.7% LOO) |
+| `ms-marco-MiniLM-L-6-v2` | 91 MB | — | 0.8314 | 44/52 (84.6% LOO) |
+| `quora-distilroberta-base` | 328 MB | — | 0.8431 | 47/52 (90.4% LOO) |
+| `BAAI/bge-base-en-v1.5` | 438 MB | — | 0.9575 | 46/52 (88.5% LOO) |
+| **`bge-small-en-v1.5` `int8`** | **69.5 MB** | **16.9 ms (61.6)** | **0.9692** | **48/52 (92.3% LOO; `47/52 = 90.4%` OOS threshold fit on `local`)** |
+
+Deployed at `DUP_THRESHOLD=0.75`, `DUP_SCALE=18.0` (`new: 41, same_0: 9, same_1: 2` — matching `jev-1.14.0`'s class balance at **14.3×** lower latency).
+
+### Fast `relevance` (`bge-small-rel` `fp32`, `133.1 MB`)
+
+Distilled on `2,000` `d1-ft-v1`-labeled stories (`financial: 1,049 / incidental: 951`) in 5 epochs on a Colab T4 (`0.03` compute units, `197.08` remaining), strictly holding out all `50` live-logged `relevance` rows:
+
+- `bge-small-rel` **`fp32`** (`133.1 MB`): **`94.0%`** val agreement with `d1-ft-v1` teacher, `AUC=0.8939`, **`42/50` (`84.0%`)** on the borderline logged set (`d1`: `27/33`, `typesafe`: `2/3`) — matching `d1_ft_int8.onnx` (`42/49 = 85.7%` at `150 ms`) while cutting mixed `detail` latency from **`1,021 ms` → `61.9 ms`**.
+- `bge-small-rel` `int8` (`69.5 MB`): `AUC=0.8800`, `40/50` (`80.0%`) — dropped.
+
+### Final ONNX-only Mini server (zero PyTorch / transformers)
+
+Swapped fallback Tier 2 to `d1_ft_int8.onnx` (`556 MB`) via `prompt.py` + `tokenizers`, eliminating `torch` and `transformers` from the serving process entirely.
+
+| Route | Now (warm HTTP) | Prev 2-tier p50 | Paid `jev-1.14.0` p50 | vs Jev |
+| --- | ---: | ---: | ---: | ---: |
+| `impact-detail` (`channel,size`) | **`11.1 ms`** | `20 ms` | `216 ms` | **19.5× faster** |
+| `duplicate` | **`21.7 ms`** | `768 ms` | `241 ms` | **11.1× faster** |
+| `market` | **`24.2 ms`** | `46 ms` | `310 ms` | **12.8× faster** |
+| `topic` | **`28.7 ms`** | `35 ms` | `425 ms` | **14.8× faster** |
+| `detail` (`format,priority,significance`) | **`43.6 ms`** | `51 ms` | `108 ms` | **2.5× faster** |
+| `detail` mixed (`+relevance`) | **`61.9 ms`** | `1,021 ms` | `108 ms` | **1.7× faster** |
+| `dict-state` / rare fallback (`d1_ft_int8.onnx`) | **`150.9 ms`** | `481 ms` | — | **3.2× faster** |
+
+Startup & memory improvements:
+- Cold boot: **`1.85 s`** (down from `11.76 s`, **6.4× faster**)
+- Service memory: `MemoryCurrent=1.74 GiB` (`MemoryPeak=1.86 GiB`, down from `2.86 GiB`), **`MemorySwapCurrent=0`** (down from `1.77 GB` swap; system swap dropped `4.0 GiB → 2.4 GiB`).
+- First live post-deploy `jev-logs` calls: `topic` **`37 ms`**, `market` **`26 ms`**, `0` errors, `0` fallbacks.
+
+Added `scripts/d1/train_rel_colab.py` and `scripts/d1/results/onnx-lean-benchmark.json`.
