@@ -211,6 +211,11 @@ export interface ForecastFeatureInput {
   momentum5d?: number | null;
   momentum21d?: number | null;
   vixLevel?: number | null;
+  vixChg1d?: number | null;
+  vixChg5d?: number | null;
+  vixTermSlope?: number | null;
+  tnxChg5d?: number | null;
+  hygRet5d?: number | null;
   tsfmPrior?: TsfmPriorInput | null;
   /** Optional Colab-trained artifacts loaded from quant_models */
   artifacts?: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile', TreeModelArtifact>>;
@@ -242,6 +247,21 @@ export interface HorizonForecastOutput {
  */
 export function buildFeatureVector(input: ForecastFeatureInput): Record<string, number> {
   const predVol = horizonPredVol(input.har, input.horizon);
+  const horizonDays = input.horizon === '1d' ? 1 : input.horizon === '1w' ? 5 : 21;
+  const ivHorizon = input.horizon === '1d'
+    ? (input.surface.atmIv1d ? input.surface.atmIv1d / Math.sqrt(252) : null)
+    : input.horizon === '1w'
+      ? (input.surface.atmIv5d ? input.surface.atmIv5d * Math.sqrt(5 / 252) : null)
+      : (input.surface.atmIv21d ? input.surface.atmIv21d * Math.sqrt(21 / 252) : null);
+  const vixHorizon = typeof input.vixLevel === 'number' && Number.isFinite(input.vixLevel) && input.vixLevel > 0
+    ? (input.vixLevel / 100) * Math.sqrt(horizonDays / 252)
+    : null;
+  const ivAnchor = ivHorizon && Number.isFinite(ivHorizon) && ivHorizon > 1e-4 ? ivHorizon : vixHorizon;
+  // Iteration-2 forward-looking IV-blended volatility anchor (0.55 HAR-RV-J + 0.45 implied vol)
+  const volAnchor = predVol !== null
+    ? (ivAnchor !== null ? 0.55 * predVol + 0.45 * ivAnchor : predVol)
+    : NaN;
+
   const hawkesDir = input.horizon === '1d'
     ? input.hawkes.directionalFast
     : input.horizon === '1w'
@@ -250,6 +270,7 @@ export function buildFeatureVector(input: ForecastFeatureInput): Record<string, 
 
   return {
     har_pred_vol: predVol ?? NaN,
+    vol_anchor: volAnchor,
     har_rv_daily: input.har.rvDaily ?? NaN,
     har_continuous_daily: input.har.continuousDaily ?? NaN,
     har_continuous_weekly: input.har.continuousWeekly ?? NaN,
@@ -274,13 +295,18 @@ export function buildFeatureVector(input: ForecastFeatureInput): Record<string, 
     mom_5d: input.momentum5d ?? NaN,
     mom_21d: input.momentum21d ?? NaN,
     vix_level: input.vixLevel ?? NaN,
+    vix_chg_1d: input.vixChg1d ?? NaN,
+    vix_chg_5d: input.vixChg5d ?? NaN,
+    vix_term_slope: input.vixTermSlope ?? NaN,
+    tnx_chg_5d: input.tnxChg5d ?? NaN,
+    hyg_ret_5d: input.hygRet5d ?? NaN,
     tsfm_pred_vol: input.tsfmPrior?.status === 'ok' ? (input.tsfmPrior.predVol ?? NaN) : NaN,
   };
 }
 
 function buildStudentTQuantiles(meanLogRet: number, scaleVol: number, skewTilt = 0): QuantileVector {
   const sigma = Math.max(1e-4, scaleVol);
-  const raw = STUDENT_T5_Z.map((z, idx) => {
+  const raw = STUDENT_T5_Z.map((z) => {
     // Negative skew adjustment: widens left tail slightly in stressed/skewed regimes
     const asym = z < 0 ? 1 + Math.max(0, -skewTilt) * 0.25 : 1 + Math.max(0, skewTilt) * 0.15;
     const val = meanLogRet + z * sigma * asym;
@@ -331,7 +357,15 @@ export function forecastMultiHorizon(
     : 1.0;
   // Subtle GEX dampening (Cboe Jan 2025: positive GEX slightly dampens RV, negative GEX modestly adds)
   const gexAdj = Number.isFinite(features.opt_dealer_gex) ? 1 - Math.max(-0.08, Math.min(0.05, features.opt_dealer_gex * 0.05)) : 1.0;
-  const skewTilt = Number.isFinite(features.opt_skew_25d) ? -Math.max(-0.5, Math.min(0.5, features.opt_skew_25d)) : -0.15 * input.hmmProbs[2];
+  // VIX term-structure backwardation (VIX > VIX3M) signals acute near-term shock risk -> widen tails up to +15%
+  const termMult = Number.isFinite(features.vix_term_slope) && features.vix_term_slope > 0
+    ? 1 + Math.min(0.15, features.vix_term_slope * 0.8)
+    : 1.0;
+  const creditSkewPenalty = Number.isFinite(features.hyg_ret_5d) && features.hyg_ret_5d < -0.012
+    ? -Math.min(0.20, Math.abs(features.hyg_ret_5d) * 5)
+    : 0;
+  const baseSkewTilt = Number.isFinite(features.opt_skew_25d) ? -Math.max(-0.5, Math.min(0.5, features.opt_skew_25d)) : -0.15 * input.hmmProbs[2];
+  const skewTilt = Math.max(-0.6, Math.min(0.5, baseSkewTilt + creditSkewPenalty));
 
   // Blend HAR-RV-J with live options implied move (if fresh), falling back to fresh VIX if options surface is absent
   const optVolHorizon = input.horizon === '1d'
@@ -344,11 +378,12 @@ export function forecastMultiHorizon(
     ? (features.vix_level / 100) * Math.sqrt((input.horizon === '1d' ? 1 : input.horizon === '1w' ? 5 : 21) / 252)
     : null;
 
+  const harConditioned = baseVol * stressMult * catalystMult * gexAdj * termMult;
   const effectiveVol = optVolHorizon && Number.isFinite(optVolHorizon) && optVolHorizon > 0
-    ? 0.65 * baseVol * stressMult * catalystMult * gexAdj + 0.35 * optVolHorizon
+    ? 0.55 * harConditioned + 0.45 * optVolHorizon
     : vixHorizonVol !== null
-      ? 0.80 * baseVol * stressMult * catalystMult * gexAdj + 0.20 * vixHorizonVol
-      : baseVol * stressMult * catalystMult * gexAdj;
+      ? 0.60 * harConditioned + 0.40 * vixHorizonVol
+      : harConditioned;
 
   const expertPredictions: Partial<Record<ExpertName, QuantileVector>> = {};
 

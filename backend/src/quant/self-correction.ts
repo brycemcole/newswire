@@ -23,6 +23,8 @@ export const AGACI_GAMMAS: readonly number[] = Array.from({ length: 21 }, (_, i)
 
 export interface AgACIState {
   nominalAlpha: number;
+  /** When true, nonconformity scores are normalized by local volatility anchor (Iteration 2) */
+  normalized?: boolean;
   /** Per-gamma adaptive miscoverage rate alpha_{k,t} */
   alphas: number[];
   /** Per-gamma BOA/exponential weights for lower & upper bounds independently */
@@ -35,10 +37,11 @@ export interface AgACIState {
   consecutiveMisses: number;
 }
 
-export function createAgACIState(nominalAlpha = 0.10): AgACIState {
+export function createAgACIState(nominalAlpha = 0.10, normalized = true): AgACIState {
   const K = AGACI_GAMMAS.length;
   return {
     nominalAlpha,
+    normalized,
     alphas: new Array(K).fill(nominalAlpha),
     lowerWeights: new Array(K).fill(1 / K),
     upperWeights: new Array(K).fill(1 / K),
@@ -61,7 +64,18 @@ function pinball1D(y: number, qHat: number, level: number): number {
   return diff >= 0 ? level * diff : (level - 1) * diff;
 }
 
-export function agACIPredictInterval(state: AgACIState, baseQuantiles: QuantileVector): ConformalInterval {
+function effectiveVolScale(state: AgACIState, volScale?: number | null): { useNorm: boolean; scale: number } {
+  const validVol = typeof volScale === 'number' && Number.isFinite(volScale) && volScale > 1e-4;
+  // Never mix raw and normalized scores in a non-empty legacy buffer
+  const useNorm = Boolean((state.normalized === true || (state.normalized === undefined && state.scores.length === 0)) && validVol);
+  return { useNorm, scale: useNorm ? Math.max(1e-4, volScale as number) : 1 };
+}
+
+export function agACIPredictInterval(
+  state: AgACIState,
+  baseQuantiles: QuantileVector,
+  volScale?: number | null,
+): ConformalInterval {
   const baseLo = baseQuantiles[0];
   const baseHi = baseQuantiles[8];
   if (state.scores.length < 5) {
@@ -74,6 +88,7 @@ export function agACIPredictInterval(state: AgACIState, baseQuantiles: QuantileV
       delayToMemoryRatio: null,
     };
   }
+  const { scale } = effectiveVolScale(state, volScale);
   const sorted = [...state.scores].sort((a, b) => a - b);
   let aggLo = 0;
   let aggHi = 0;
@@ -81,7 +96,7 @@ export function agACIPredictInterval(state: AgACIState, baseQuantiles: QuantileV
   let wHiSum = 0;
   for (let k = 0; k < AGACI_GAMMAS.length; k++) {
     const qLevel = 1 - Math.max(0.005, Math.min(0.5, state.alphas[k]));
-    const radius = empiricalQuantile(sorted, qLevel);
+    const radius = empiricalQuantile(sorted, qLevel) * scale;
     aggLo += state.lowerWeights[k] * (baseLo - radius);
     aggHi += state.upperWeights[k] * (baseHi + radius);
     wLoSum += state.lowerWeights[k];
@@ -101,24 +116,31 @@ export function agACIPredictInterval(state: AgACIState, baseQuantiles: QuantileV
 }
 
 /** Updates AgACI strictly after outcome y settles */
-export function agACIUpdate(state: AgACIState, baseQuantiles: QuantileVector, realizedY: number): AgACIState {
+export function agACIUpdate(
+  state: AgACIState,
+  baseQuantiles: QuantileVector,
+  realizedY: number,
+  volScale?: number | null,
+): AgACIState {
   const baseLo = baseQuantiles[0];
   const baseHi = baseQuantiles[8];
-  const pred = agACIPredictInterval(state, baseQuantiles);
+  const { useNorm, scale } = effectiveVolScale(state, volScale);
+  const pred = agACIPredictInterval(state, baseQuantiles, useNorm ? scale : undefined);
   const hit = realizedY >= pred.lower && realizedY <= pred.upper;
   const sorted = [...state.scores].sort((a, b) => a - b);
 
   const nextAlphas = [...state.alphas];
   const nextLoW = [...state.lowerWeights];
   const nextHiW = [...state.upperWeights];
-  const eta = 8.0; // learning rate calibrated to daily log-return scale (~0.01)
+  // Scale-consistent exponential-weights step size
+  const eta = useNorm ? 0.15 / Math.max(scale, 1e-4) : 8.0;
 
   if (sorted.length >= 5) {
     let sumLo = 0;
     let sumHi = 0;
     for (let k = 0; k < AGACI_GAMMAS.length; k++) {
       const qLevel = 1 - Math.max(0.005, Math.min(0.5, state.alphas[k]));
-      const radius = empiricalQuantile(sorted, qLevel);
+      const radius = empiricalQuantile(sorted, qLevel) * scale;
       const loK = baseLo - radius;
       const hiK = baseHi + radius;
       const errK = realizedY < loK || realizedY > hiK ? 1 : 0;
@@ -127,8 +149,8 @@ export function agACIUpdate(state: AgACIState, baseQuantiles: QuantileVector, re
       // Independent pinball-loss weighting of lower (alpha/2) and upper (1 - alpha/2) bounds
       const lossLo = pinball1D(realizedY, loK, state.nominalAlpha / 2);
       const lossHi = pinball1D(realizedY, hiK, 1 - state.nominalAlpha / 2);
-      nextLoW[k] = state.lowerWeights[k] * Math.exp(-eta * lossLo);
-      nextHiW[k] = state.upperWeights[k] * Math.exp(-eta * lossHi);
+      nextLoW[k] = state.lowerWeights[k] * Math.exp(-Math.min(50, eta * lossLo));
+      nextHiW[k] = state.upperWeights[k] * Math.exp(-Math.min(50, eta * lossHi));
       sumLo += nextLoW[k];
       sumHi += nextHiW[k];
     }
@@ -141,11 +163,13 @@ export function agACIUpdate(state: AgACIState, baseQuantiles: QuantileVector, re
   }
 
   // CQR nonconformity score: positive when y falls outside base [q05, q95], negative when inside
-  const score = Math.max(baseLo - realizedY, realizedY - baseHi);
+  const rawScore = Math.max(baseLo - realizedY, realizedY - baseHi);
+  const score = useNorm ? rawScore / scale : rawScore;
   const scores = [...state.scores, score].slice(-250);
 
   return {
     nominalAlpha: state.nominalAlpha,
+    normalized: useNorm,
     alphas: nextAlphas,
     lowerWeights: nextLoW,
     upperWeights: nextHiW,
