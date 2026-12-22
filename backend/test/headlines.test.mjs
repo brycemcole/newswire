@@ -114,7 +114,7 @@ test('attributed options-flow analysis is admitted narrowly from publishers and 
   assert.equal(acceptedTopic({ ...answers, relevance: { choice: 'incidental', confidence: 0.95 } }, { x: true }), null);
   assert.equal(acceptedTopic({ ...answers, topic: { choice: 'market-analysis', confidence: 0.95 } }, { x: true }), null);
   assert.match(optionsFlowQuestion.evidence.criteria.attributed, /named bank/);
-  assert.match(optionsFlowQuestion.evidence.criteria.unsupported, /figures without an identified underlying source/);
+  assert.match(optionsFlowQuestion.evidence.criteria.unsupported, /unattributed figures/);
 });
 
 test('long X reports retain attribution and trade evidence for classification', () => {
