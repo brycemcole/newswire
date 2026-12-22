@@ -42,6 +42,7 @@ const {
 const { handleTradingRoute, isTradingWriterRoute } = await bundleMod('src/trading/routes.ts');
 const { computePortfolioRisk, getTradingRisk } = await bundleMod('src/trading/risk.ts');
 const { computeNewsEventStudy, getNewsEventStudy } = await bundleMod('src/trading/event-study.ts');
+const { runPortfolioBacktest } = await bundleMod('src/trading/portfolio-backtest.ts');
 const { runTool } = await bundleMod('src/data.ts');
 
 const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -694,4 +695,75 @@ test('8. News-to-Price event study: strictly causal baseline, positive vs negati
     assert.match(toolStudy.title, /NVDA news-to-price event study/i);
   });
 });
+
+test('9. Multi-symbol walk-forward portfolio backtester: zero look-ahead, slippage monotonicity, excluded symbols, concurrent cap & HTTP route', async () => {
+  const sessions = makeSessions('2026-01-05', 140);
+  const spy = makeDailyBars('SPY', sessions, { startPrice: 520, drift: 0.0005, waveAmp: 0.006, wavePeriod: 20 });
+  const nvda = makeDailyBars('NVDA', sessions, { startPrice: 120, drift: 0.0022, waveAmp: 0.015, wavePeriod: 16, closeNearHigh: true });
+  const amd = makeDailyBars('AMD', sessions, { startPrice: 140, drift: 0.0016, waveAmp: 0.014, wavePeriod: 19, closeNearHigh: true });
+  const tsla = makeDailyBars('TSLA', sessions, { startPrice: 280, drift: -0.0012, waveAmp: 0.018, wavePeriod: 14 });
+  const thin = makeDailyBars('THIN', sessions.slice(-10), { startPrice: 50, drift: 0.001 });
+
+  const lowSlip = runPortfolioBacktest({
+    symbols: ['NVDA', 'AMD', 'TSLA', 'THIN'],
+    barsBySymbol: { NVDA: nvda, AMD: amd, TSLA: tsla, THIN: thin },
+    benchmarkBars: spy,
+    horizon: '5d',
+    slippageBps: 2,
+    maxConcurrentPositions: 2,
+    warmupSessions: 40,
+  });
+  const highSlip = runPortfolioBacktest({
+    symbols: ['NVDA', 'AMD', 'TSLA', 'THIN'],
+    barsBySymbol: { NVDA: nvda, AMD: amd, TSLA: tsla, THIN: thin },
+    benchmarkBars: spy,
+    horizon: '5d',
+    slippageBps: 40,
+    maxConcurrentPositions: 2,
+    warmupSessions: 40,
+  });
+
+  assert.deepEqual(lowSlip.symbols, ['NVDA', 'AMD', 'TSLA']);
+  assert.deepEqual(lowSlip.excludedSymbols, ['THIN']);
+  assert.equal(lowSlip.sessionsEvaluated, 100);
+  assert.ok(lowSlip.totalTrades > 0, 'Expected multi-symbol portfolio trades');
+  assert.ok(highSlip.finalEquityUsd < lowSlip.finalEquityUsd, 'Higher slippage must strictly reduce portfolio equity');
+  assert.ok(lowSlip.equityCurve.every((p) => p.openPositions <= 2), 'Concurrent open positions must never exceed maxConcurrentPositions');
+  assert.equal(lowSlip.symbolAttribution.length, 3);
+  assert.ok(Number.isFinite(lowSlip.sharpeRatio) && Number.isFinite(lowSlip.sortinoRatio));
+
+  // Strict PIT zero-look-ahead test: mutating prices AFTER session 90 must leave equityCurve[0..49] bit-for-bit identical!
+  const mutatedNvda = nvda.map((b, i) => (i >= 95 ? { ...b, open: b.open * 2, high: b.high * 2, low: b.low * 2, close: b.close * 2 } : b));
+  const mutatedRun = runPortfolioBacktest({
+    symbols: ['NVDA', 'AMD', 'TSLA'],
+    barsBySymbol: { NVDA: mutatedNvda, AMD: amd, TSLA: tsla },
+    benchmarkBars: spy,
+    horizon: '5d',
+    slippageBps: 2,
+    maxConcurrentPositions: 2,
+    warmupSessions: 40,
+  });
+  for (let i = 0; i < 50; i++) {
+    assert.equal(mutatedRun.equityCurve[i].equity, lowSlip.equityCurve[i].equity, `Future mutation leaked into session idx ${i}`);
+  }
+
+  // HTTP POST /v1/trading/portfolio-backtest end-to-end check
+  await withDB(async (db) => {
+    const seedNow = nvda.at(-1).observedAtMs;
+    await ingestDailyBars(db, [...toIngestBars(spy), ...toIngestBars(nvda), ...toIngestBars(amd)], seedNow);
+    const url = new URL('https://newswire.test/v1/trading/portfolio-backtest');
+    const req = new Request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols: ['NVDA', 'AMD'], horizon: '5d', slippage_bps: 5, allow_short: true }),
+    });
+    const res = await handleTradingRoute(req, url.pathname, url, db, async (r) => r.json());
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data.symbols, ['NVDA', 'AMD']);
+    assert.ok(data.equityCurve.length > 50);
+    assert.equal(data.symbolAttribution.length, 2);
+  });
+});
+
 

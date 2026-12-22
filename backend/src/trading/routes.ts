@@ -18,6 +18,7 @@ import {
 } from './engine';
 import { getTradingRisk } from './risk';
 import { getNewsEventStudy } from './event-study';
+import { runDbPortfolioBacktest } from './portfolio-backtest';
 
 export function isTradingWriterRoute(path: string, method: string): boolean {
   if (!path.startsWith('/v1/trading/')) return false;
@@ -151,6 +152,31 @@ export async function handleTradingRoute(
       max_position_pct: typeof body.max_position_pct === 'number' ? body.max_position_pct : undefined,
       allow_short: body.allow_short !== false,
       fetchMissing: body.fetch !== false,
+    }));
+  }
+
+  if (path === '/v1/trading/portfolio-backtest') {
+    if (request.method !== 'POST') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const body = (await readBody(request)) as {
+      symbols?: string[];
+      horizon?: string;
+      initial_capital_usd?: number;
+      slippage_bps?: number;
+      max_position_pct?: number;
+      max_gross_exposure?: number;
+      max_concurrent_positions?: number;
+      allow_short?: boolean;
+    };
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TradingError('Expected portfolio backtest JSON body');
+    return Response.json(await runDbPortfolioBacktest(db, {
+      symbols: Array.isArray(body.symbols) ? body.symbols : undefined,
+      horizon: cleanHorizon(body.horizon, '5d'),
+      initial_capital_usd: typeof body.initial_capital_usd === 'number' ? body.initial_capital_usd : undefined,
+      slippage_bps: typeof body.slippage_bps === 'number' ? body.slippage_bps : undefined,
+      max_position_pct: typeof body.max_position_pct === 'number' ? body.max_position_pct : undefined,
+      max_gross_exposure: typeof body.max_gross_exposure === 'number' ? body.max_gross_exposure : undefined,
+      max_concurrent_positions: typeof body.max_concurrent_positions === 'number' ? body.max_concurrent_positions : undefined,
+      allow_short: body.allow_short !== false,
     }));
   }
 
