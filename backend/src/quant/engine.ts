@@ -8,6 +8,7 @@ import {
   observationFreshness,
   QUANT_HORIZONS,
   settlementStyleFor,
+  subtractTradingSessions,
   type QuantHorizon,
 } from './calendar';
 import {
@@ -30,6 +31,7 @@ import {
   type RawNewsArticle,
 } from './news-nlp';
 import {
+  enrichOptionGreeks,
   extractSurfaceFeatures,
   select1DTEStructure,
   settlePaperTradePnl,
@@ -93,6 +95,7 @@ export interface QuantRuntimeState {
 }
 
 const SUPPORTED_SYMBOLS = new Set<string>(['SPY', 'QQQ', 'IWM', 'SPX', 'XSP', 'NDX']);
+const BAR_INGEST_SYMBOLS = new Set<string>([...SUPPORTED_SYMBOLS, 'VIX']);
 const STARTING_PAPER_EQUITY = 100_000;
 
 function makeId(prefix: string, parts: string[]): string {
@@ -139,13 +142,14 @@ export async function ingestBars5m(db: DB, bars: IngestBarInput[], now = Date.no
   let skipped = 0;
 
   for (const b of bars) {
-    const sym = String(b.symbol ?? '').trim().toUpperCase();
+    const rawSym = String(b.symbol ?? '').trim().toUpperCase();
+    const sym = rawSym === '^VIX' ? 'VIX' : rawSym;
     const vf = Date.parse(b.valid_from);
     const vt = Date.parse(b.valid_to);
     const fa = Date.parse(b.fetched_at);
     // Reject invalid prices, future timestamps (> now + 60s), or non-5m bars
     if (
-      !SUPPORTED_SYMBOLS.has(sym) ||
+      !BAR_INGEST_SYMBOLS.has(sym) ||
       ![b.open, b.high, b.low, b.close].every(price => Number.isFinite(price) && price > 0) ||
       (b.volume != null && (!Number.isFinite(b.volume) || b.volume < 0)) ||
       !Number.isFinite(vf) || !Number.isFinite(vt) || !Number.isFinite(fa) ||
@@ -230,7 +234,7 @@ export async function ingestOptionChain(db: DB, quotes: IngestOptionInput[], now
 
     const obsMs = Date.parse(q.valid_from);
     const fetchMs = Date.parse(q.fetched_at);
-    const validated = validateOptionQuote({
+    const validated = enrichOptionGreeks(validateOptionQuote({
       symbol: sym,
       expirationDate: q.expiration_date,
       dte: Math.max(0, Math.round(Number(q.dte) || 0)),
@@ -241,13 +245,15 @@ export async function ingestOptionChain(db: DB, quotes: IngestOptionInput[], now
       iv: q.iv,
       delta: q.delta ?? null,
       gamma: q.gamma ?? null,
+      theta: q.theta ?? null,
+      vega: q.vega ?? null,
       openInterest: q.open_interest ?? null,
       volume: q.volume ?? null,
       underlyingPrice: Number(q.underlying_price),
       observedAtMs: obsMs,
       fetchedAtMs: fetchMs,
       source: q.source,
-    }, now);
+    }, now), now);
 
     if (!(validated.strike > 0) || !Number.isFinite(obsMs) || !Number.isFinite(fetchMs)) {
       rejected++;
@@ -261,7 +267,7 @@ export async function ingestOptionChain(db: DB, quotes: IngestOptionInput[], now
     ).bind(
       id, sym, q.expiration_date, validated.dte, validated.contractType, validated.strike,
       validated.bid, validated.ask, validated.mid, validated.iv,
-      q.delta ?? null, q.gamma ?? null, q.theta ?? null, q.vega ?? null,
+      validated.delta ?? null, validated.gamma ?? null, validated.theta ?? null, validated.vega ?? null,
       q.open_interest ?? null, q.volume ?? null, validated.underlyingPrice,
       settlementStyleFor(sym), validated.quoteStatus, String(q.source || 'unknown').slice(0, 60),
       new Date(obsMs).toISOString(), new Date(fetchMs).toISOString(), nowIso,
@@ -409,11 +415,12 @@ async function loadPaperRiskSummary(db: DB, now: number): Promise<{
   openRiskUsd: number;
 }> {
   const today = nyDate(now);
-  const tenDaysAgoIso = new Date(now - 14 * 86_400_000).toISOString();
+  const start10d = subtractTradingSessions(today, 10);
+  const tenSessionsAgoIso = new Date(start10d.open).toISOString();
   const [closedAll, openRows, recent10d] = await Promise.all([
     db.prepare("SELECT COALESCE(SUM(realized_pnl_usd), 0) AS total_pnl FROM quant_paper_trades WHERE status IN ('closed','expired')").first<{ total_pnl: number }>(),
     db.prepare("SELECT COALESCE(SUM(max_risk_usd), 0) AS open_risk FROM quant_paper_trades WHERE status='open'").first<{ open_risk: number }>(),
-    db.prepare("SELECT realized_pnl_usd, exit_at FROM quant_paper_trades WHERE status IN ('closed','expired') AND exit_at >= ? ORDER BY exit_at ASC").bind(tenDaysAgoIso).all<any>(),
+    db.prepare("SELECT realized_pnl_usd, exit_at FROM quant_paper_trades WHERE status IN ('closed','expired') AND exit_at >= ? ORDER BY exit_at ASC").bind(tenSessionsAgoIso).all<any>(),
   ]);
 
   const equityUsd = Math.max(1000, STARTING_PAPER_EQUITY + Number(closedAll?.total_pnl ?? 0));
@@ -423,7 +430,8 @@ async function loadPaperRiskSummary(db: DB, now: number): Promise<{
   let maxDd = 0;
   for (const r of recent10d.results ?? []) {
     const pnl = Number(r.realized_pnl_usd ?? 0);
-    if (String(r.exit_at ?? '').startsWith(today)) dailyPnl += pnl;
+    const exitMs = Date.parse(String(r.exit_at ?? ''));
+    if (Number.isFinite(exitMs) && nyDate(exitMs) === today) dailyPnl += pnl;
     running += pnl;
     if (running > peak) peak = running;
     const dd = running - peak;
@@ -447,26 +455,43 @@ export interface RunCycleOptions {
   now?: number;
   ingestionLatencyMs?: number | null;
   forceDecision?: boolean;
+  readOnly?: boolean;
   tsfmPrior?: TsfmPriorInput | null;
 }
 
 export async function runQuantCycle(db: DB, options: RunCycleOptions) {
   const symbol = normalizeQuantSymbol(options.symbol);
+  const readOnly = Boolean(options.readOnly);
   const now = options.now ?? Date.now();
   const nowIso = new Date(now).toISOString();
   const today = nyDate(now);
   const todaySession = sessionFor(today);
   const marketOpen = Boolean(todaySession && now >= todaySession.open && now < todaySession.close);
 
-  // 1. Load bitemporal 5m bars (last ~45 calendar days for 21+ trading sessions)
-  const barsSinceIso = new Date(now - 50 * 86_400_000).toISOString();
-  const barRows = await db.prepare(
-    `SELECT open,high,low,close,volume,source,valid_from,valid_to,system_valid_from
-     FROM quant_bars_5m
-     WHERE symbol=? AND valid_to >= ? AND system_valid_from <= ?
-       AND (system_valid_to IS NULL OR system_valid_to > ?)
-     ORDER BY valid_from ASC`,
-  ).bind(symbol, barsSinceIso, nowIso, nowIso).all<any>();
+  // 1. Load bitemporal 5m bars (last ~110 calendar days for >=60 trading sessions for HMM refitting) + latest fresh VIX bar
+  const barsSinceIso = new Date(now - 110 * 86_400_000).toISOString();
+  const [barRows, vixRow] = await Promise.all([
+    db.prepare(
+      `SELECT open,high,low,close,volume,source,valid_from,valid_to,system_valid_from
+       FROM quant_bars_5m
+       WHERE symbol=? AND valid_to >= ? AND system_valid_from <= ?
+         AND (system_valid_to IS NULL OR system_valid_to > ?)
+       ORDER BY valid_from ASC`,
+    ).bind(symbol, barsSinceIso, nowIso, nowIso).all<any>(),
+    db.prepare(
+      `SELECT close, valid_to
+       FROM quant_bars_5m
+       WHERE symbol='VIX' AND valid_to <= ? AND system_valid_from <= ?
+         AND (system_valid_to IS NULL OR system_valid_to > ?)
+       ORDER BY valid_to DESC LIMIT 1`,
+    ).bind(nowIso, nowIso, nowIso).first<{ close: number; valid_to: string }>().catch(() => null),
+  ]);
+
+  const vixObservedMs = vixRow ? Date.parse(vixRow.valid_to) : NaN;
+  const vixFreshness = vixRow ? observationFreshness(vixObservedMs, now, 10 * 60_000) : 'unavailable';
+  const vixLevel = vixRow && (vixFreshness === 'ok' || vixFreshness === 'closed') && Number.isFinite(Number(vixRow.close)) && Number(vixRow.close) > 0
+    ? Number(vixRow.close)
+    : null;
 
   const bars: Bar5m[] = (barRows.results ?? []).map(r => ({
     open: Number(r.open),
@@ -607,12 +632,12 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
   });
 
   const alerts: Array<{ kind: string; severity: string; message: string }> = [];
-  if (!dq.passed) {
+  if (!readOnly && !dq.passed) {
     await db.prepare(
       `INSERT INTO quant_drift_events (id,symbol,horizon,kind,severity,metrics_json,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
     ).bind(makeId('dq', [symbol, today, dq.blockExecution ? 'critical' : 'warn']), symbol, '1d', 'data_quality', dq.blockExecution ? 'critical' : 'warn', JSON.stringify(dq), nowIso).run();
   }
-  if (cb.halted) {
+  if (!readOnly && cb.halted) {
     // Deduplicate once per (symbol, day) so transient latency fluctuations never create duplicate rows/alerts
     const cbId = makeId('cb', [symbol, today]);
     const ins = await db.prepare(
@@ -622,6 +647,12 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
   }
 
   // 6. Produce Multi-Horizon Forecasts (1d, 1w, 1m)
+  // Anchor target session to the latest observed bar's NY session when closed/pre-open so
+  // Tuesday 07:00 ET (baseline = Monday close) forecasts Tuesday close (+1d), not Wednesday (+2d).
+  const baseSessionDate = latestBar && barFreshness === 'closed'
+    ? nyDate(latestBar.validToMs)
+    : today;
+
   const horizonsOut: Record<QuantHorizon, {
     forecast: HorizonForecastOutput;
     conformal: ConformalInterval | null;
@@ -632,23 +663,26 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
 
   for (const horizon of QUANT_HORIZONS) {
     const state = horizon === '1d' ? state1d : await loadState(db, symbol, horizon);
-    const target = addTradingSessions(today, HORIZON_TRADING_DAYS[horizon]);
+    const target = addTradingSessions(baseSessionDate, HORIZON_TRADING_DAYS[horizon]);
 
-    // Load active champion & shadow models for this (symbol, horizon)
+    // Load active champion & shadow models for this (symbol, horizon) — newest first
     const modelRows = await db.prepare(
       "SELECT id, family, status, artifact_json FROM quant_models WHERE symbol=? AND horizon=? AND status IN ('champion','shadow') ORDER BY created_at DESC LIMIT 10",
     ).bind(symbol, horizon).all<any>();
 
-    const artifacts: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q', TreeModelArtifact>> = {};
+    const artifacts: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile', TreeModelArtifact>> = {};
     let championModelId: string | null = null;
     const shadows: Array<{ id: string; artifact: TreeModelArtifact }> = [];
     for (const m of modelRows.results ?? []) {
       try {
         const parsed = JSON.parse(m.artifact_json) as TreeModelArtifact;
         if (m.status === 'champion') {
-          championModelId = m.id;
-          if (m.family === 'gbdt_catboost_mq' || m.family === 'gbdt_lgbm_q') {
-            artifacts[m.family as 'gbdt_catboost_mq' | 'gbdt_lgbm_q'] = parsed;
+          if (!championModelId) championModelId = m.id;
+          if (
+            (m.family === 'gbdt_catboost_mq' || m.family === 'gbdt_lgbm_q' || m.family === 'linear_quantile')
+            && !artifacts[m.family as 'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile']
+          ) {
+            artifacts[m.family as 'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile'] = parsed;
           }
         } else if (m.status === 'shadow') {
           shadows.push({ id: m.id, artifact: parsed });
@@ -668,6 +702,7 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
       catalyst,
       momentum5d,
       momentum21d,
+      vixLevel,
       tsfmPrior: options.tsfmPrior ?? null,
       artifacts,
     }, state.hedge.weights);
@@ -690,8 +725,8 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
     const targetEndAt = new Date(target.close).toISOString();
 
     let storedId: string | null = null;
-    // Freeze one immutable forecast per (symbol, horizon, target_session) when baseline is fresh & valid
-    if (spot !== null && (barFreshness === 'ok' || barFreshness === 'closed')) {
+    // Freeze one immutable forecast per (symbol, horizon, target_session) when baseline is fresh & valid (never on readOnly GET)
+    if (!readOnly && spot !== null && (barFreshness === 'ok' || barFreshness === 'closed')) {
       const ins = await db.prepare(
         `INSERT INTO quant_forecasts (id,symbol,horizon,target_session,decision_at,computed_at,target_start_at,target_end_at,baseline_price,baseline_at,baseline_source,data_status,components_status_json,champion_model_id,hmm_probs_json,har_rv_json,hawkes_json,raw_quantiles_json,quantiles_json,conformal_interval_json,expert_predictions_json,expert_weights_json,features_json,system_valid_from)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -758,7 +793,7 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
   });
 
   let paperTradeId: string | null = null;
-  if (window1dte?.active || options.forceDecision) {
+  if (!readOnly && (window1dte?.active || options.forceDecision)) {
     const sel = selection.selected;
     const tradeId = `pt_${symbol}_${target1dExp}`;
     const status = selection.circuitBroken
@@ -787,6 +822,12 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
     as_of: nowIso,
     spot,
     bar_freshness: barFreshness,
+    bar_observed_at: latestBar ? new Date(latestBar.validToMs).toISOString() : null,
+    vix: {
+      level: vixLevel,
+      observed_at: vixRow?.valid_to ?? null,
+      freshness: vixFreshness,
+    },
     data_quality: dq,
     circuit_breakers: cb,
     hmm: { probs: hmmResult.latest, regime: hmmResult.latestRegime, mean_state_durations: hmmResult.meanStateDurations },
@@ -901,14 +942,18 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
         "SELECT 1 FROM quant_drift_events WHERE symbol=? AND kind='data_quality' AND severity='critical' AND created_at >= ? LIMIT 1",
       ).bind(symbol, new Date(now - 24 * 3600_000).toISOString()).first();
 
-      // Compute residual feature attribution over recent 30 settled forecasts
+      // Compute residual feature attribution over recent 30 settled forecasts using true forecast residual |y - q50|
       const recentRows = await db.prepare(
-        `SELECT f.features_json, ABS(o.log_return) AS err FROM quant_forecasts f
+        `SELECT f.features_json, f.quantiles_json, o.log_return FROM quant_forecasts f
          JOIN quant_outcomes o ON o.forecast_id = f.id
          WHERE f.symbol=? AND f.horizon=? ORDER BY o.ingested_at DESC LIMIT 30`,
       ).bind(symbol, horizon).all<any>();
       const attribution = attributeResidualDrivers(
-        (recentRows.results ?? []).map(r => ({ features: JSON.parse(r.features_json), residualAbs: Number(r.err) })),
+        (recentRows.results ?? []).map(r => {
+          const q = r.quantiles_json ? (JSON.parse(r.quantiles_json) as QuantileVector) : null;
+          const q50 = q && Number.isFinite(q[4]) ? q[4] : 0;
+          return { features: JSON.parse(r.features_json), residualAbs: Math.abs(Number(r.log_return) - q50) };
+        }),
       );
 
       const snapshotId = `snap_${symbol}_${horizon}_${nyDate(now)}`;
@@ -945,6 +990,15 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
     for (const sp of shadowPreds.results ?? []) {
       const shQ = JSON.parse(sp.quantiles_json) as QuantileVector;
       const shLoss = pinballLoss(logReturn, shQ);
+      // Compare each shadow challenger against its own family's active expert loss (falling back to ensemble loss)
+      const champExpertKey: ExpertName | null = sp.family === 'linear_quantile'
+        ? 'har_rv_j_linear'
+        : sp.family === 'gbdt_catboost_mq' || sp.family === 'gbdt_lgbm_q'
+          ? (sp.family as ExpertName)
+          : null;
+      const championBaselineLoss = (champExpertKey && expertLosses[champExpertKey] !== undefined)
+        ? expertLosses[champExpertKey]!
+        : pLoss;
       // Reconstruct or load e-value running state from validation_json
       let valObj: any = {};
       try { valObj = JSON.parse(sp.validation_json ?? '{}'); } catch { valObj = {}; }
@@ -953,7 +1007,7 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
         wealth: Number(sp.e_value ?? 1),
         count: Number(sp.e_count ?? 0),
       };
-      const updated = updateSequentialEValue(eState, pLoss, shLoss);
+      const updated = updateSequentialEValue(eState, championBaselineLoss, shLoss);
       valObj.e_state = updated.state;
 
       await db.prepare(
@@ -1013,9 +1067,9 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
 
     const exitBar = await db.prepare(
       `SELECT close, valid_to FROM quant_bars_5m
-       WHERE symbol=? AND valid_to >= ? AND valid_to <= ? AND system_valid_to IS NULL
+       WHERE symbol=? AND valid_to >= ? AND valid_to <= ? AND system_valid_from <= ? AND system_valid_to IS NULL
        ORDER BY valid_to DESC LIMIT 1`,
-    ).bind(tr.symbol, new Date(deadlineMs - 20 * 60_000).toISOString(), new Date(deadlineMs + 10 * 60_000).toISOString()).first<any>();
+    ).bind(tr.symbol, new Date(deadlineMs - 20 * 60_000).toISOString(), new Date(deadlineMs + 10 * 60_000).toISOString(), nowIso).first<any>();
 
     if (!exitBar || !(Number(exitBar.close) > 0)) continue;
     const legs = JSON.parse(tr.legs_json) as OptionLeg[];

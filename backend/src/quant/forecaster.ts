@@ -213,7 +213,7 @@ export interface ForecastFeatureInput {
   vixLevel?: number | null;
   tsfmPrior?: TsfmPriorInput | null;
   /** Optional Colab-trained artifacts loaded from quant_models */
-  artifacts?: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q', TreeModelArtifact>>;
+  artifacts?: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile', TreeModelArtifact>>;
 }
 
 export interface HorizonForecastOutput {
@@ -333,30 +333,40 @@ export function forecastMultiHorizon(
   const gexAdj = Number.isFinite(features.opt_dealer_gex) ? 1 - Math.max(-0.08, Math.min(0.05, features.opt_dealer_gex * 0.05)) : 1.0;
   const skewTilt = Number.isFinite(features.opt_skew_25d) ? -Math.max(-0.5, Math.min(0.5, features.opt_skew_25d)) : -0.15 * input.hmmProbs[2];
 
-  // Blend HAR-RV-J with live options implied move (if fresh) for volatility anchoring
+  // Blend HAR-RV-J with live options implied move (if fresh), falling back to fresh VIX if options surface is absent
   const optVolHorizon = input.horizon === '1d'
     ? (input.surface.atmIv1d ? input.surface.atmIv1d / Math.sqrt(252) : null)
     : input.horizon === '1w'
       ? (input.surface.atmIv5d ? input.surface.atmIv5d * Math.sqrt(5 / 252) : null)
       : (input.surface.atmIv21d ? input.surface.atmIv21d * Math.sqrt(21 / 252) : null);
 
+  const vixHorizonVol = Number.isFinite(features.vix_level) && features.vix_level > 0
+    ? (features.vix_level / 100) * Math.sqrt((input.horizon === '1d' ? 1 : input.horizon === '1w' ? 5 : 21) / 252)
+    : null;
+
   const effectiveVol = optVolHorizon && Number.isFinite(optVolHorizon) && optVolHorizon > 0
     ? 0.65 * baseVol * stressMult * catalystMult * gexAdj + 0.35 * optVolHorizon
-    : baseVol * stressMult * catalystMult * gexAdj;
+    : vixHorizonVol !== null
+      ? 0.80 * baseVol * stressMult * catalystMult * gexAdj + 0.20 * vixHorizonVol
+      : baseVol * stressMult * catalystMult * gexAdj;
 
   const expertPredictions: Partial<Record<ExpertName, QuantileVector>> = {};
 
-  // Expert 1: HAR-RV-J + Regularized Linear Drift (conservative small drift, realistic R^2 ceiling)
+  // Expert 1: HAR-RV-J + Regularized Linear Drift (uses registered linear_quantile champion when present)
   const linearDriftScale = input.horizon === '1d' ? 0.0004 : input.horizon === '1w' ? 0.0012 : 0.0035;
   const momSignal = input.horizon === '1m'
     ? (Number.isFinite(features.mom_21d) ? Math.tanh(features.mom_21d * 8) : 0)
     : (Number.isFinite(features.mom_5d) ? Math.tanh(features.mom_5d * 12) : 0);
   const macroSignal = input.catalyst.macroSurpriseScore * (input.horizon === '1d' ? 0.0012 : 0.002);
-  expertPredictions.har_rv_j_linear = buildStudentTQuantiles(
-    linearDriftScale * (0.25 + 0.5 * momSignal) + macroSignal,
-    effectiveVol,
-    skewTilt,
-  );
+  if (input.artifacts?.linear_quantile) {
+    expertPredictions.har_rv_j_linear = evaluateTreeArtifact(input.artifacts.linear_quantile, features);
+  } else {
+    expertPredictions.har_rv_j_linear = buildStudentTQuantiles(
+      linearDriftScale * (0.25 + 0.5 * momSignal) + macroSignal,
+      effectiveVol,
+      skewTilt,
+    );
+  }
 
   // Expert 2: CatBoost MultiQuantile (Colab artifact if loaded, else monotone-regularized shallow proxy)
   if (input.artifacts?.gbdt_catboost_mq) {

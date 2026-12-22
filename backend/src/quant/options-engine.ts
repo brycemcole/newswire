@@ -89,6 +89,8 @@ export interface OptionQuote {
   iv: number | null;
   delta?: number | null;
   gamma?: number | null;
+  theta?: number | null;
+  vega?: number | null;
   openInterest?: number | null;
   volume?: number | null;
   underlyingPrice: number;
@@ -103,6 +105,7 @@ export interface ValidatedOptionQuote extends OptionQuote {
   mid: number | null;
   spreadPct: number | null;
   quoteStatus: OptionQuoteStatus;
+  greeksDerived?: boolean;
 }
 
 export function validateOptionQuote(q: OptionQuote, now = Date.now(), maxSpreadPct = 0.08): ValidatedOptionQuote {
@@ -125,6 +128,47 @@ export function validateOptionQuote(q: OptionQuote, now = Date.now(), maxSpreadP
   };
 }
 
+/**
+ * Backfills missing IV and Black-Scholes Greeks (delta, gamma, theta, vega) for temporally valid
+ * option quotes when an upstream feed (e.g., Yahoo Finance) omits them.
+ * Never fabricates Greeks for stale, zero-bid, crossed, or unavailable quotes.
+ */
+export function enrichOptionGreeks(q: ValidatedOptionQuote, now = Date.now()): ValidatedOptionQuote {
+  if (q.quoteStatus !== 'ok' && q.quoteStatus !== 'wide') return q;
+  if (!(q.mid && q.mid > 0) || !(q.underlyingPrice > 0) || !(q.strike > 0)) return q;
+  const needsIv = q.iv === null || !Number.isFinite(q.iv) || q.iv <= 0;
+  const needsGreeks = q.delta == null || q.gamma == null || q.theta == null || q.vega == null;
+  if (!needsIv && !needsGreeks) return q;
+
+  const deadlineMs = exitDeadlineFor(q.expirationDate, settlementStyleFor(q.symbol));
+  const timeYears = deadlineMs && deadlineMs > now
+    ? Math.max(0.25 / 252, (deadlineMs - now) / (365 * 86_400_000))
+    : Math.max(0.25, q.dte) / 252;
+
+  const iv = needsIv
+    ? solveImpliedVol(q.mid, q.underlyingPrice, q.strike, timeYears, q.contractType)
+    : q.iv;
+  if (iv === null || !Number.isFinite(iv) || iv <= 0) return q;
+
+  const bs = blackScholes({
+    spot: q.underlyingPrice,
+    strike: q.strike,
+    timeYears,
+    iv,
+    type: q.contractType,
+  });
+  const r6 = (v: number) => Math.round(v * 1_000_000) / 1_000_000;
+  return {
+    ...q,
+    iv: Math.round(iv * 10000) / 10000,
+    delta: q.delta ?? r6(bs.delta),
+    gamma: q.gamma ?? r6(bs.gamma),
+    theta: q.theta ?? r6(bs.thetaDaily),
+    vega: q.vega ?? r6(bs.vega),
+    greeksDerived: true,
+  };
+}
+
 export function extractSurfaceFeatures(
   quotes: OptionQuote[],
   underlyingPrice: number | null,
@@ -139,7 +183,7 @@ export function extractSurfaceFeatures(
       atmSpreadPct: null, observedAt: null,
     };
   }
-  const validated = quotes.map(q => validateOptionQuote(q, now));
+  const validated = quotes.map(q => enrichOptionGreeks(validateOptionQuote(q, now), now));
   const usable = validated.filter(q => q.quoteStatus === 'ok' || q.quoteStatus === 'wide');
   if (!usable.length) {
     const anyStale = validated.some(q => q.quoteStatus === 'stale');

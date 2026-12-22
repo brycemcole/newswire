@@ -114,11 +114,15 @@ export function computeMinHash(text: string): number[] {
   for (let p = 0; p < NUM_PERMS; p++) {
     const a = HASH_A[p];
     const b = HASH_B[p];
+    const aHi = a >>> 15;
+    const aLo = a & 0x7fff;
     let minVal = MERSENNE;
     for (let i = 0; i < hashed.length; i++) {
-      // Safe modular arithmetic without 53-bit overflow (2^31 * 2^31 < 2^62; split via BigInt avoided by 15-bit split)
+      // Exact modular multiplication without 53-bit overflow:
+      // aHi < 2^16, aLo < 2^15, x < 2^31 => aHi*x < 2^47, aLo*x < 2^46, all exact in IEEE-754 double.
       const x = hashed[i];
-      const prod = (a * x + b) % MERSENNE;
+      const hiMod = (aHi * x) % MERSENNE;
+      const prod = (hiMod * 32768 + aLo * x + b) % MERSENNE;
       if (prod < minVal) minVal = prod;
     }
     sig[p] = minVal;

@@ -18,11 +18,11 @@ const bundleMod = async (entry) => {
   return import(`data:text/javascript,${encodeURIComponent(out.outputFiles[0].text)}`);
 };
 
-const { addTradingSessions, entryWindow1DTE, exitDeadlineFor, observationFreshness, selectNewestValid } = await bundleMod('src/quant/calendar.ts');
+const { addTradingSessions, entryWindow1DTE, exitDeadlineFor, observationFreshness, selectNewestValid, subtractTradingSessions } = await bundleMod('src/quant/calendar.ts');
 const { computeHarRvJ, defaultCausalHMMParams, fitCausalHMM, hmmForwardFilter } = await bundleMod('src/quant/volatility.ts');
-const { computeHawkesIntensity, deduplicateAndExtractNews } = await bundleMod('src/quant/news-nlp.ts');
+const { computeHawkesIntensity, computeMinHash, deduplicateAndExtractNews } = await bundleMod('src/quant/news-nlp.ts');
 const { evaluateTreeArtifact, hasQuantileCrossing, monotoneRearrange, pinballLoss } = await bundleMod('src/quant/forecaster.ts');
-const { blackScholes, select1DTEStructure, solveImpliedVol, validateOptionQuote } = await bundleMod('src/quant/options-engine.ts');
+const { blackScholes, enrichOptionGreeks, extractSurfaceFeatures, select1DTEStructure, solveImpliedVol, validateOptionQuote } = await bundleMod('src/quant/options-engine.ts');
 const {
   adwinUpdate, agACIPredictInterval, agACIUpdate, cptcPredictInterval, cptcUpdate,
   createADWINState, createAgACIState, createCPTCState, createEValueState, createNormalHedgeState,
@@ -32,6 +32,7 @@ const {
   exportBitemporalSnapshot, getQuantStatus, ingestBars5m, ingestOptionChain,
   registerQuantModel, runQuantCycle, settleQuantOutcomes,
 } = await bundleMod('src/quant/engine.ts');
+const { handleQuantRoute } = await bundleMod('src/quant/routes.ts');
 
 const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -487,6 +488,166 @@ test('End-to-end SQLite Quant Engine: bitemporal revisions, cycle, settlement, m
     assert.equal(partialCycle.horizons['1d'].status, 'partial');
     assert.equal(partialCycle.surface.status, 'unavailable');
     assert.equal(partialCycle.options_1dte.selected.structure, 'SKIP');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Options Greeks backfill computes BS delta/gamma/skew/GEX on Yahoo-style chains without fabricating on stale/zero-bid quotes', () => {
+  const now = Date.parse('2026-11-30T19:00:00Z'); // 14:00 EST regular session
+  const spot = 600;
+  // Build Yahoo-style quotes with NO delta, NO gamma, and NO iv on some contracts
+  const rawChain = buildSyntheticChain('SPY', '2026-12-01', spot, now, 0.20, 0.02).map(q => ({
+    ...q,
+    iv: q.strike % 4 === 0 ? null : q.iv,
+    delta: null,
+    gamma: null,
+  }));
+
+  const surface = extractSurfaceFeatures(rawChain, spot, 18.0, now);
+  assert.equal(surface.status, 'ok');
+  assert.ok(surface.atmIv1d !== null && surface.atmIv1d > 0.10 && surface.atmIv1d < 0.40);
+  assert.ok(surface.skew25Delta !== null && Number.isFinite(surface.skew25Delta), '25-delta skew must be populated via BS delta backfill');
+  assert.ok(surface.dealerGexProxy !== null && Number.isFinite(surface.dealerGexProxy), 'Dealer GEX proxy must be populated via BS gamma backfill');
+
+  // Stale and zero-bid quotes must NEVER receive fabricated Greeks
+  const staleQuote = enrichOptionGreeks(validateOptionQuote({
+    ...rawChain[0], observedAtMs: now - 30 * 60_000, delta: null, gamma: null,
+  }, now), now);
+  assert.equal(staleQuote.quoteStatus, 'stale');
+  assert.equal(staleQuote.delta, null);
+  assert.equal(staleQuote.gamma, null);
+
+  const zeroBid = enrichOptionGreeks(validateOptionQuote({
+    ...rawChain[0], bid: 0, ask: 0.20, delta: null, gamma: null,
+  }, now), now);
+  assert.equal(zeroBid.quoteStatus, 'zero_bid');
+  assert.equal(zeroBid.delta, null);
+});
+
+test('GET /v1/quant/forecast is strictly read-only, anchors pre-open target session to baseline close, wires VIX freshness and linear_quantile champion, and uses NY-session risk windows', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'newswire-quant-integrity-'));
+  try {
+    const db = new D1(join(dir, 'test.sqlite'));
+    await migrate(db, migrationsDir);
+
+    // 1. Verify subtractTradingSessions across Thanksgiving holiday (2026-11-26)
+    const tenBack = subtractTradingSessions('2026-12-02', 10);
+    // 10 trading sessions before 2026-12-02 spans across Thanksgiving -> 2026-11-17 (15 calendar days!)
+    assert.equal(tenBack.date, '2026-11-17');
+
+    // 2. Seed 23 sessions ending Monday 2026-11-30 close
+    const sessions = [];
+    let c = '2026-10-27';
+    while (sessions.length < 23) {
+      const n = addTradingSessions(c, 1);
+      sessions.push(n.date);
+      c = n.date;
+    }
+    const lastSession = sessions[sessions.length - 1];
+    const nextSessionDate = addTradingSessions(lastSession, 1).date;
+    const rawBars = generateSynthetic5mBars(sessions, 595, 0.0007, false);
+    const lastBarEndMs = rawBars[rawBars.length - 1].validToMs;
+
+    await ingestBars5m(db, rawBars.map(b => ({
+      symbol: 'SPY', open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume,
+      source: 'yahoo_5m', valid_from: new Date(b.validFromMs).toISOString(), valid_to: new Date(b.validToMs).toISOString(),
+      fetched_at: new Date(b.systemValidFromMs).toISOString(),
+    })), lastBarEndMs + 5_000);
+
+    // Seed a fresh ^VIX bar at lastSession close (normalized to VIX)
+    const vixIng = await ingestBars5m(db, [{
+      symbol: '^VIX', open: 17.2, high: 17.5, low: 16.9, close: 17.4, volume: null,
+      source: 'yahoo_5m',
+      valid_from: new Date(lastBarEndMs - 300_000).toISOString(),
+      valid_to: new Date(lastBarEndMs).toISOString(),
+      fetched_at: new Date(lastBarEndMs + 1_000).toISOString(),
+    }], lastBarEndMs + 5_000);
+    assert.equal(vixIng.inserted, 1);
+
+    // 3. Call GET /v1/quant/forecast via route handler -> MUST NOT write forecasts, state, drift events, or paper trades!
+    const getReq = new Request('https://example.test/v1/quant/forecast?symbol=SPY', { method: 'GET' });
+    const getRes = await handleQuantRoute(getReq, '/v1/quant/forecast', new URL(getReq.url), db, async () => ({}));
+    assert.equal(getRes.status, 200);
+    const countsAfterGet = await Promise.all([
+      db.prepare('SELECT count(*) AS n FROM quant_forecasts').first(),
+      db.prepare('SELECT count(*) AS n FROM quant_paper_trades').first(),
+      db.prepare('SELECT count(*) AS n FROM quant_drift_events').first(),
+      db.prepare('SELECT count(*) AS n FROM quant_state').first(),
+    ]);
+    assert.deepEqual(countsAfterGet.map(r => r.n), [0, 0, 0, 0], 'GET /v1/quant/forecast must not mutate SQLite tables');
+
+    // 4. Pre-open on nextSessionDate (07:30 EST = 12:30 UTC): baseline is lastSession close -> 1d target MUST be nextSessionDate, NOT +2d!
+    const preOpenMs = Date.parse(`${nextSessionDate}T12:30:00Z`);
+    const preOpenCycle = await runQuantCycle(db, { symbol: 'SPY', now: preOpenMs, readOnly: true });
+    assert.equal(preOpenCycle.bar_freshness, 'closed');
+    assert.equal(preOpenCycle.horizons['1d'].target_session, nextSessionDate);
+    assert.equal(preOpenCycle.vix.level, 17.4);
+    assert.equal(preOpenCycle.vix.freshness, 'closed');
+
+    // Stale VIX during open session (bar is from yesterday) -> vix.level must be null (never stale value!)
+    const openNextDayMs = Date.parse(`${nextSessionDate}T15:30:00Z`);
+    const staleVixCycle = await runQuantCycle(db, { symbol: 'SPY', now: openNextDayMs, readOnly: true });
+    assert.equal(staleVixCycle.vix.freshness, 'stale');
+    assert.equal(staleVixCycle.vix.level, null);
+
+    // 5. Register a linear_quantile champion model (and an older champion) -> newest champion wins & shifts forecast quantiles
+    const olderChampArtifact = {
+      kind: 'linear_quantile', featureNames: ['har_pred_vol'],
+      bias: [-0.09, -0.08, -0.07, -0.06, -0.05, -0.04, -0.03, -0.02, -0.01],
+      linearWeights: Array(9).fill([0]),
+    };
+    const newerChampArtifact = {
+      kind: 'linear_quantile', featureNames: ['har_pred_vol'],
+      bias: [0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05],
+      linearWeights: Array(9).fill([0]),
+    };
+    await db.prepare(
+      `INSERT INTO quant_models (id,symbol,horizon,family,version,status,artifact_json,validation_json,e_value,e_count,created_at)
+       VALUES (?,?,?,?,?,'champion',?,'{}',25.0,30,?)`,
+    ).bind('mdl_old', 'SPY', '1d', 'linear_quantile', 'v1', JSON.stringify(olderChampArtifact), '2026-11-01T00:00:00.000Z').run();
+    await db.prepare(
+      `INSERT INTO quant_models (id,symbol,horizon,family,version,status,artifact_json,validation_json,e_value,e_count,created_at)
+       VALUES (?,?,?,?,?,'champion',?,'{}',30.0,30,?)`,
+    ).bind('mdl_new', 'SPY', '1d', 'linear_quantile', 'v2', JSON.stringify(newerChampArtifact), '2026-11-15T00:00:00.000Z').run();
+
+    const champCycle = await runQuantCycle(db, { symbol: 'SPY', now: preOpenMs, readOnly: true });
+    assert.ok(champCycle.horizons['1d'].quantiles[4] > preOpenCycle.horizons['1d'].quantiles[4], 'Newest linear_quantile champion must shift blended median upward');
+
+    // 6. NY-date vs UTC-date daily P&L boundary: trade exited at 2026-12-02T00:30:00Z is 2026-12-01 19:30 EST!
+    await db.prepare(
+      `INSERT INTO quant_paper_trades (id,symbol,target_session,expiration_date,structure,settlement_style,status,reason,legs_json,expected_ev_on_risk,meta_prob_profit,kelly_fraction,contracts,max_risk_usd,entry_cost_usd,estimated_slippage_usd,fees_usd,entry_at,exit_at,realized_pnl_usd)
+       VALUES ('pt_ny_boundary','SPY','2026-12-01','2026-12-01','vertical_debit','physical','closed','test','[]',0.1,0.6,0.01,1,500,500,5,1,'2026-11-30T20:35:00.000Z','2026-12-02T00:30:00.000Z',-2500)`,
+    ).run();
+    // On 2026-12-01 20:00 EST (= 2026-12-02T01:00:00Z), this -$2,500 loss IS today's NY P&L!
+    const stDec1Ny = await getQuantStatus(db, 'SPY', Date.parse('2026-12-02T01:00:00Z'));
+    assert.ok(stDec1Ny.paper_account.dailyPnlPct < -0.02, `Expected NY daily P&L < -2% on Dec 1 EST, got ${stDec1Ny.paper_account.dailyPnlPct}`);
+    // On 2026-12-02 10:00 EST (= 2026-12-02T15:00:00Z), it must NOT count as Dec 2's daily P&L!
+    const stDec2Ny = await getQuantStatus(db, 'SPY', Date.parse('2026-12-02T15:00:00Z'));
+    assert.equal(stDec2Ny.paper_account.dailyPnlPct, 0);
+
+    // 7. PIT settlement guard: open trade must NOT settle against a future-arrived bar (system_valid_from > now)
+    const dec2DeadlineIso = '2026-12-02T20:30:00.000Z'; // 15:30 EST
+    await db.prepare(
+      `INSERT INTO quant_paper_trades (id,symbol,target_session,expiration_date,structure,settlement_style,status,reason,legs_json,expected_ev_on_risk,meta_prob_profit,kelly_fraction,contracts,max_risk_usd,entry_cost_usd,estimated_slippage_usd,fees_usd,entry_at,hard_exit_at)
+       VALUES ('pt_pit_guard','SPY','2026-12-02','2026-12-02','long_call','physical','open','test',?,0.1,0.6,0.01,1,500,500,5,1,'2026-12-01T20:35:00.000Z',?)`,
+    ).bind(JSON.stringify([{ action: 'buy', contractType: 'call', strike: 590, bid: 4.9, ask: 5.1, mid: 5.0, spreadPct: 0.04, iv: 0.16 }]), dec2DeadlineIso).run();
+    // Insert exit bar with system_valid_from AFTER settle check time
+    await db.prepare(
+      `INSERT INTO quant_bars_5m (id,symbol,open,high,low,close,volume,source,valid_from,valid_to,fetched_at,system_valid_from,system_valid_to)
+       VALUES ('bar_future_sys','SPY',600,602,599,601,1000,'late','2026-12-02T20:25:00.000Z','2026-12-02T20:30:00.000Z','2026-12-02T20:35:00.000Z','2026-12-02T20:35:00.000Z',NULL)`,
+    ).run();
+    const earlySettle = await settleQuantOutcomes(db, Date.parse('2026-12-02T20:31:00.000Z'));
+    assert.equal(earlySettle.settled_trades.length, 0, 'Must not settle paper trade using bar whose system_valid_from > now');
+    const validSettle = await settleQuantOutcomes(db, Date.parse('2026-12-02T20:36:00.000Z'));
+    assert.equal(validSettle.settled_trades.length, 1);
+
+    // 8. Exact MinHash signature produces finite integers in [0, 2^31 - 1) and is deterministic
+    const sig1 = computeMinHash('Federal Reserve holds rates steady amid sticky services inflation');
+    const sig2 = computeMinHash('Federal Reserve holds rates steady amid sticky services inflation');
+    assert.equal(sig1.length, 128);
+    assert.deepEqual(sig1, sig2);
+    assert.ok(sig1.every(v => Number.isInteger(v) && v >= 0 && v < 2147483647));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -49,6 +49,21 @@ export function addTradingSessions(fromDate: string, tradingDays: number): { dat
   return cursor;
 }
 
+export function subtractTradingSessions(fromDate: string, tradingDays: number): { date: string; open: number; close: number } {
+  if (!Number.isInteger(tradingDays) || tradingDays < 0) throw new Error('tradingDays must be a non-negative integer');
+  const current = sessionFor(fromDate);
+  if (tradingDays === 0) {
+    if (current) return { date: fromDate, ...current };
+    return priorTradingSession(fromDate);
+  }
+  let cursor = current ? { date: fromDate, ...current } : priorTradingSession(fromDate);
+  const steps = current ? tradingDays : tradingDays - 1;
+  for (let i = 0; i < steps; i++) {
+    cursor = priorTradingSession(cursor.date);
+  }
+  return cursor;
+}
+
 export function settlementStyleFor(symbol: string): 'cash' | 'physical' {
   return CASH_SETTLED_SYMBOLS.has(symbol.toUpperCase()) ? 'cash' : 'physical';
 }

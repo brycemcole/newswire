@@ -32,7 +32,7 @@ export async function handleQuantRoute(
   if (path === '/v1/quant/forecast') {
     if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
     const symbol = url.searchParams.get('symbol') ?? 'SPY';
-    return Response.json(await runQuantCycle(db, { symbol }));
+    return Response.json(await runQuantCycle(db, { symbol, readOnly: true }));
   }
 
   if (path === '/v1/quant/options') {
