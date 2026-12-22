@@ -7,6 +7,7 @@
   <title>Newswire</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
+  <script src="terminal.js" defer></script>
 </head>
 <body>
   <header>
@@ -20,47 +21,60 @@
     <div id="market-meta" class="market-meta"></div>
   </section>
   <main>
-    <section class="heading">
-      <div class="heading-left">
-        <h1 id="page-title">Latest news</h1>
-        <div id="active-filters" class="active-filters" hidden></div>
-      </div>
-      <div class="status" role="status" hidden>
-        <span id="status"></span>
-        <small id="updated" hidden></small>
-      </div>
-    </section>
-    <nav aria-label="News categories" id="categories">
-      <button type="button" class="selected" data-category="">All news</button>
-      <button type="button" data-category="markets">Markets</button>
-      <button type="button" data-category="technology">Technology</button>
-      <button type="button" data-category="economy">Economy</button>
-      <button type="button" data-category="politics">Politics</button>
-      <button type="button" data-category="world">World</button>
-      <button type="button" data-category="science">Science</button>
-      <button type="button" data-saved="1" id="saved-tab">Saved <span id="saved-count" hidden></span></button>
-    </nav>
-    <section class="tools">
-      <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search headlines, tickers, and sources" aria-label="Search stories"><kbd>/</kbd></label>
-      <select id="priority" aria-label="Priority">
-        <option value="">All priorities</option>
-        <option value="breaking">Breaking</option>
-        <option value="urgent">Urgent</option>
-      </select>
-      <button id="refresh" type="button"><span aria-hidden="true">↻</span> Refresh</button>
-    </section>
-    <div class="workspace">
-      <section class="feed" aria-label="News feed">
-        <div class="table-head"><span id="tz-head">UTC</span><span>Headline</span><span>Newest first</span></div>
-        <button id="new-stories" type="button" hidden></button>
-        <div id="notice" role="status"></div>
-        <div id="stories"></div>
-        <button id="load-more" type="button" hidden>Load earlier stories</button>
-      </section>
-      <aside id="detail" aria-label="Story and quote inspector">
-        <div class="inspector-empty"><p>Select a headline to read the story, or click any ticker for live quotes and price history.</p></div>
-      </aside>
+    <div id="mode-tabs" class="mode-tabs" role="tablist" aria-label="Workspace">
+      <button type="button" role="tab" aria-selected="true" class="selected" data-mode="wire">Wire</button>
+      <button type="button" role="tab" aria-selected="false" data-mode="pulse">Pulse</button>
+      <button type="button" role="tab" aria-selected="false" data-mode="predict">Predict</button>
+      <button type="button" role="tab" aria-selected="false" data-mode="paper">Paper Desk</button>
     </div>
+
+    <div id="wire-panel">
+      <section class="heading">
+        <div class="heading-left">
+          <h1 id="page-title">Latest news</h1>
+          <div id="active-filters" class="active-filters" hidden></div>
+        </div>
+        <div class="status" role="status" hidden>
+          <span id="status"></span>
+          <small id="updated" hidden></small>
+        </div>
+      </section>
+      <nav aria-label="News categories" id="categories">
+        <button type="button" class="selected" data-category="">All news</button>
+        <button type="button" data-category="markets">Markets</button>
+        <button type="button" data-category="technology">Technology</button>
+        <button type="button" data-category="economy">Economy</button>
+        <button type="button" data-category="politics">Politics</button>
+        <button type="button" data-category="world">World</button>
+        <button type="button" data-category="science">Science</button>
+        <button type="button" data-saved="1" id="saved-tab">Saved <span id="saved-count" hidden></span></button>
+      </nav>
+      <section class="tools">
+        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search headlines, tickers, and sources" aria-label="Search stories"><kbd>/</kbd></label>
+        <select id="priority" aria-label="Priority">
+          <option value="">All priorities</option>
+          <option value="breaking">Breaking</option>
+          <option value="urgent">Urgent</option>
+        </select>
+        <button id="refresh" type="button"><span aria-hidden="true">↻</span> Refresh</button>
+      </section>
+      <div class="workspace">
+        <section class="feed" aria-label="News feed">
+          <div class="table-head"><span id="tz-head">UTC</span><span>Headline</span><span>Newest first</span></div>
+          <button id="new-stories" type="button" hidden></button>
+          <div id="notice" role="status"></div>
+          <div id="stories"></div>
+          <button id="load-more" type="button" hidden>Load earlier stories</button>
+        </section>
+        <aside id="detail" aria-label="Story and quote inspector">
+          <div class="inspector-empty"><p>Select a headline to read the story, or click any ticker for live quotes and price history.</p></div>
+        </aside>
+      </div>
+    </div>
+
+    <section id="pulse-panel" class="desk-panel" aria-label="Market pulse and sector rotation" hidden></section>
+    <section id="predict-panel" class="desk-panel" aria-label="Stock movement predictions and quant forecasts" hidden></section>
+    <section id="paper-panel" class="desk-panel" aria-label="Autonomous paper trading desk" hidden></section>
   </main>
   <footer>
     <span id="count" hidden></span>

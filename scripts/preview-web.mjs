@@ -35,7 +35,163 @@ const syntheticQuotes = {
   MSFT: { label: 'Microsoft Corporation', value: '442.30', change: -0.21 },
   XOM: { label: 'Exxon Mobil Corp.', value: '116.80', change: 1.35 },
   JPM: { label: 'JPMorgan Chase & Co.', value: '248.60', change: 0.91 },
+  TSLA: { label: 'Tesla, Inc.', value: '342.90', change: -1.75 },
+  AMD: { label: 'Advanced Micro Devices', value: '154.80', change: 2.15 },
 };
+
+const syntheticSignals = (horizon = '5d') => {
+  const nowIso = new Date().toISOString();
+  const obsIso = new Date(Date.now() - 4 * 60000).toISOString();
+  const mult = horizon === '1d' ? 0.45 : horizon === '20d' ? 2.1 : 1;
+  const rows = [
+    { symbol: 'NVDA', action: 'BUY', probUp: 0.684, exp: 2.42, q10: -3.1, q50: 2.4, q90: 8.1, conf: 0.61, px: 138.75, stop: 131.2, target: 150.8, status: 'ok', rationale: 'Strong 20d risk-adjusted trend, positive beta-adjusted alpha vs SPY, and bullish breaking wire sentiment.' },
+    { symbol: 'AMD', action: 'BUY', probUp: 0.631, exp: 1.65, q10: -3.6, q50: 1.6, q90: 6.9, conf: 0.49, px: 154.80, stop: 146.9, target: 166.5, status: 'ok', rationale: 'Accumulation volume flow and positive relative strength in semiconductors.' },
+    { symbol: 'TSLA', action: 'SHORT', probUp: 0.362, exp: -1.85, q10: -8.2, q50: -1.8, q90: 3.9, conf: 0.44, px: 342.90, stop: 363.4, target: 314.0, status: 'ok', rationale: 'Negative momentum stretch with elevated volatility ratio and distribution flow.' },
+    { symbol: 'SPY', action: 'HOLD', probUp: 0.542, exp: 0.38, q10: -1.6, q50: 0.4, q90: 2.4, conf: 0.16, px: 598.42, stop: 586.0, target: 615.0, status: 'ok', rationale: 'Constructive calm volatility regime, below directional entry threshold.' },
+    { symbol: 'MSFT', action: 'HOLD', probUp: 0.518, exp: 0.15, q10: -2.2, q50: 0.2, q90: 2.6, conf: 0.08, px: 442.30, stop: 430.5, target: 458.2, status: 'partial', rationale: 'Balanced signals with no recent ticker-specific catalyst coverage.' },
+  ];
+  return rows.map((r) => ({
+    id: `pred_${r.symbol}_${horizon}_2026-12-29`,
+    symbol: r.symbol,
+    horizon,
+    decisionAt: nowIso,
+    targetSession: horizon === '1d' ? '2026-12-23' : horizon === '20d' ? '2027-01-21' : '2026-12-29',
+    baselinePrice: r.px,
+    baselineDate: '2026-12-22',
+    baselineObservedAt: obsIso,
+    dataStatus: r.status,
+    action: r.action,
+    probUp: r.probUp,
+    expectedReturnPct: Math.round(r.exp * mult * 100) / 100,
+    q10Pct: Math.round(r.q10 * mult * 100) / 100,
+    q50Pct: Math.round(r.q50 * mult * 100) / 100,
+    q90Pct: Math.round(r.q90 * mult * 100) / 100,
+    confidence: r.conf,
+    annualizedVolPct: 31.4,
+    atrPct: 2.4,
+    stopLossPrice: r.stop,
+    takeProfitPrice: r.target,
+    suggestedPositionPct: r.action === 'HOLD' ? 0 : 0.075,
+    coverageRatio: r.status === 'partial' ? 0.78 : 1.0,
+    rationale: r.rationale,
+    factors: [
+      { name: 'trend_momentum', label: 'Trend & Momentum', score: r.action === 'SHORT' ? -0.62 : 0.71, weight: 0.24, contribution: 0.17, detail: '20d +8.4% · SMA20 above' },
+      { name: 'mean_reversion', label: 'Mean Reversion', score: r.action === 'SHORT' ? -0.24 : 0.18, weight: 0.18, contribution: 0.03, detail: 'RSI-14 58 · BB z=+0.74' },
+      { name: 'volume_flow', label: 'Volume & Flow', score: r.action === 'SHORT' ? -0.51 : 0.64, weight: 0.18, contribution: 0.12, detail: 'Rel vol 1.38x · 5d accumulation +46%' },
+      { name: 'relative_strength', label: 'Relative Strength vs SPY', score: r.action === 'SHORT' ? -0.55 : 0.69, weight: 0.20, contribution: 0.14, detail: '10d beta-adj alpha +3.12% (β=1.42)' },
+      { name: 'volatility_regime', label: 'Volatility Regime', score: 0.22, weight: 0.10, contribution: 0.02, detail: '5d/60d vol ratio 0.84x · HMM calm' },
+      { name: 'news_sentiment', label: 'PIT News Sentiment', score: r.status === 'partial' ? null : (r.action === 'SHORT' ? -0.35 : 0.58), weight: 0.10, contribution: 0.06, detail: r.status === 'partial' ? 'No recent ticker news' : '3 PIT stories · polarity +0.58' },
+    ],
+  }));
+};
+
+// Stateful in-memory synthetic paper desk for Playwright interaction verification
+let paperState;
+function resetSyntheticPaper(starting = 100000) {
+  const now = Date.now();
+  paperState = {
+    account: {
+      id: 'default',
+      name: 'Newswire Paper Desk',
+      starting_cash_usd: starting,
+      cash_usd: starting - 13875,
+      max_position_pct: 0.10,
+      max_gross_exposure: 1.0,
+      daily_loss_limit_pct: 0.03,
+      max_drawdown_pct: 0.12,
+      slippage_bps: 5,
+      auto_trade_enabled: true,
+      halted: false,
+      halt_reason: null,
+    },
+    positions: starting === 100000 ? [
+      {
+        symbol: 'NVDA',
+        side: 'long',
+        shares: 70,
+        avg_entry_price: 134.50,
+        last_price: 138.75,
+        last_price_at: new Date(now - 3 * 60000).toISOString(),
+        price_status: 'ok',
+        market_value_usd: 9712.50,
+        unrealized_pnl_usd: 297.50,
+        unrealized_pnl_pct: 3.16,
+        stop_loss_price: 130.0,
+        take_profit_price: 149.5,
+        target_exit_session: '2026-12-29',
+        opened_at: new Date(now - 2 * 86400000).toISOString(),
+        rationale: 'Synthetic initial paper long',
+      },
+    ] : [],
+    orders: starting === 100000 ? [
+      {
+        id: 'ord_seed_1',
+        symbol: 'NVDA',
+        side: 'buy',
+        status: 'filled',
+        filled_shares: 70,
+        fill_price: 134.50,
+        slippage_usd: 4.71,
+        realized_pnl_usd: null,
+        source: 'auto_signal',
+        created_at: new Date(now - 2 * 86400000).toISOString(),
+        filled_at: new Date(now - 2 * 86400000).toISOString(),
+      },
+    ] : [],
+    realized_pnl_usd: starting === 100000 ? 412.40 : 0,
+    closed_trades: starting === 100000 ? 4 : 0,
+    wins: starting === 100000 ? 3 : 0,
+    equity_curve: [
+      { as_of: new Date(now - 4 * 86400000).toISOString(), equity_usd: starting },
+      { as_of: new Date(now - 3 * 86400000).toISOString(), equity_usd: starting + 180 },
+      { as_of: new Date(now - 2 * 86400000).toISOString(), equity_usd: starting + 412 },
+      { as_of: new Date(now - 1 * 86400000).toISOString(), equity_usd: starting + 590 },
+      { as_of: new Date(now).toISOString(), equity_usd: starting + (starting === 100000 ? 709.90 : 0) },
+    ],
+  };
+  if (starting === 100000) paperState.account.cash_usd = 90997.40;
+  else paperState.account.cash_usd = starting;
+}
+resetSyntheticPaper(100000);
+
+function buildPortfolioPayload() {
+  const posVal = paperState.positions.reduce((s, p) => s + p.market_value_usd, 0);
+  const unreal = paperState.positions.reduce((s, p) => s + p.unrealized_pnl_usd, 0);
+  const eq = Math.round((paperState.account.cash_usd + posVal) * 100) / 100;
+  const retPct = Math.round(((eq - paperState.account.starting_cash_usd) / paperState.account.starting_cash_usd) * 10000) / 100;
+  return {
+    as_of: new Date().toISOString(),
+    account: paperState.account,
+    summary: {
+      equity_usd: eq,
+      cash_usd: Math.round(paperState.account.cash_usd * 100) / 100,
+      positions_value_usd: Math.round(posVal * 100) / 100,
+      total_return_pct: retPct,
+      unrealized_pnl_usd: Math.round(unreal * 100) / 100,
+      realized_pnl_usd: Math.round(paperState.realized_pnl_usd * 100) / 100,
+      gross_exposure_pct: eq > 0 ? Math.round((posVal / eq) * 10000) / 100 : 0,
+      open_positions: paperState.positions.length,
+      closed_trades: paperState.closed_trades,
+      win_rate_pct: paperState.closed_trades > 0 ? Math.round((paperState.wins / paperState.closed_trades) * 1000) / 10 : null,
+      profit_factor: paperState.closed_trades > 0 ? 2.15 : null,
+    },
+    positions: paperState.positions,
+    recent_orders: paperState.orders,
+    equity_curve: paperState.equity_curve,
+    scorecard: {
+      '1d': { total: 14, settled: 12, directional_settled: 9, hit_rate_pct: 66.7, avg_brier: 0.2114 },
+      '5d': { total: 18, settled: 11, directional_settled: 8, hit_rate_pct: 62.5, avg_brier: 0.2048 },
+      '20d': { total: 6, settled: 2, directional_settled: 2, hit_rate_pct: 50.0, avg_brier: 0.2310 },
+    },
+  };
+}
+
+async function readJsonBody(request) {
+  const chunks = [];
+  for await (const c of request) chunks.push(c);
+  if (!chunks.length) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return {}; }
+}
 
 const authOk = (request) => request.headers.authorization === 'Bearer preview-only';
 
@@ -126,6 +282,228 @@ const server = createServer(async (request, response) => {
         ],
         text: 'First extracted paragraph.\n\nSecond extracted paragraph.',
       }));
+      return;
+    }
+    if (url.pathname === '/v1/market-pulse') {
+      const sym = (url.searchParams.get('symbol') || 'SPY').toUpperCase();
+      const nowIso = new Date().toISOString();
+      response.end(JSON.stringify({
+        symbol: sym,
+        as_of: nowIso,
+        score: sym === 'XLE' ? 68 : 62,
+        status: 'available',
+        outlook: 'tailwinds',
+        confidence: 'medium',
+        summary: `Constructive ${sym} backdrop led by easing Treasury yields and strong AI semiconductor demand.`,
+        coverage: { headline_stories: 84, matched_stories: 19, latest_headline_at: new Date(Date.now() - 8 * 60000).toISOString() },
+        factors: [
+          { factor: 'growth', points: 7.4, conflicting: false, evidence: [{ title: 'Cloud hyperscalers lift 2027 capex outlook', source: 'Reuters', reason: 'Strong demand signal' }] },
+          { factor: 'rates', points: 4.8, conflicting: false, evidence: [{ title: 'Core inflation prints inline with consensus', source: 'WSJ', reason: 'Yield pressure easing' }] },
+          { factor: 'energy', points: -2.1, conflicting: true, evidence: [{ title: 'Crude ticks higher on shipping reroutes', source: 'Bloomberg', reason: 'Input cost friction' }] },
+          { factor: 'credit', points: 1.9, conflicting: false, evidence: [] },
+        ],
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/proactive/rotation') {
+      const obs = new Date(Date.now() - 12 * 60000).toISOString();
+      response.end(JSON.stringify({
+        unreacted_count: 2,
+        signals: [
+          { macro_theme: 'AI Power & Grid Buildout', sector_etf: 'XLU', etf_change_pct: 0.14, price_unreacted: true, headline_count: 7, rationale: 'Utilities signing multi-GW datacenter power contracts while XLU remains flat.', etf_observed_at: obs },
+          { macro_theme: 'Energy Supply Bottlenecks', sector_etf: 'XLE', etf_change_pct: 0.28, price_unreacted: true, headline_count: 5, rationale: 'Shipping reroutes and tight distillate inventories building faster than ETF price move.', etf_observed_at: obs },
+          { macro_theme: 'Semiconductor Capex Acceleration', sector_etf: 'SMH', etf_change_pct: 2.35, price_unreacted: false, headline_count: 9, rationale: 'Broad chip rally already reflecting foundry guidance raise.', etf_observed_at: obs },
+        ],
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/quant/forecast') {
+      const sym = (url.searchParams.get('symbol') || 'SPY').toUpperCase();
+      const nowIso = new Date().toISOString();
+      const barObs = new Date(Date.now() - 5 * 60000).toISOString();
+      response.end(JSON.stringify({
+        symbol: sym,
+        as_of: nowIso,
+        spot: Number((syntheticQuotes[sym]?.value || '598.42').replace(/,/g, '')) || 598.42,
+        bar_freshness: 'ok',
+        bar_observed_at: barObs,
+        vix: { level: 15.42, observed_at: barObs, freshness: 'ok' },
+        hmm: { probs: [0.74, 0.21, 0.05], regime: 'calm' },
+        har_rv_j: { status: 'ok', sessions_used: 62, annualized_vol_1d_pct: 12.8, jump_ratio: 0.08 },
+        surface: { status: 'ok', atm_iv_1d: 0.135, straddle_expected_move_pct: 0.68 },
+        horizons: {
+          '1d': { target_session: '2026-12-23', status: 'ok', quantiles: [-0.011, -0.008, -0.005, -0.002, 0.0018, 0.004, 0.007, 0.010, 0.013] },
+          '1w': { target_session: '2026-12-29', status: 'ok', quantiles: [-0.025, -0.018, -0.010, -0.004, 0.0045, 0.011, 0.017, 0.024, 0.031] },
+          '1m': { target_session: '2027-01-22', status: 'ok', quantiles: [-0.055, -0.041, -0.022, -0.008, 0.014, 0.028, 0.042, 0.058, 0.072] },
+        },
+        options_1dte: { entry_window_active: false, selected: { structure: 'SKIP', veto_reasons: ['Outside 1DTE entry window (14:45–15:45 ET)'] } },
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/quant/status') {
+      const sym = (url.searchParams.get('symbol') || 'SPY').toUpperCase();
+      response.end(JSON.stringify({
+        symbol: sym,
+        as_of: new Date().toISOString(),
+        self_correction: { '1d': { conformal_coverage: { method: 'AgACI', updates: 28, empirical_hit_rate: 0.893 }, adwin_drifts: 0 } },
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/signals') {
+      const h = url.searchParams.get('horizon') || '5d';
+      const signals = syntheticSignals(h);
+      response.end(JSON.stringify({ as_of: new Date().toISOString(), horizon: h, scanned: signals.length, signals }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/predict') {
+      const sym = (url.searchParams.get('symbol') || 'NVDA').toUpperCase();
+      const h = url.searchParams.get('horizon') || '5d';
+      const list = syntheticSignals(h);
+      const found = list.find((s) => s.symbol === sym) || { ...list[0], symbol: sym, id: `pred_${sym}_${h}_2026-12-29` };
+      response.end(JSON.stringify(found));
+      return;
+    }
+    if (url.pathname === '/v1/trading/backtest' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const sym = String(body.symbol || 'NVDA').toUpperCase();
+      const h = body.horizon || '5d';
+      const curve = Array.from({ length: 45 }, (_, i) => {
+        const date = new Date(Date.now() - (44 - i) * 86400000).toISOString().slice(0, 10);
+        const eq = Math.round((100000 + i * 310 + Math.sin(i * 0.45) * 1450) * 100) / 100;
+        const bh = Math.round((100000 + i * 210 + Math.cos(i * 0.38) * 1900) * 100) / 100;
+        return { date, equity: eq, benchmarkEquity: bh, drawdownPct: Math.min(0, Math.round(Math.sin(i * 0.5) * 2.4 * 100) / 100) };
+      });
+      response.end(JSON.stringify({
+        symbol: sym,
+        horizon: h,
+        startDate: curve[0].date,
+        endDate: curve[curve.length - 1].date,
+        sessionsEvaluated: curve.length,
+        initialCapitalUsd: 100000,
+        finalEquityUsd: curve[curve.length - 1].equity,
+        totalReturnPct: 13.84,
+        buyAndHoldReturnPct: 9.21,
+        excessReturnPct: 4.63,
+        cagrPct: 24.6,
+        sharpeRatio: 1.82,
+        sortinoRatio: 2.41,
+        maxDrawdownPct: -4.18,
+        totalTrades: 11,
+        winRatePct: 63.6,
+        profitFactor: 1.94,
+        avgTradeReturnPct: 1.48,
+        predictionStats: { evaluated: 40, directionalCalls: 19, directionalHitRatePct: 63.2, brierScore: 0.2085, alwaysUpBrierScore: 0.2442 },
+        equityCurve: curve,
+        trades: [
+          { entryDate: curve[12].date, exitDate: curve[17].date, side: 'long', shares: 68.5, entryPrice: 129.4, exitPrice: 136.2, exitReason: 'take_profit', pnlUsd: 465.8, returnPct: 5.25, probUpAtEntry: 0.66 },
+          { entryDate: curve[28].date, exitDate: curve[33].date, side: 'long', shares: 65.0, entryPrice: 134.8, exitPrice: 138.9, exitReason: 'horizon_exit', pnlUsd: 266.5, returnPct: 3.04, probUpAtEntry: 0.62 },
+        ],
+      }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/portfolio') {
+      response.end(JSON.stringify(buildPortfolioPayload()));
+      return;
+    }
+    if (url.pathname === '/v1/trading/orders' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const sym = String(body.symbol || 'NVDA').toUpperCase();
+      const side = body.side || 'buy';
+      const refPx = Number((syntheticQuotes[sym]?.value || '120').replace(/,/g, '')) || 120;
+      const fillPx = Math.round(refPx * (side === 'buy' || side === 'cover' ? 1.0005 : 0.9995) * 100) / 100;
+      const shares = body.shares ? Number(body.shares) : Math.round((Number(body.notional_usd || 5000) / fillPx) * 100) / 100;
+      const cost = fillPx * shares;
+      if (side === 'buy' || side === 'short') {
+        paperState.account.cash_usd = Math.round((paperState.account.cash_usd - cost) * 100) / 100;
+        const existing = paperState.positions.find((p) => p.symbol === sym);
+        if (existing) {
+          existing.shares = Math.round((existing.shares + shares) * 100) / 100;
+          existing.market_value_usd = Math.round(existing.shares * refPx * 100) / 100;
+        } else {
+          paperState.positions.push({
+            symbol: sym,
+            side: side === 'buy' ? 'long' : 'short',
+            shares,
+            avg_entry_price: fillPx,
+            last_price: refPx,
+            last_price_at: new Date().toISOString(),
+            price_status: 'ok',
+            market_value_usd: Math.round(shares * refPx * 100) / 100,
+            unrealized_pnl_usd: 0,
+            unrealized_pnl_pct: 0,
+            stop_loss_price: body.stop_loss_price ?? null,
+            take_profit_price: body.take_profit_price ?? null,
+          });
+        }
+      }
+      const ord = {
+        id: `ord_${Date.now()}`,
+        symbol: sym,
+        side,
+        status: 'filled',
+        filled_shares: shares,
+        fill_price: fillPx,
+        slippage_usd: Math.round(Math.abs(fillPx - refPx) * shares * 100) / 100,
+        realized_pnl_usd: null,
+        source: 'manual',
+        created_at: new Date().toISOString(),
+        filled_at: new Date().toISOString(),
+      };
+      paperState.orders.unshift(ord);
+      response.writeHead(201);
+      response.end(JSON.stringify({ order: ord }));
+      return;
+    }
+    const closeMatch = /^\/v1\/trading\/positions\/([^/]+)\/close$/.exec(url.pathname);
+    if (closeMatch && request.method === 'POST') {
+      const sym = decodeURIComponent(closeMatch[1]).toUpperCase();
+      const idx = paperState.positions.findIndex((p) => p.symbol === sym);
+      if (idx < 0) {
+        response.writeHead(404);
+        response.end(JSON.stringify({ error: { message: `No open position in ${sym}` } }));
+        return;
+      }
+      const pos = paperState.positions.splice(idx, 1)[0];
+      paperState.account.cash_usd = Math.round((paperState.account.cash_usd + pos.market_value_usd) * 100) / 100;
+      paperState.realized_pnl_usd = Math.round((paperState.realized_pnl_usd + pos.unrealized_pnl_usd) * 100) / 100;
+      paperState.closed_trades += 1;
+      if (pos.unrealized_pnl_usd > 0) paperState.wins += 1;
+      const ord = {
+        id: `ord_close_${Date.now()}`,
+        symbol: sym,
+        side: pos.side === 'long' ? 'sell' : 'cover',
+        status: 'filled',
+        filled_shares: pos.shares,
+        fill_price: pos.last_price,
+        slippage_usd: 3.1,
+        realized_pnl_usd: pos.unrealized_pnl_usd,
+        source: 'manual',
+        created_at: new Date().toISOString(),
+        filled_at: new Date().toISOString(),
+      };
+      paperState.orders.unshift(ord);
+      response.end(JSON.stringify({ order: ord }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/run' && request.method === 'POST') {
+      response.end(JSON.stringify({ scanned: 5, executed_orders: [], mark_and_settle: { settled_predictions: [], triggered_exits: [] } }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/mark' && request.method === 'POST') {
+      response.end(JSON.stringify({ triggered_exits: [], settled_predictions: [] }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/settings' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      if (body.auto_trade_enabled !== undefined) paperState.account.auto_trade_enabled = Boolean(body.auto_trade_enabled);
+      if (body.halted !== undefined) paperState.account.halted = Boolean(body.halted);
+      response.end(JSON.stringify({ account: paperState.account }));
+      return;
+    }
+    if (url.pathname === '/v1/trading/reset' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      resetSyntheticPaper(Number(body.starting_cash_usd) || 100000);
+      response.end(JSON.stringify({ ok: true, account: paperState.account }));
       return;
     }
     response.writeHead(404);
