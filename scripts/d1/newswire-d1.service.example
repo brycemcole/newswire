@@ -1,0 +1,28 @@
+[Unit]
+Description=Newswire local LiquidAI/d1-omni-600M decision server (fine-tuned text-only CPU)
+After=network.target
+
+[Service]
+Type=simple
+Slice=newswire.slice
+ExecStart=%h/.local/share/newswire-d1/venv/bin/python %h/.local/share/newswire-d1/server.py
+Environment=HF_HOME=%h/models/d1-omni-600M/hf
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=D1_BASE_MODEL_ID=LiquidAI/d1-omni-600M
+Environment=D1_MODEL_ID=LiquidAI/d1-omni-600M-newswire-ft-v1
+Environment=D1_FT_WEIGHTS=%h/models/d1-omni-600M/ft/d1_ft_text_bf16.safetensors
+Environment=D1_FT_TEMPS=%h/models/d1-omni-600M/ft/temperatures.json
+Environment=D1_HOST=127.0.0.1
+Environment=D1_PORT=8088
+Environment=D1_DEVICE=cpu
+Environment=OMP_NUM_THREADS=4
+Environment=TORCH_NUM_THREADS=4
+Environment=D1_TOKEN_FILE=%h/.config/newswire/d1-token
+MemoryHigh=2400M
+MemoryMax=3000M
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
