@@ -4,6 +4,11 @@ options:
   deploymentTarget:
     iOS: '26.0'
 settings:
+  configs:
+    Release:
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      SWIFT_OPTIMIZATION_LEVEL: "-Osize"
   base:
     SWIFT_VERSION: '6.0'
     SWIFT_APPROACHABLE_CONCURRENCY: YES
