@@ -92,3 +92,57 @@ Live post-deploy check on Mini (`LiquidAI/d1-omni-600M-newswire-ft-v1`, `ft: tru
 Next improvements:
 - Only `4` `duplicate` soft-label rows and `4` `major-breaking` rows were present in pre-switch logs; continue collecting `jev-logs` or add targeted pairs for a v2 pass focused on `topic` (`73.6% -> 85%+`) and `duplicate`.
 - Consider swapping Mini's venv `torch` to the CPU-only wheel to reclaim CUDA wheel disk space (~3 GB).
+
+## 6. Low-latency 2-tier upgrade (multi-task `BAAI/bge-base-en-v1.5` ONNX + `d1-ft-v1`)
+
+Under live production traffic on Mini (`2026-12-22.jsonl`), standalone `d1-ft-v1` PyTorch `fp32` took `723 ms` (`market`), `1,202 ms` (`impact-detail`), `1,824 ms` (`topic`), `5,287 ms` (`detail`, 3–4 serial passes), and `852 ms` (`duplicate`) p50 — triggering `66` `10 s` timeouts and `459` `d1-cooldown` spills onto `gpt-6-luna` (`566` total fallbacks). Live call breakdown showed **`96.4%` (`4,108 / 4,260`)** of calls are fixed schemas (`topic`, `market`, `channel+size`, `format+priority+significance`).
+
+### Dataset & training
+
+Rebuilt the full pre-switch multi-task corpus with **strict story-disjoint splits** (`0` train/cal normalized-title overlap, `0` leaks against `bench_data.json`):
+
+- **Train**: `100,857` task rows (`33,534` unique titles) — `topic: 25,233`, `format: 21,866`, `priority: 21,516`, `significance: 12,355`, `market: 10,417`, `channel: 4,735`, `size: 4,735`
+- **Cal**: `8,818` task rows (`2,916` unique titles) used for epoch selection and per-task temperature scaling
+- **Colab T4 cost**: `1.48` compute units total across all 4 student runs (`197.11` remaining)
+
+### Candidate comparison (Mini M2 CPU + held-out 462-item eval)
+
+| Model | Variant | Size | Topic p50 | Market p50 | Format p50 | Topic Acc (Bin F1) | Market Acc (ECE) | Format Acc | Mean Acc / F1 | Outcome |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `jev-1.14.0` (live ref) | API (paid) | — | 425 ms | 310 ms | 108 ms* | — | — | — | — | Replaced ($0 spend) |
+| `d1-ft-v1` (live prev) | PyTorch `fp32` | 2.9 GB | 1,824 ms | 723 ms | 5,287 ms* | 0.7358 (0.8078) | 0.8400 (0.0470) | **0.8700** | 0.8153 / **0.8362** | Moved to Tier 2 |
+| `d1-ft-v1` | ORT `int8` | 583 MB | 458 ms | 110 ms | 70 ms | 0.7075 (0.8032) | 0.6867 | 0.8400 | 0.7447 / 0.7575 | Dropped (market collapse) |
+| `distilbert-base` (66M) | `int8` (`t=2`) | 138 MB | **11.3 ms** | **9.6 ms** | **11.6 ms** | 0.7170 (0.8154) | 0.8267 | 0.8200 | 0.7879 / 0.8030 | Dropped |
+| `modernbert-base` (149M) | `fp32` | 597 MB | — | — | — | 0.7311 | 0.7667 | 0.8300 | 0.7759 / 0.7872 | Dropped (`int8` collapsed to `0.2778`) |
+| `bge-base` v1 (110M) | `fp32` (`t=4`) | 436 MB | 54.9 ms | 28.2 ms | 33.0 ms | 0.7500 (0.8171) | 0.8133 | 0.8200 | 0.7944 / 0.8087 | Superseded by `int8` |
+| **`bge-base` v1 (110M)** | **`int8` (`t=4`)** | **181 MB** | **13.3 ms** | 12.5 ms | 13.5 ms | **0.7594 (0.8268)** | 0.7533 | 0.8200 | 0.7776 / 0.7897 | **Tier 1a (`topic, channel, size`)** |
+| **`bge-base` v2 (110M)** | **`fp32` (`t=4`)** | **436 MB** | 52.0 ms | **48.5 ms** | **60.4 ms** | 0.7217 | **0.8467 (0.0453)** | **0.8500** | **0.8061 / 0.8167** | **Tier 1b (`market, format, priority, significance`)** |
+| `bge-base` v2 (110M) | `int8` (`t=4`) | 181 MB | 17.3 ms | 17.5 ms | 16.0 ms | 0.7217 | 0.7800 | 0.8500 | 0.7839 / 0.8032 | Dropped (market -6.7 pts) |
+| `bge v1+v2` 50/50 ens | `fp32` (`t=4`) | 872 MB | 96.3 ms | 91.3 ms | 118.9 ms | 0.7406 | 0.8267 | 0.8300 | 0.7991 / 0.8145 | Dropped |
+
+\*Live production latency for `detail` (`format,priority,significance`); multi-task encoders return all 7 tasks in one forward pass.
+
+Why task-routed `v1 int8` + `v2 fp32` was chosen (verified on story-disjoint `cal.jsonl`):
+- `bge-base` v1 (`lr=3e-5`, mild sqrt weights capped at `3.5`) beat v2 on every real-world `cal` task (`topic`: `0.9015 / 0.9005`, `channel`: `0.9203 / 0.9116`, `size`: `0.7850 / 0.5249`).
+- `bge-base` v2 (`lr=2e-5`, `dropout=0.15`, `weight_decay=0.02`, balanced weights on skewed `format` `19:1` and `market` `3.8:1`) beat `d1-ft-v1` on `market` (`0.8467`, `ece=0.0453`, `pass@0.7=0.8926` @ `80.7%` cov) and raised `format` to `0.8500` (`pass@0.7=0.8646` @ `96.0%` cov).
+- Combined Tier 1 held-out accuracy: **`0.8187` mean acc** (beats `d1-ft-v1` **`0.8153`**), `0.8305` macro-F1, `0.8268` topic binF1 (vs `0.8078`).
+
+### Deployed Mini architecture & verification
+
+- **Tier 1a** (`bge-base-int8`, `181 MB`): `topic`, `channel`, `size` (exact criteria-key-set check required)
+- **Tier 1b** (`bge-base-v2-fp32`, `436 MB`): `market`, `format`, `priority`, `significance` (exact criteria-key-set check required)
+- **Tier 2** (`LiquidAI/d1-omni-600M-newswire-ft-v1` PyTorch `fp32`): `relevance`, `duplicate`, `options-flow`, `alert-review`, `research-check`, dict-state, or any changed schema (separate lock from Tier 1)
+- Emergency fallback stays local `gpt-6-luna` ($0 Jev spend), with `d1TimeoutMs` bumped from `10 s` to `20 s` in Mini's `jev.mjs` so rare Tier 2 bursts do not trip cooldown.
+
+Warm HTTP smoke test on Mini (`127.0.0.1:8088`):
+- `topic`: `33.3 ms` (`25.0 ms` server) | `bge-base-int8`
+- `market`: `23.4 ms` (`21.9 ms` server) | `bge-base-v2-fp32`
+- `impact-detail` (`channel,size`): `11.2 ms` (`9.8 ms` server) | `bge-base-int8`
+- `detail` (`format,priority,significance`): `41.0 ms` (`40.0 ms` server) | `bge-base-v2-fp32`
+- `detail` mixed (`relevance,format,priority,significance`): `1,125.8 ms` | `bge-base-v2-fp32+d1-ft-v1`
+- `duplicate`: `325.1 ms` | `d1-ft-v1`
+- `dict-state`: `481.3 ms` | `d1-ft-v1`
+- First live production `jev-logs` `topic` call: **`14 ms`** end-to-end (`bge-base-int8`, `0` errors, `0` fallbacks).
+- Settled memory: `MemoryCurrent=2.04 GiB` (`MemoryPeak=2.86 GiB`, `2.5 GiB` available on Mini).
+
+Additional scripts in `scripts/d1/`: `build_full_multitask_data.py`, `train_multitask.py`, `train_bge_v2.py`, and `results/tier1-benchmark.json`.
