@@ -7,6 +7,8 @@ nonisolated struct QuantForecastResponse: Decodable, Sendable {
     let asOf: Date
     let spot: Double?
     let barFreshness: String
+    let barObservedAt: Date?
+    let vix: VixSnapshot?
     let circuitBreakers: CircuitBreakers
     let hmm: HMM
     let harRvJ: HarRvJ
@@ -15,6 +17,11 @@ nonisolated struct QuantForecastResponse: Decodable, Sendable {
     let horizons: [String: HorizonForecast]
     let options1Dte: Options1DTE
 
+    struct VixSnapshot: Decodable, Sendable {
+        let level: Double?
+        let observedAt: Date?
+        let freshness: String?
+    }
     struct CircuitBreakers: Decodable, Sendable {
         let halted: Bool
         let reasons: [String]
@@ -37,6 +44,7 @@ nonisolated struct QuantForecastResponse: Decodable, Sendable {
     }
     struct Surface: Decodable, Sendable {
         let status: String
+        let observedAt: Date?
         let atmIv1d: Double?
         let straddleExpectedMovePct: Double?
     }
@@ -169,7 +177,7 @@ extension NewswireAPI {
 
 @Observable final class QuantStore {
     static let shared = QuantStore()
-    static let symbols = ["SPY", "QQQ", "IWM", "SPX"]
+    static let symbols = ["SPY", "QQQ", "IWM", "SPX", "XSP", "NDX"]
 
     var symbol: String = "SPY"
     private(set) var forecastBySymbol: [String: QuantForecastResponse] = [:]
@@ -178,9 +186,11 @@ extension NewswireAPI {
     private(set) var fetchedAtBySymbol: [String: Date] = [:]
     private(set) var loading = false
     private(set) var failedBySymbol: Set<String> = []
+    private(set) var partialWarningBySymbol: [String: String] = [:]
     @ObservationIgnored private var inFlight: Set<String> = []
 
     var failed: Bool { failedBySymbol.contains(symbol) }
+    var partialWarning: String? { partialWarningBySymbol[symbol] }
 
     var forecast: QuantForecastResponse? { forecastBySymbol[symbol] }
     var status: QuantStatusResponse? { statusBySymbol[symbol] }
@@ -189,18 +199,19 @@ extension NewswireAPI {
 
     private func restoreIfNeeded(symbol sym: String) async {
         guard forecastBySymbol[sym] == nil else { return }
-        let loaded = await Task.detached(priority: .utility) { () -> (QuantForecastResponse, QuantStatusResponse, QuantOptionsResponse, Date)? in
+        let loaded = await Task.detached(priority: .utility) { () -> (QuantForecastResponse?, QuantStatusResponse?, QuantOptionsResponse?, Date?) in
             let decoder = NewswireAPI.decoder()
-            guard let f = DiskCache.load(namespace: "quant", key: "forecast-\(sym)", as: QuantForecastResponse.self, decoder: decoder),
-                  let s = DiskCache.load(namespace: "quant", key: "status-\(sym)", as: QuantStatusResponse.self, decoder: decoder),
-                  let o = DiskCache.load(namespace: "quant", key: "options-\(sym)", as: QuantOptionsResponse.self, decoder: decoder) else { return nil }
-            return (f.value, s.value, o.value, min(f.fetchedAt, min(s.fetchedAt, o.fetchedAt)))
+            let f = DiskCache.load(namespace: "quant", key: "forecast-\(sym)", as: QuantForecastResponse.self, decoder: decoder)
+            let s = DiskCache.load(namespace: "quant", key: "status-\(sym)", as: QuantStatusResponse.self, decoder: decoder)
+            let o = DiskCache.load(namespace: "quant", key: "options-\(sym)", as: QuantOptionsResponse.self, decoder: decoder)
+            let stamps = [f?.fetchedAt, s?.fetchedAt, o?.fetchedAt].compactMap { $0 }
+            return (f?.value, s?.value, o?.value, stamps.min())
         }.value
-        guard let (f, s, o, stamp) = loaded, forecastBySymbol[sym] == nil else { return }
-        forecastBySymbol[sym] = f
-        statusBySymbol[sym] = s
-        optionsBySymbol[sym] = o
-        fetchedAtBySymbol[sym] = stamp
+        guard forecastBySymbol[sym] == nil else { return }
+        if let f = loaded.0 { forecastBySymbol[sym] = f }
+        if let s = loaded.1 { statusBySymbol[sym] = s }
+        if let o = loaded.2 { optionsBySymbol[sym] = o }
+        if let stamp = loaded.3 { fetchedAtBySymbol[sym] = stamp }
     }
 
     func refresh(symbol target: String? = nil, force: Bool = false) async {
@@ -212,33 +223,61 @@ extension NewswireAPI {
         defer { inFlight.remove(sym) }
         loading = true
         defer { loading = false }
-        do {
-            async let fRaw = fetchRaw("v1/quant/forecast", symbol: sym)
-            async let sRaw = fetchRaw("v1/quant/status", symbol: sym)
-            async let oRaw = fetchRaw("v1/quant/options", symbol: sym)
-            let (fd, sd, od) = try await (fRaw, sRaw, oRaw)
-            let (f, s, o) = try await Task.detached(priority: .userInitiated) {
-                let decoder = NewswireAPI.decoder()
-                return (
-                    try decoder.decode(QuantForecastResponse.self, from: fd),
-                    try decoder.decode(QuantStatusResponse.self, from: sd),
-                    try decoder.decode(QuantOptionsResponse.self, from: od)
-                )
-            }.value
-            guard !Task.isCancelled else { return }
-            let now = Date()
+
+        async let fResult: Result<Data, Error> = fetchResult("v1/quant/forecast", symbol: sym)
+        async let sResult: Result<Data, Error> = fetchResult("v1/quant/status", symbol: sym)
+        async let oResult: Result<Data, Error> = fetchResult("v1/quant/options", symbol: sym)
+        let (fr, sr, or) = await (fResult, sResult, oResult)
+        guard !Task.isCancelled else { return }
+
+        let now = Date()
+        var succeeded = 0
+        var missingParts: [String] = []
+
+        if case .success(let fd) = fr,
+           let f = await Task.detached(priority: .userInitiated, operation: { try? NewswireAPI.decoder().decode(QuantForecastResponse.self, from: fd) }).value {
             forecastBySymbol[sym] = f
-            statusBySymbol[sym] = s
-            optionsBySymbol[sym] = o
-            fetchedAtBySymbol[sym] = now
-            failedBySymbol.remove(sym)
             DiskCache.save(namespace: "quant", key: "forecast-\(sym)", payload: fd, at: now)
+            succeeded += 1
+        } else {
+            missingParts.append("forecasts")
+        }
+
+        if case .success(let sd) = sr,
+           let s = await Task.detached(priority: .userInitiated, operation: { try? NewswireAPI.decoder().decode(QuantStatusResponse.self, from: sd) }).value {
+            statusBySymbol[sym] = s
             DiskCache.save(namespace: "quant", key: "status-\(sym)", payload: sd, at: now)
+            succeeded += 1
+        } else {
+            missingParts.append("calibration")
+        }
+
+        if case .success(let od) = or,
+           let o = await Task.detached(priority: .userInitiated, operation: { try? NewswireAPI.decoder().decode(QuantOptionsResponse.self, from: od) }).value {
+            optionsBySymbol[sym] = o
             DiskCache.save(namespace: "quant", key: "options-\(sym)", payload: od, at: now)
-        } catch is CancellationError {
-            return
-        } catch {
+            succeeded += 1
+        } else {
+            missingParts.append("options ledger")
+        }
+
+        if succeeded == 0 {
             failedBySymbol.insert(sym)
+            partialWarningBySymbol[sym] = nil
+        } else {
+            failedBySymbol.remove(sym)
+            fetchedAtBySymbol[sym] = now
+            partialWarningBySymbol[sym] = missingParts.isEmpty
+                ? nil
+                : "Partial refresh: couldn't update \(missingParts.joined(separator: ", ")). Retained sections may be older."
+        }
+    }
+
+    private func fetchResult(_ path: String, symbol: String) async -> Result<Data, Error> {
+        do {
+            return .success(try await fetchRaw(path, symbol: symbol))
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -253,6 +292,7 @@ extension NewswireAPI {
         optionsBySymbol["SPY"] = QuantPreviewData.options
         fetchedAtBySymbol["SPY"] = Date()
         failedBySymbol.removeAll()
+        partialWarningBySymbol.removeAll()
     }
 }
 
@@ -265,6 +305,7 @@ struct QuantForecastView: View {
     var pushed: Bool = false
 
     @State private var store = QuantStore.shared
+    @State private var calibrationHorizon = "1d"
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
 
@@ -290,13 +331,12 @@ struct QuantForecastView: View {
                         horizonsSection(f)
                         optionsDecisionSection(f, status: store.status, ledger: store.options)
                         if let s = store.status {
-                            selfCorrectionSection(s)
-                            shadowModelsSection(s)
                             settledOutcomesSection(s)
+                            diagnosticsSection(f, status: s)
                         }
                     } else if store.failed {
                         Section {
-                            Text("Couldn't load live quant forecasts.")
+                            Text("Couldn't load live return forecasts.")
                                 .foregroundStyle(.secondary)
                             Button("Retry", systemImage: "arrow.clockwise") {
                                 Task { await store.refresh(force: true) }
@@ -306,7 +346,7 @@ struct QuantForecastView: View {
                         Section {
                             HStack(spacing: 10) {
                                 ProgressView()
-                                Text("Loading quant distributions…").foregroundStyle(.secondary)
+                                Text("Loading return distributions…").foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -320,7 +360,7 @@ struct QuantForecastView: View {
                     }
                 }
             }
-            .navigationTitle("Quant Forecasts")
+            .navigationTitle("Return Forecasts")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !pushed {
@@ -363,20 +403,22 @@ struct QuantForecastView: View {
                         Text(f.symbol)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Text(f.spot.map { f.symbol == "SPX" ? String(format: "%.2f", $0) : String(format: "$%.2f", $0) } ?? "—")
+                        let isIndex = ["SPX", "NDX", "XSP"].contains(f.symbol)
+                        Text(f.spot.map { isIndex ? String(format: "%.2f", $0) : String(format: "$%.2f", $0) } ?? "—")
                             .font(.title.weight(.bold))
                             .monospacedDigit()
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 4) {
                         regimeBadge(f.hmm.regime)
-                        Text("Bars: \(f.barFreshness.capitalized) · Calc \(f.asOf.formatted(date: .omitted, time: .shortened))")
+                        let obsText = f.barObservedAt.map { "Bar \($0.formatted(date: .omitted, time: .shortened))" } ?? "Bar time n/a"
+                        Text("\(f.barFreshness.capitalized) · \(obsText)")
                             .font(.caption2)
                             .foregroundStyle(f.barFreshness == "stale" || f.barFreshness == "unavailable" ? .orange : .secondary)
                     }
                 }
 
-                // 3-State Causal HMM probability strip
+                // 3-State Volatility Regime Probability Strip
                 if f.hmm.probs.count == 3 {
                     VStack(alignment: .leading, spacing: 4) {
                         GeometryReader { geo in
@@ -403,26 +445,26 @@ struct QuantForecastView: View {
 
                 HStack(spacing: 12) {
                     metricTile(
-                        title: "HAR-RV-J 1d Vol",
+                        title: "Realized Vol (1d)",
                         value: f.harRvJ.annualizedVol1DPct.map { String(format: "%.1f%%", $0) } ?? "—",
-                        sub: f.harRvJ.jumpRatio.map { String(format: "Jump %.0f%%", $0 * 100) } ?? f.harRvJ.status
+                        sub: f.vix?.level.map { String(format: "VIX %.1f", $0) } ?? f.harRvJ.status
                     )
                     metricTile(
-                        title: "Hawkes News",
+                        title: "News Pressure",
                         value: f.hawkes.directionalFast.map { String(format: "%+.2f", $0) } ?? "—",
                         sub: f.hawkes.volExpansionIntensity.map { String(format: "Vol %+.2f", $0) } ?? f.hawkes.status
                     )
                     metricTile(
-                        title: "1DTE Action",
-                        value: f.options1Dte.selected.structure.uppercased(),
-                        sub: f.circuitBreakers.halted ? "Breaker Halted" : (f.surface.status == "ok" ? "NBBO Live" : "NBBO \(f.surface.status)")
+                        title: "1DTE Stance",
+                        value: f.options1Dte.selected.structure == "SKIP" ? "STAND ASIDE" : f.options1Dte.selected.structure.uppercased(),
+                        sub: f.circuitBreakers.halted ? "Breaker Halted" : (f.surface.observedAt.map { "Opt \($0.formatted(date: .omitted, time: .shortened))" } ?? "Options \(f.surface.status)")
                     )
                 }
 
                 if f.circuitBreakers.halted {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text("Circuit breaker active: \(f.circuitBreakers.reasons.joined(separator: "; "))")
+                        Text("Risk pause active: \(f.circuitBreakers.reasons.joined(separator: "; "))")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -431,7 +473,14 @@ struct QuantForecastView: View {
                 if store.failed {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "wifi.exclamationmark").foregroundStyle(.orange)
-                        Text(store.fetchedAt.map { "Refresh failed · showing cached snapshot fetched \($0.formatted(date: .omitted, time: .shortened))" } ?? "Refresh failed · showing cached snapshot")
+                        Text(store.fetchedAt.map { "Refresh failed · showing cached snapshot from \($0.formatted(date: .omitted, time: .shortened))" } ?? "Refresh failed · showing cached snapshot")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else if let partial = store.partialWarning {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                        Text(partial)
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -464,13 +513,12 @@ struct QuantForecastView: View {
                             statusChip(h.status)
                         }
 
-                        // Visual quantile range bar (90% outer AgACI/CPTC, 60% inner core, median dot, 0% tick)
                         QuantileRangeTrack(lo90: lo90, lo60: lo60, median: med, hi60: hi60, hi90: hi90, scale: scale)
                             .frame(height: 22)
 
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("90% Band").font(.caption2).foregroundStyle(.secondary)
+                                Text("90% Range").font(.caption2).foregroundStyle(.secondary)
                                 Text("\(fmtPct(lo90)) to \(fmtPct(hi90))")
                                     .font(.caption.weight(.semibold))
                                     .monospacedDigit()
@@ -497,7 +545,7 @@ struct QuantForecastView: View {
                             let pLo = spot * exp(lo90)
                             let pMed = spot * exp(med)
                             let pHi = spot * exp(hi90)
-                            let prefix = f.symbol == "SPX" ? "" : "$"
+                            let prefix = ["SPX", "NDX", "XSP"].contains(f.symbol) ? "" : "$"
                             Text("Price 90% range: \(prefix)\(String(format: "%.2f", pLo)) – \(prefix)\(String(format: "%.2f", pHi))  (mid \(prefix)\(String(format: "%.2f", pMed)))")
                                 .font(.caption2)
                                 .monospacedDigit()
@@ -508,9 +556,9 @@ struct QuantForecastView: View {
                 }
             }
         } header: {
-            Text("Calibrated Return Distributions")
+            Text("Expected Return Ranges")
         } footer: {
-            Text("Outer bar = 90% conformal interval (AgACI on 1d, CPTC + τ-DACI on 1w/1m). Inner bar = 60% core (q20–q80). Dot = median (q50).")
+            Text("Outer bar shows the calibrated 90% outcome band, inner bar shows the central 60% range, and the dot marks the median.")
         }
     }
 
@@ -520,7 +568,7 @@ struct QuantForecastView: View {
             let sel = f.options1Dte.selected
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(sel.structure == "SKIP" ? "Abstain (SKIP)" : sel.structure.replacingOccurrences(of: "_", with: " ").capitalized)
+                    Text(sel.structure == "SKIP" ? "Stand aside (no trade)" : sel.structure.replacingOccurrences(of: "_", with: " ").capitalized)
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if let acct = status?.paperAccount {
@@ -568,122 +616,141 @@ struct QuantForecastView: View {
                 }
             }
         } header: {
-            Text("1DTE Options Engine (3:30–3:45 PM ET)")
+            Text("Next-Day Options Window (3:30–3:45 PM ET)")
         }
     }
 
     @ViewBuilder
-    private func selfCorrectionSection(_ s: QuantStatusResponse) -> some View {
-        if let sc = s.selfCorrection["1d"] {
-            Section {
-                if let cov = sc.conformalCoverage {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Conformal Calibration (\(cov.method))")
-                                .font(.subheadline.weight(.medium))
-                            Text("\(cov.updates) settled · \(cov.consecutiveMisses ?? 0) consecutive misses · \(sc.adwinDrifts) ADWIN drifts")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(cov.empiricalHitRate.map { "\(Int(round($0 * 100)))%" } ?? "Warming up")
-                            .font(.subheadline.weight(.bold))
-                            .monospacedDigit()
-                            .foregroundStyle((cov.empiricalHitRate ?? 0.9) >= 0.85 ? .green : .orange)
-                    }
+    private func diagnosticsSection(_ f: QuantForecastResponse, status s: QuantStatusResponse) -> some View {
+        Section {
+            DisclosureGroup("Model & Calibration Diagnostics") {
+                Picker("Horizon", selection: $calibrationHorizon) {
+                    Text("1D").tag("1d")
+                    Text("1W").tag("1w")
+                    Text("1M").tag("1m")
                 }
+                .pickerStyle(.segmented)
+                .padding(.vertical, 4)
 
-                if sc.skipThrottled {
-                    HStack(spacing: 8) {
-                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                        Text("SKIP expert > 50% weight — live risk throttled to zero.")
+                if let sc = s.selfCorrection[calibrationHorizon] {
+                    if let cov = sc.conformalCoverage {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Interval calibration (\(cov.method))")
+                                    .font(.caption.weight(.semibold))
+                                Text("\(cov.updates) settled · \(cov.consecutiveMisses ?? 0) misses in a row · \(sc.adwinDrifts) drift alerts")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(cov.empiricalHitRate.map { "\(Int(round($0 * 100)))%" } ?? "Warming up")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle((cov.empiricalHitRate ?? 0.9) >= 0.85 ? .green : .orange)
+                        }
+                    }
+
+                    if sc.skipThrottled {
+                        Label("Abstain weight above 50% — live sizing paused.", systemImage: "hand.raised.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Normal-Hedge Expert Weights (1d)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    let ordered = sc.expertWeights.sorted { $0.value > $1.value }
-                    ForEach(ordered, id: \.key) { name, weight in
-                        HStack(spacing: 8) {
-                            Text(expertLabel(name))
-                                .font(.caption)
-                                .frame(width: 112, alignment: .leading)
-                                .foregroundStyle(name == "SKIP" ? .orange : .primary)
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(.quaternary)
-                                    Capsule()
-                                        .fill(name == "SKIP" ? Color.orange : Color.wireAccent)
-                                        .frame(width: max(3, geo.size.width * min(1, weight)))
-                                }
-                            }
-                            .frame(height: 6)
-                            Text(String(format: "%.1f%%", weight * 100))
-                                .font(.caption2.weight(.medium))
-                                .monospacedDigit()
-                                .frame(width: 42, alignment: .trailing)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-                .id("selfCorrection")
-            } header: {
-                Text("Live Self-Correction")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func shadowModelsSection(_ s: QuantStatusResponse) -> some View {
-        let active = s.models.filter { $0.status == "shadow" || $0.status == "champion" }
-        if !active.isEmpty {
-            Section {
-                // Deduplicate display by (horizon, family, status) keeping newest
-                let horizonOrder = ["1d": 0, "1w": 1, "1m": 2]
-                let deduped = Dictionary(grouping: active, by: { "\($0.horizon)-\($0.family)-\($0.status)" })
-                    .compactMap { $0.value.first }
-                    .sorted {
-                        let a = horizonOrder[$0.horizon] ?? 9
-                        let b = horizonOrder[$1.horizon] ?? 9
-                        return a != b ? a < b : $0.family < $1.family
-                    }
-                ForEach(deduped) { m in
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(m.horizon.uppercased()) · \(expertLabel(m.family))")
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text(m.status.uppercased())
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(m.status == "champion" ? Color.green.opacity(0.18) : Color.blue.opacity(0.15), in: Capsule())
-                                .foregroundStyle(m.status == "champion" ? .green : .blue)
+                        Text("Ensemble weights (\(calibrationHorizon.uppercased()))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        let ordered = sc.expertWeights.sorted { $0.value > $1.value }
+                        ForEach(ordered, id: \.key) { name, weight in
+                            HStack(spacing: 8) {
+                                Text(expertLabel(name))
+                                    .font(.caption)
+                                    .frame(width: 112, alignment: .leading)
+                                    .foregroundStyle(name == "SKIP" ? .orange : .primary)
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.quaternary)
+                                        Capsule()
+                                            .fill(name == "SKIP" ? Color.orange : Color.wireAccent)
+                                            .frame(width: max(3, geo.size.width * min(1, weight)))
+                                    }
+                                }
+                                .frame(height: 6)
+                                Text(String(format: "%.1f%%", weight * 100))
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .frame(width: 42, alignment: .trailing)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        HStack {
-                            Text(String(format: "E-value %.2f / 20.0", m.eValue))
-                                .font(.caption)
-                                .monospacedDigit()
-                            Spacer()
-                            Text("\(m.eCount) prospective settled")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: min(1.0, max(0.0, m.eValue / 20.0)))
-                            .tint(m.eValue >= 20 ? .green : Color.wireAccent)
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
+                    .id("selfCorrection")
                 }
-            } header: {
-                Text("Shadow Challengers (Sequential E-Value Gate)")
-            } footer: {
-                Text("Colab/M3-trained GBDT challengers run prospectively alongside the live model and promote automatically once E ≥ 20 (α = 0.05).")
+
+                if !s.recentDriftEvents.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Recent regime / error drift events")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(s.recentDriftEvents.prefix(5)) { ev in
+                            HStack {
+                                Text("\(ev.horizon.uppercased()) · \(ev.kind.replacingOccurrences(of: "_", with: " "))")
+                                    .font(.caption)
+                                Spacer()
+                                Text(ev.severity.uppercased())
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(ev.severity == "critical" ? .red : .orange)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+
+                let active = s.models.filter { $0.status == "shadow" || $0.status == "champion" }
+                if !active.isEmpty {
+                    let horizonOrder = ["1d": 0, "1w": 1, "1m": 2]
+                    let deduped = Dictionary(grouping: active, by: { "\($0.horizon)-\($0.family)-\($0.status)" })
+                        .compactMap { $0.value.first }
+                        .sorted {
+                            let a = horizonOrder[$0.horizon] ?? 9
+                            let b = horizonOrder[$1.horizon] ?? 9
+                            return a != b ? a < b : $0.family < $1.family
+                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Champion & shadow challengers")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(deduped) { m in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("\(m.horizon.uppercased()) · \(expertLabel(m.family))")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text(m.status.uppercased())
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(m.status == "champion" ? .green : .blue)
+                                }
+                                HStack {
+                                    Text(String(format: "E-value %.2f / 20.0", m.eValue))
+                                        .font(.caption2.monospacedDigit())
+                                    Spacer()
+                                    Text("\(m.eCount) settled").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                ProgressView(value: min(1.0, max(0.0, m.eValue / 20.0)))
+                                    .tint(m.eValue >= 20 ? .green : Color.wireAccent)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+
+                Text("Computed \(f.asOf.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
             }
+            .font(.subheadline)
+        } header: {
+            Text("Diagnostics")
         }
     }
 
@@ -923,11 +990,13 @@ private enum QuantPreviewData {
         asOf: Date(),
         spot: 739.16,
         barFreshness: "closed",
+        barObservedAt: Date(),
+        vix: .init(level: 16.4, observedAt: Date(), freshness: "ok"),
         circuitBreakers: .init(halted: false, reasons: []),
         hmm: .init(probs: [0.45, 0.54, 0.01], regime: "elevated"),
         harRvJ: .init(status: "ok", sessionsUsed: 32, annualizedVol1DPct: 18.17, jumpRatio: 0.079),
         hawkes: .init(status: "ok", canonicalCount: 280, directionalFast: -0.89, volExpansionIntensity: 0.98),
-        surface: .init(status: "ok", atmIv1d: 0.172, straddleExpectedMovePct: 0.0086),
+        surface: .init(status: "ok", observedAt: Date(), atmIv1d: 0.172, straddleExpectedMovePct: 0.0086),
         horizons: [
             "1d": .init(targetSession: "2026-12-02", status: "ok", quantiles: [-0.0192, -0.014, -0.0087, -0.0038, 0.0001, 0.004, 0.0088, 0.0142, 0.0193], conformal: .init(method: "AgACI", lower: -0.0192, upper: 0.0193, conformalExpansion: 0), expertWeights: nil),
             "1w": .init(targetSession: "2026-12-08", status: "ok", quantiles: [-0.0437, -0.032, -0.0199, -0.0088, 0.0002, 0.009, 0.0202, 0.0325, 0.0440], conformal: .init(method: "CPTC_tauDACI", lower: -0.0493, upper: 0.0496, conformalExpansion: 0.0056), expertWeights: nil),

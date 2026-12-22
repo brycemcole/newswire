@@ -66,6 +66,7 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
     var charts: [ChartRange: MarketChart] = [:]
     var summary: QuoteSummary?
     var error: String?
+    var refreshWarning: String?
     var streaming = false
     private var tick: MarketTick?
     @ObservationIgnored private var chartsFetchedAt: [ChartRange: Date] = [:]
@@ -96,9 +97,14 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
             let chart = try await MarketClient.chart(symbol, range: .day)
             live = tick.flatMap { chart.applying($0) } ?? chart
             error = nil
+            refreshWarning = nil
         } catch is CancellationError {
         } catch {
-            if live == nil { self.error = error.localizedDescription }
+            if live == nil {
+                self.error = error.localizedDescription
+            } else {
+                refreshWarning = "Quote refresh failed — showing last received price."
+            }
         }
     }
 
@@ -139,9 +145,14 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
             let chart = try await MarketClient.chart(symbol, range: range)
             charts[range] = range == .week ? tick.flatMap { chart.applying($0, interval: 900) } ?? chart : chart
             chartsFetchedAt[range] = .now
+            refreshWarning = nil
         } catch is CancellationError {
         } catch {
-            if charts[range] == nil { self.error = error.localizedDescription }
+            if charts[range] == nil {
+                self.error = error.localizedDescription
+            } else {
+                refreshWarning = "Chart refresh failed — showing cached history."
+            }
         }
     }
 
@@ -201,6 +212,7 @@ struct QuoteDetail: View {
     @State private var previewFiling: URL?
     @State private var showingQuestions = false
     @State private var showingAlert = false
+    @State private var showingTrading = false
     @State private var aboutExpanded = false
     @State private var statsExpanded = false
     @State private var page = QuotePage.overview
@@ -251,6 +263,11 @@ struct QuoteDetail: View {
                             .animation(.easeOut(duration: 0.2), value: model.streaming)
                             if let chart = model.chart {
                                 QuoteHeader(chart: chart, live: model.live, range: model.range, scrub: scrub)
+                            }
+                            if let warning = model.refreshWarning {
+                                Label(warning, systemImage: "wifi.exclamationmark")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             }
                         }
                         VStack(spacing: 12) {
@@ -309,6 +326,7 @@ struct QuoteDetail: View {
         .navigationDestination(isPresented: $showingOptions) { OptionChainView(symbol: symbol) }
         .navigationDestination(item: $previewFiling) { FilingReaderView(url: $0) }
         .navigationDestination(isPresented: $showingFilings) { DataScreen(route: DataRoute("sec/financials", ["symbol": symbol])).dockClearance() }
+        .navigationDestination(isPresented: $showingTrading) { TradingDeskView(initialSymbol: symbol).dockClearance() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 let watching = watchlist.contains(symbol)
@@ -466,6 +484,8 @@ struct QuoteDetail: View {
                     actionTile(contract.underlying, systemImage: "arrow.up.forward") { holding = MarketSymbol(id: contract.underlying) }
                         .accessibilityLabel("Open underlying \(contract.underlying)")
                 } else if ["EQUITY", "ETF", "INDEX"].contains(summary?.text("price", "quoteType") ?? model.live?.instrument) {
+                    actionTile("Predict", systemImage: "chart.xyaxis.line") { showingTrading = true }
+                        .accessibilityLabel("Forecast and paper trade \(symbol)")
                     actionTile("Options", systemImage: "list.bullet.rectangle") { showingOptions = true }
                 }
                 if summary?.text("price", "quoteType") == "EQUITY", !symbol.contains(".") {
@@ -1435,11 +1455,9 @@ private struct QuoteHeader: View {
             if let extended {
                 change(extended.price - current, current, label: extended.label)
             }
-            if extended == nil {
-                Text(point == nil ? (live ?? chart).status : (point!.extended ? "Extended hours" : "Regular session"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text(point == nil ? (live ?? chart).status : (point!.extended ? "Extended hours" : "Regular session"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
     }

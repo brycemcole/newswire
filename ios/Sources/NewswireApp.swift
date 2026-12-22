@@ -537,6 +537,7 @@ struct FeedView: View {
                 .navigationDestination(for: MarketSymbol.self) { QuoteDetail(symbol: $0.id).id($0.id).dockClearance() }
                 .navigationDestination(for: MarketOutlookRoute.self) { _ in MarketOutlookDetail().dockClearance() }
                 .navigationDestination(for: ProactiveAgentRoute.self) { _ in ProactiveAgentView().dockClearance() }
+                .navigationDestination(for: TradingDeskRoute.self) { TradingDeskView(initialSymbol: $0.symbol).dockClearance() }
                 .navigationDestination(for: DataRoute.self) { route in
                     Group {
                         if DataScreen.designedPaths.contains(route.path) {
@@ -558,18 +559,26 @@ struct FeedView: View {
                         QuantForecastView(pushed: true).dockClearance()
                     }
                 }
-                .navigationTitle(Date.now.formatted(.dateTime.month(.abbreviated).day()))
+                .navigationTitle(homeClock.formatted(.dateTime.month(.abbreviated).day()))
                 .navigationSubtitle(subtitle)
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
+                        Button { store.path.append(TradingDeskRoute()) } label: {
+                            Image(systemName: "chart.xyaxis.line").frame(width: 32, height: 32).contentShape(.rect)
+                        }
+                        .accessibilityLabel("Predictions and paper trading desk")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button { store.path.append(FeedDestination.quant) } label: {
                             Image(systemName: "waveform.path.ecg").frame(width: 32, height: 32).contentShape(.rect)
                         }
-                        .accessibilityLabel("Quant forecasts")
+                        .accessibilityLabel("Return forecasts")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
+                            Button { store.path.append(TradingDeskRoute()) } label: { Label("Predictions & Paper Desk", systemImage: "chart.xyaxis.line") }
+                            Button { store.path.append(FeedDestination.quant) } label: { Label("Return Forecasts", systemImage: "waveform.path.ecg") }
                             Button { store.path.append(MarketOutlookRoute()) } label: { Label("Market Outlook", systemImage: "chart.line.uptrend.xyaxis") }
                             Button { store.path.append(ProactiveAgentRoute()) } label: { Label("Proactive Agent", systemImage: "shield.lefthalf.filled") }
                             Divider()
@@ -1174,17 +1183,11 @@ struct StoryDetail: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        if canReload {
-                            Button {
-                                rerender = true
-                                attempt += 1
-                            } label: { Label("Reload Article", systemImage: "arrow.clockwise") }
-                            .disabled(loading)
-                        }
                         Button {
                             rerender = true
                             attempt += 1
-                        } label: { Label("Load Article in Newswire", systemImage: "arrow.clockwise") }
+                        } label: { Label(canReload ? "Reload Article" : "Load Article in Newswire", systemImage: "arrow.clockwise") }
+                        .disabled(loading)
                     } label: {
                         Image(systemName: loading && rerender ? "arrow.clockwise" : "ellipsis")
                             .symbolEffect(.rotate, options: .repeating, isActive: loading && rerender)
@@ -1811,7 +1814,7 @@ struct SettingsView: View {
                         } label: { SettingsLabel("Server", "network", .gray) }
                     }
                 } footer: {
-                    Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 30 seconds while foregrounded.")
+                    Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 60 seconds while foregrounded.")
                 }
             }
             .listStyle(.insetGrouped)
@@ -1978,7 +1981,7 @@ private struct ConnectionSettingsView: View {
                     .autocorrectionDisabled()
             }
             Section {
-                Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 30 seconds while foregrounded.")
+                Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 60 seconds while foregrounded.")
             }.font(.footnote).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red) }
         }

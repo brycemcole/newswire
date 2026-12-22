@@ -8,7 +8,7 @@ nonisolated struct PaperTrade: Codable, Identifiable, Hashable, Sendable {
     let price: Double
     let amount: Double
 
-    var shares: Double { amount / price }
+    var shares: Double { price > 0 ? amount / price : 0 }
     func value(at price: Double) -> Double { shares * price }
 }
 
