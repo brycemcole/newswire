@@ -16,6 +16,8 @@ import {
   type IngestDailyBarInput,
   type PlaceOrderInput,
 } from './engine';
+import { getTradingRisk } from './risk';
+import { getNewsEventStudy } from './event-study';
 
 export function isTradingWriterRoute(path: string, method: string): boolean {
   if (!path.startsWith('/v1/trading/')) return false;
@@ -35,6 +37,20 @@ export async function handleTradingRoute(
   if (path === '/v1/trading/portfolio') {
     if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
     return Response.json(await getTradingPortfolio(db));
+  }
+
+  if (path === '/v1/trading/risk') {
+    if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    return Response.json(await getTradingRisk(db));
+  }
+
+  if (path === '/v1/trading/event-study') {
+    if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const rawSym = url.searchParams.get('symbol');
+    const symbol = rawSym && rawSym.trim() ? cleanTradingSymbol(rawSym) : null;
+    const rawDays = Number(url.searchParams.get('days'));
+    const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.floor(rawDays) : 120;
+    return Response.json(await getNewsEventStudy(db, { symbol, days }));
   }
 
   if (path === '/v1/trading/predict') {

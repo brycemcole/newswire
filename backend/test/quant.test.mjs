@@ -152,6 +152,43 @@ test('HAR-RV-J separates diffusive variance from discrete jumps and enforces bit
   assert.equal(empty.predVol1d, null);
 });
 
+test('HAR-RV-J captures close-to-open overnight gap variance in rv and jump and computes close-to-close dailyLogReturn', () => {
+  const sessions = [];
+  let cursor = '2026-10-01';
+  for (let i = 0; i < 24; i++) {
+    const nxt = addTradingSessions(cursor, 1);
+    sessions.push(nxt.date);
+    cursor = nxt.date;
+  }
+  // Build flat intraday bars across 24 sessions, then inject a clean -4% overnight gap at the final session open
+  const flatBars = generateSynthetic5mBars(sessions, 500, 0.0002, false);
+  const gapDay = sessions[23];
+  const prevDay = sessions[22];
+  let prevClose = 0;
+  for (const b of flatBars) {
+    if (new Date(b.validToMs).toISOString().slice(0, 10) === prevDay) prevClose = b.close;
+  }
+  assert.ok(prevClose > 0);
+  const gappedBars = flatBars.map((b) => {
+    if (new Date(b.validToMs).toISOString().slice(0, 10) === gapDay) {
+      return { ...b, open: b.open * 0.96, high: b.high * 0.96, low: b.low * 0.96, close: b.close * 0.96 };
+    }
+    return b;
+  });
+  const lastEnd = gappedBars[gappedBars.length - 1].validToMs;
+  const harFlat = computeHarRvJ(flatBars, lastEnd + 5_000);
+  const harGap = computeHarRvJ(gappedBars, lastEnd + 5_000);
+  assert.equal(harGap.status, 'ok');
+  const flatLast = harFlat.dailySeries.at(-1);
+  const gapLast = harGap.dailySeries.at(-1);
+  // Overnight gap adds ln(0.96)^2 (~0.00166) to rv and jump while continuous bv stays close to flat
+  assert.ok(gapLast.rv > flatLast.rv + 0.0014, `Expected overnight gap in rv: flat=${flatLast.rv} gap=${gapLast.rv}`);
+  assert.ok(gapLast.jump > flatLast.jump + 0.0014, `Expected overnight gap in jump: flat=${flatLast.jump} gap=${gapLast.jump}`);
+  assert.ok(Math.abs(gapLast.bv - flatLast.bv) < 1e-6, `Expected continuous bv unaffected by overnight gap`);
+  const expectedLogRet = Math.log(gappedBars.at(-1).close / prevClose);
+  assert.ok(Math.abs(gapLast.dailyLogReturn - expectedLogRet) < 1e-6, `Expected close-to-close dailyLogReturn=${expectedLogRet}, got ${gapLast.dailyLogReturn}`);
+});
+
 test('Causal 3-State Gaussian HMM is strictly forward-filtered (zero future leakage)', () => {
   const params = defaultCausalHMMParams();
   const baseSeq = Array.from({ length: 20 }, () => [-9.8, 0.05, 0.004]);
