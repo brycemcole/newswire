@@ -592,6 +592,7 @@ async function inspectTicker(symbol, period = state.tickerPeriod || '1mo') {
 
   const filterActive = state.ticker === sym;
   const filterBtn = `<button type="button" data-inspector-action="filter-ticker" data-filter-symbol="${escape(sym)}">${filterActive ? `Showing ${escape(sym)} wire (clear)` : `Filter wire by ${escape(sym)}`}</button>`;
+  const predictBtn = `<button type="button" data-inspector-action="predict-ticker" data-predict-symbol="${escape(sym)}">Predict &amp; trade →</button>`;
   const related = Array.isArray(storiesRes?.stories) ? storiesRes.stories : [];
   const relatedHtml = related.length
     ? related.map((st) => `<button type="button" class="related-story" data-open-story="${escape(st.id)}"><strong>${escape(wireTitle(st))}</strong><small>${escape(shortSource(st.source))} · ${escape(formatDate(st.published_at))} ${escape(formatTime(st.published_at))} ${escape(tzSuffix())}</small></button>`).join('')
@@ -607,7 +608,7 @@ async function inspectTicker(symbol, period = state.tickerPeriod || '1mo') {
     ? `<div class="ticker-price-row"><span class="ticker-price">${escape(qRow.value)}</span>${chg !== null ? `<span class="ticker-change ${chg >= 0 ? 'up' : 'down'}">${chg > 0 ? '+' : ''}${chg.toFixed(2)}%</span>` : ''}</div><p class="ticker-provenance ${stale ? 'stale' : ''}">${escape(formatProvenance(qRow.detail || (qRow.date ? `Observed ${qRow.date}` : 'Source timestamp unavailable')))}</p>`
     : `<p class="ticker-provenance stale">Live quote unavailable for ${escape(sym)}.</p>`;
 
-  $('#detail').innerHTML = `${topBar}<div class="ticker-panel"><div class="ticker-hero"><h2>${escape(sym)}</h2></div><p class="ticker-name">${escape(qRow?.label || histRes?.title || sym)}</p>${priceHtml}<div class="report-actions">${filterBtn}</div>${periodTabs}${chartBlock}<div class="ticker-section-title">Wire headlines (${related.length})</div>${relatedHtml}</div>`;
+  $('#detail').innerHTML = `${topBar}<div class="ticker-panel"><div class="ticker-hero"><h2>${escape(sym)}</h2></div><p class="ticker-name">${escape(qRow?.label || histRes?.title || sym)}</p>${priceHtml}<div class="report-actions">${filterBtn}${predictBtn}</div>${periodTabs}${chartBlock}<div class="ticker-section-title">Wire headlines (${related.length})</div>${relatedHtml}</div>`;
 }
 
 $('#detail').onclick = (event) => {
@@ -631,6 +632,11 @@ $('#detail').onclick = (event) => {
   if (!action) return;
   if (action === 'close') { closeDetail(); return; }
   if (action === 'back-story' && state.returnStoryId) { detail(state.returnStoryId); return; }
+  if (action === 'predict-ticker') {
+    const sym = actionEl.dataset.predictSymbol || '';
+    if (sym && window.NewswireTerminal?.openPredictFor) window.NewswireTerminal.openPredictFor(sym);
+    return;
+  }
   if (action === 'filter-ticker') {
     const sym = actionEl.dataset.filterSymbol || '';
     state.ticker = state.ticker === sym ? '' : sym;
@@ -696,6 +702,7 @@ $('#connection-form').onsubmit = (event) => {
   $('#connect').textContent = 'Change token';
   filterChanged();
   refreshMarketStrip();
+  window.NewswireTerminal?.onConnect?.();
 };
 
 function selectCategoryTab(category, isSavedTab = false) {
@@ -765,6 +772,7 @@ $('#clock').onclick = () => {
   renderMarketStrip();
   render();
   if (state.inspectorMode === 'story' && state.selected) detail(state.selected);
+  window.NewswireTerminal?.onTzChange?.();
 };
 
 function revealSelection() { document.querySelector(`#stories [data-id="${CSS.escape(state.selected || '')}"]`)?.scrollIntoView({ block: 'nearest' }); }
@@ -772,6 +780,7 @@ function revealSelection() { document.querySelector(`#stories [data-id="${CSS.es
 document.addEventListener('keydown', (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) || $('#settings').open) return;
+  if (window.NewswireTerminal && window.NewswireTerminal.mode() !== 'wire') return;
   if (event.key === '/') { event.preventDefault(); $('#search').focus(); return; }
   if (event.key === 'Escape') { if ($('#detail').classList.contains('open')) closeDetail(); return; }
   if (event.key === 's' && state.selected) {
@@ -823,3 +832,38 @@ tick();
 setInterval(tick, 1000);
 updateSavedBadge();
 notice('Enter your access token to load the private feed.');
+
+window.NewswireApp = {
+  state,
+  apiFetch,
+  async apiPost(path, body, signal = AbortSignal.timeout(30000)) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${state.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body ?? {}),
+      cache: 'no-store',
+      signal,
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(payload?.error?.message || `Request failed (${response.status}).`);
+    }
+    return payload;
+  },
+  escape,
+  formatTime,
+  formatDate,
+  tzSuffix,
+  inspectTicker,
+  openStory(id) {
+    if (!id) return false;
+    const found = state.stories.find((x) => x.id === id) || state.saved.find((x) => x.id === id);
+    if (!found) return false;
+    detail(id);
+    return true;
+  },
+  openConnect() { $('#settings').showModal(); },
+};

@@ -166,9 +166,41 @@ await fpage.click('#clock');
 assert.match(await fpage.locator('#clock').innerText(),/ET$/);
 await fpage.click('#clock');
 assert.match(await fpage.locator('#clock').innerText(),/Local$/);
+
+// Switch to Pulse & Rotation workspace -> verify score, factor bars, and unreacted rotation cards
+await fpage.click('#mode-tabs [data-mode="pulse"]');
+await fpage.waitForSelector('#pulse-panel .factor-row');
+assert.match(await fpage.locator('#pulse-panel').innerText(),/62\/100/);
+assert.ok(await fpage.locator('#pulse-panel .rot-card.unreacted').count()>=2);
+await fpage.screenshot({path:out+'/newswire-'+name+'-pulse.png'});
+
+// Switch to Predictions & Quant -> verify signal table, 6-factor detail, Quant strip, and Walk-Forward Backtester SVG
+await fpage.click('#mode-tabs [data-mode="predict"]');
+await fpage.waitForSelector('#predict-panel .signal-table tbody tr');
+assert.ok(await fpage.locator('#predict-panel .signal-table tbody tr').count()>=5);
+assert.match(await fpage.locator('#predict-panel .detail-card').innerText(),/NVDA/);
+assert.ok(await fpage.locator('#predict-panel .quant-card').count()===3);
+await fpage.click('#backtest-form button[type="submit"]');
+await fpage.waitForSelector('#backtest-section .equity-svg');
+assert.match(await fpage.locator('#backtest-section').innerText(),/13\.84%/);
+await fpage.screenshot({path:out+'/newswire-'+name+'-predict.png',fullPage:name==='desktop'});
+
+// Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position & close it
+await fpage.locator('.detail-card [data-prefill-trade]').click();
+await fpage.waitForSelector('#paper-panel .order-ticket');
+await fpage.fill('#ord-symbol','AMD');
+await fpage.fill('#ord-amount','4000');
+await fpage.click('#paper-order-form button[type="submit"]');
+await fpage.waitForSelector('#paper-panel .desk-feedback.ok');
+assert.match(await fpage.locator('#paper-panel .desk-feedback.ok').innerText(),/Filled BUY/i);
+assert.match(await fpage.locator('#paper-panel').innerText(),/AMD/);
+await fpage.screenshot({path:out+'/newswire-'+name+'-paper.png',fullPage:name==='desktop'});
+await fpage.locator('[data-close-position="AMD"]').click();
+await fpage.waitForFunction(()=>!document.querySelector('[data-close-position="AMD"]'));
+
 assert.deepEqual(ferrors,[]);
 await fpage.close();
-console.log('PASS '+name+' features: market strip, safe HTML, extractor, ticker chart, saved list, timezone');
+console.log('PASS '+name+' features: market strip, safe HTML, extractor, ticker chart, saved list, timezone, pulse, predict+backtest, paper desk');
 }
 }finally{await browser?.close();server.kill();}
 })().catch(e=>{console.error(e);process.exit(1)});
