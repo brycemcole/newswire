@@ -650,20 +650,30 @@
 
       const sc1d = qs?.self_correction?.['1d'];
       const hitRate = sc1d?.conformal_coverage?.empirical_hit_rate;
+      const xa = qf.cross_asset || null;
+      const slope = xa?.vix3m?.term_slope;
+      const slopeLabel = typeof slope === 'number' && Number.isFinite(slope)
+        ? `${fmtPct(slope * 100, 1)} (${slope > 0 ? 'backwardation' : 'contango'})`
+        : null;
+      const tnxChg = xa?.tnx?.chg_5d;
+      const hygRet = xa?.hyg?.ret_5d_log;
       inner = `<div class="quant-meta-row">
           <span>Spot <strong>${qf.spot != null ? fmtUsd(qf.spot) : 'Unavailable'}</strong></span>
           <span>Regime <strong class="regime-tag ${escape(regime)}">${escape(regimeLabel)}</strong></span>
           <span>Bar observed <strong>${escape(fmtStamp(qf.bar_observed_at))}</strong> (${escape(qf.bar_freshness || 'unknown')})</span>
           ${qf.vix?.level != null ? `<span>VIX <strong>${qf.vix.level.toFixed(2)}</strong> (${escape(qf.vix.freshness || 'ok')})</span>` : ''}
+          ${slopeLabel ? `<span>VIX/VIX3M <strong class="${slope > 0 ? 'down' : 'up'}">${escape(slopeLabel)}</strong></span>` : ''}
         </div>
         <div class="quant-grid">${horizons}</div>
         <details class="diagnostics-drawer">
-          <summary>Model &amp; options diagnostics</summary>
+          <summary>Model, cross-asset &amp; options diagnostics</summary>
           <div class="diag-grid">
             <div><span>1d annualized vol</span><strong>${qf.har_rv_j?.annualized_vol_1d_pct != null ? `${qf.har_rv_j.annualized_vol_1d_pct.toFixed(1)}%` : 'Unavailable'}</strong></div>
             <div><span>Options surface</span><strong>${escape(qf.surface?.status || 'unavailable')}${qf.surface?.straddle_expected_move_pct != null ? ` · ±${qf.surface.straddle_expected_move_pct.toFixed(2)}%` : ''}</strong></div>
             <div><span>1DTE structure</span><strong>${escape(qf.options_1dte?.selected?.structure || 'SKIP')}</strong></div>
             <div><span>90% interval coverage</span><strong>${typeof hitRate === 'number' ? `${(hitRate * 100).toFixed(0)}%` : 'Warming up'}</strong></div>
+            <div><span>10Y yield (TNX 5d)</span><strong>${typeof tnxChg === 'number' && Number.isFinite(tnxChg) ? `${xa.tnx.level?.toFixed(2)}% (${tnxChg >= 0 ? '+' : ''}${tnxChg.toFixed(2)})` : 'Unavailable'}</strong></div>
+            <div><span>Credit (HYG 5d)</span><strong>${typeof hygRet === 'number' && Number.isFinite(hygRet) ? fmtPct((Math.exp(hygRet) - 1) * 100) : 'Unavailable'}</strong></div>
           </div>
           ${qf.options_1dte?.selected?.veto_reasons?.length ? `<p class="muted">Veto notes: ${escape(qf.options_1dte.selected.veto_reasons.join(' · '))}</p>` : ''}
         </details>`;
@@ -862,16 +872,15 @@
       };
       const res = await app.apiPost('/v1/trading/orders', payload);
       const ord = res.order;
+      desk.orderBusy = false;
       desk.orderFeedback = {
         ok: true,
         message: `Filled ${ord.side.toUpperCase()} ${ord.filled_shares} ${ord.symbol} @ ${fmtUsd(ord.fill_price)} (slippage ${fmtUsd(ord.slippage_usd)})${ord.realized_pnl_usd != null ? ` · Realized ${fmtSignedUsd(ord.realized_pnl_usd)}` : ''}.`,
       };
       await loadPortfolio();
     } catch (err) {
-      desk.orderFeedback = { ok: false, message: err.message || 'Order rejected' };
-      renderPaper();
-    } finally {
       desk.orderBusy = false;
+      desk.orderFeedback = { ok: false, message: err.message || 'Order rejected' };
       renderPaper();
     }
   }
@@ -1020,6 +1029,17 @@
             </div>
             <button type="submit" class="primary full-btn" ${desk.orderBusy ? 'disabled' : ''}>${desk.orderBusy ? 'Submitting…' : `Submit paper ${desk.orderSide}`}</button>
           </form>
+          <details class="diagnostics-drawer risk-settings-drawer">
+            <summary>Risk guardrails &amp; slippage</summary>
+            <form id="desk-settings-form">
+              <div class="risk-settings-grid">
+                <label>Max pos %<input id="set-max-pos" type="number" min="1" max="50" step="1" value="${Math.round(acc.max_position_pct * 100)}"></label>
+                <label>Max gross %<input id="set-max-gross" type="number" min="10" max="150" step="5" value="${Math.round(acc.max_gross_exposure * 100)}"></label>
+                <label>Slip bps<input id="set-slip-bps" type="number" min="0" max="100" step="1" value="${Math.round(acc.slippage_bps)}"></label>
+              </div>
+              <button type="submit" class="full-btn" ${desk.deskBusy ? 'disabled' : ''}>Save guardrails</button>
+            </form>
+          </details>
         </div>
       </div>`;
   }
@@ -1195,6 +1215,21 @@
       desk.orderStop = $('#ord-stop')?.value || '';
       desk.orderTarget = $('#ord-target')?.value || '';
       submitOrder();
+    } else if (event.target?.id === 'desk-settings-form') {
+      event.preventDefault();
+      const maxPos = Number($('#set-max-pos')?.value);
+      const maxGross = Number($('#set-max-gross')?.value);
+      const slipBps = Number($('#set-slip-bps')?.value);
+      if (!(maxPos >= 1 && maxPos <= 50) || !(maxGross >= 10 && maxGross <= 150) || !(slipBps >= 0 && slipBps <= 100)) {
+        desk.orderFeedback = { ok: false, message: 'Enter valid limits (pos 1–50%, gross 10–150%, slip 0–100 bps).' };
+        renderPaper();
+        return;
+      }
+      runDeskAction('/v1/trading/settings', {
+        max_position_pct: maxPos / 100,
+        max_gross_exposure: maxGross / 100,
+        slippage_bps: slipBps,
+      }, (r) => `Guardrails updated: max pos ${Math.round(r.account.max_position_pct * 100)}% · gross ${Math.round(r.account.max_gross_exposure * 100)}% · slip ${r.account.slippage_bps} bps.`);
     }
   });
 

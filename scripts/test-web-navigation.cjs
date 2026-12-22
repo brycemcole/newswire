@@ -192,12 +192,17 @@ await fpage.waitForSelector('#bt-basket');
 await fpage.click('#backtest-form button[type="submit"]');
 await fpage.waitForFunction(()=>/16\.42%/.test(document.querySelector('#backtest-section')?.innerText||''));
 assert.match(await fpage.locator('#backtest-section').innerText(),/Per-symbol portfolio attribution/i);
+assert.match(await fpage.locator('#predict-panel').innerText(),/contango/i);
 await fpage.screenshot({path:out+'/newswire-'+name+'-predict.png',fullPage:true});
 
-// Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position, Portfolio Risk VaR/correlation warning & close it
+// Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position, Portfolio Risk VaR/correlation warning, risk guardrails editor & close it
 await fpage.locator('.detail-card [data-prefill-trade]').click();
 await fpage.waitForSelector('#paper-panel .order-ticket');
 await fpage.waitForSelector('#risk-section .kpi-val');
+await fpage.locator('.risk-settings-drawer summary').click();
+await fpage.fill('#set-max-pos','15');
+await fpage.click('#desk-settings-form button[type="submit"]');
+await fpage.waitForFunction(()=>/max pos 15%/i.test(document.querySelector('#paper-panel')?.innerText||''));
 await fpage.fill('#ord-symbol','AMD');
 await fpage.fill('#ord-amount','4000');
 await fpage.click('#paper-order-form button[type="submit"]');

@@ -328,6 +328,12 @@ const server = createServer(async (request, response) => {
         bar_freshness: 'ok',
         bar_observed_at: barObs,
         vix: { level: 15.42, observed_at: barObs, freshness: 'ok' },
+        cross_asset: {
+          vix: { level: 15.42, chg_1d_log: -0.041, chg_5d_log: -0.068, observed_at: barObs, freshness: 'ok' },
+          vix3m: { level: 18.65, term_slope: -0.1732, observed_at: barObs, freshness: 'ok' },
+          tnx: { level: 4.38, chg_5d: -0.07, observed_at: barObs, freshness: 'ok' },
+          hyg: { level: 79.42, ret_5d_log: 0.0085, observed_at: barObs, freshness: 'ok' },
+        },
         hmm: { probs: [0.74, 0.21, 0.05], regime: 'calm' },
         har_rv_j: { status: 'ok', sessions_used: 62, annualized_vol_1d_pct: 12.8, jump_ratio: 0.08 },
         surface: { status: 'ok', atm_iv_1d: 0.135, straddle_expected_move_pct: 0.68 },
@@ -656,6 +662,15 @@ const server = createServer(async (request, response) => {
       const body = await readJsonBody(request);
       if (body.auto_trade_enabled !== undefined) paperState.account.auto_trade_enabled = Boolean(body.auto_trade_enabled);
       if (body.halted !== undefined) paperState.account.halted = Boolean(body.halted);
+      if (typeof body.max_position_pct === 'number' && Number.isFinite(body.max_position_pct)) {
+        paperState.account.max_position_pct = Math.max(0.01, Math.min(0.50, body.max_position_pct));
+      }
+      if (typeof body.max_gross_exposure === 'number' && Number.isFinite(body.max_gross_exposure)) {
+        paperState.account.max_gross_exposure = Math.max(0.10, Math.min(1.50, body.max_gross_exposure));
+      }
+      if (typeof body.slippage_bps === 'number' && Number.isFinite(body.slippage_bps)) {
+        paperState.account.slippage_bps = Math.max(0, Math.min(100, body.slippage_bps));
+      }
       response.end(JSON.stringify({ account: paperState.account }));
       return;
     }

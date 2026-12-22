@@ -124,6 +124,16 @@ async function main() {
     const exp = sig.expectedReturnPct != null ? `${sig.expectedReturnPct >= 0 ? '+' : ''}${sig.expectedReturnPct}%` : 'n/a';
     console.log(`  ${sig.symbol.padEnd(6)} ${sig.action.padEnd(5)} P(up)=${pUp.padEnd(6)} exp=${exp.padEnd(7)} status=${sig.dataStatus}`);
   }
+
+  try {
+    const risk = await api('/v1/trading/risk', writerToken);
+    const var95 = risk.metrics?.var_95_1d_usd != null ? `$${risk.metrics.var_95_1d_usd}` : 'n/a';
+    const beta = risk.metrics?.portfolio_beta_spy != null ? risk.metrics.portfolio_beta_spy.toFixed(2) : 'n/a';
+    console.log(`[trading-daemon] risk status=${risk.status} VaR95(1d)=${var95} SPY_beta=${beta} warnings=${risk.warnings?.length ?? 0}`);
+    for (const w of risk.warnings ?? []) console.log(`  ! ${w}`);
+  } catch (err) {
+    console.warn(`[trading-daemon] risk summary unavailable: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 main().catch((err) => {
