@@ -9,14 +9,73 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <header><a class="brand" href="/">N<span>W</span><b>NEWSWIRE</b></a><time id="clock"></time><button id="connect">Connect</button></header>
+  <header>
+    <a class="brand" href="/">N<span>W</span><b>NEWSWIRE</b></a>
+    <div id="session-pill" class="session-pill" hidden></div>
+    <button id="clock" type="button" title="Switch time zone (UTC / ET / Local)"></button>
+    <button id="connect" type="button">Connect</button>
+  </header>
+  <section id="market-strip" class="market-strip" aria-label="Market overview" hidden>
+    <div id="market-quotes" class="market-quotes"></div>
+    <div id="market-meta" class="market-meta"></div>
+  </section>
   <main>
-    <section class="heading"><h1>Latest news</h1><div class="status" role="status" hidden><span id="status"></span><small id="updated" hidden></small></div></section>
-    <nav aria-label="News categories" id="categories"><button class="selected" data-category="">All news</button><button data-category="markets">Markets</button><button data-category="technology">Technology</button><button data-category="economy">Economy</button><button data-category="politics">Politics</button><button data-category="world">World</button><button data-category="science">Science</button></nav>
-    <section class="tools"><label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search headlines and sources" aria-label="Search stories"><kbd>/</kbd></label><select id="priority" aria-label="Priority"><option value="">All priorities</option><option value="breaking">Breaking</option><option value="urgent">Urgent</option></select><button id="refresh"><span aria-hidden="true">↻</span> Refresh</button></section>
-    <div class="workspace"><section class="feed" aria-label="News feed"><div class="table-head"><span>UTC</span><span>Headline</span><span>Newest first</span></div><button id="new-stories" hidden></button><div id="notice" role="status"></div><div id="stories"></div><button id="load-more" hidden>Load earlier stories</button></section><aside id="detail"><div class="inspector-empty"><p>Select a headline to read the story.</p></div></aside></div>
+    <section class="heading">
+      <div class="heading-left">
+        <h1 id="page-title">Latest news</h1>
+        <div id="active-filters" class="active-filters" hidden></div>
+      </div>
+      <div class="status" role="status" hidden>
+        <span id="status"></span>
+        <small id="updated" hidden></small>
+      </div>
+    </section>
+    <nav aria-label="News categories" id="categories">
+      <button type="button" class="selected" data-category="">All news</button>
+      <button type="button" data-category="markets">Markets</button>
+      <button type="button" data-category="technology">Technology</button>
+      <button type="button" data-category="economy">Economy</button>
+      <button type="button" data-category="politics">Politics</button>
+      <button type="button" data-category="world">World</button>
+      <button type="button" data-category="science">Science</button>
+      <button type="button" data-saved="1" id="saved-tab">Saved <span id="saved-count" hidden></span></button>
+    </nav>
+    <section class="tools">
+      <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search headlines, tickers, and sources" aria-label="Search stories"><kbd>/</kbd></label>
+      <select id="priority" aria-label="Priority">
+        <option value="">All priorities</option>
+        <option value="breaking">Breaking</option>
+        <option value="urgent">Urgent</option>
+      </select>
+      <button id="refresh" type="button"><span aria-hidden="true">↻</span> Refresh</button>
+    </section>
+    <div class="workspace">
+      <section class="feed" aria-label="News feed">
+        <div class="table-head"><span id="tz-head">UTC</span><span>Headline</span><span>Newest first</span></div>
+        <button id="new-stories" type="button" hidden></button>
+        <div id="notice" role="status"></div>
+        <div id="stories"></div>
+        <button id="load-more" type="button" hidden>Load earlier stories</button>
+      </section>
+      <aside id="detail" aria-label="Story and quote inspector">
+        <div class="inspector-empty"><p>Select a headline to read the story, or click any ticker for live quotes and price history.</p></div>
+      </aside>
+    </div>
   </main>
-  <footer><span id="count" hidden></span><span class="shortcuts"><kbd>J</kbd> / <kbd>K</kbd> Move · <kbd>Enter</kbd> Open · <kbd>Esc</kbd> Close</span></footer>
-  <dialog id="settings"><form id="connection-form"><h2>Connect to Newswire</h2><label>Access token<input id="token" type="password" autocomplete="off" required placeholder="Paste access token"></label><p class="hint">Reloading this tab clears the token.</p><div class="dialog-actions"><button type="button" id="cancel">Cancel</button><button class="primary" type="submit">Connect</button></div></form></dialog>
+  <footer>
+    <span id="count" hidden></span>
+    <span class="shortcuts"><kbd>J</kbd> / <kbd>K</kbd> Move · <kbd>Enter</kbd> Open · <kbd>S</kbd> Save · <kbd>Esc</kbd> Close · <kbd>/</kbd> Search</span>
+  </footer>
+  <dialog id="settings">
+    <form id="connection-form">
+      <h2>Connect to Newswire</h2>
+      <label>Access token<input id="token" type="password" autocomplete="off" required placeholder="Paste access token"></label>
+      <p class="hint">Reloading this tab clears the token.</p>
+      <div class="dialog-actions">
+        <button type="button" id="cancel">Cancel</button>
+        <button class="primary" type="submit">Connect</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

@@ -112,5 +112,63 @@ assert.equal(await page.locator('#new-stories').isHidden(),true);
 await page.screenshot({path:out+'/newswire-poll-filter-recovery.png'});
 await page.close();
 console.log('PASS polling: badge clears, stories survive an outage, retry reconnects, and stale polls cannot override a filter change');
+
+// New terminal features: market strip, safe HTML without XSS, article extractor, ticker inspector, saved stories, timezone toggle
+for(const [name,viewport] of [['desktop',{width:1280,height:800}],['phone',{width:390,height:844}]]){
+const fpage=await browser.newPage({viewport});
+const ferrors=[];fpage.on('pageerror',e=>ferrors.push(e.message));
+await fpage.goto(origin);
+await fpage.click('#connect');await fpage.fill('#token','preview-only');await fpage.click('button[type=submit]');
+await fpage.waitForSelector('#market-strip:not([hidden]) .quote-chip');
+assert.ok(await fpage.locator('#market-quotes .quote-chip').count()>=5,'market strip should show quotes');
+
+// Open rich HTML story (preview-0) and verify safe markup rendered + script tag stripped (zero XSS)
+await fpage.locator('.story[data-id="preview-0"]').click();
+await fpage.waitForSelector('.report .body strong');
+assert.equal(await fpage.evaluate(()=>window.__xss),undefined,'script tags must never execute');
+assert.equal(await fpage.locator('.report .body li').count(),2);
+assert.equal(await fpage.locator('.report .body blockquote').count(),1);
+
+// Extract full article via /v1/extract
+await fpage.click('[data-inspector-action="extract"]');
+await fpage.waitForSelector('.extracted-meta');
+assert.match(await fpage.locator('.report').innerText(),/First extracted paragraph/i);
+
+// Save story and verify Saved badge + Saved tab
+await fpage.click('[data-inspector-action="save"]');
+assert.equal(await fpage.locator('#saved-count').innerText(),'1');
+await fpage.screenshot({path:out+'/newswire-'+name+'-story.png'});
+
+// Inspect ticker from story badge -> SVG chart + period switch + wire filter
+await fpage.locator('.report-tickers [data-ticker="NVDA"]').click();
+await fpage.waitForSelector('.chart-svg');
+assert.match(await fpage.locator('.ticker-panel').innerText(),/NVIDIA Corporation/i);
+await fpage.click('[data-ticker-period="3mo"]');
+await fpage.waitForSelector('[data-ticker-period="3mo"].selected');
+await fpage.screenshot({path:out+'/newswire-'+name+'-ticker.png'});
+
+// Filter wire by ticker from inspector, then clear filter
+await fpage.click('[data-inspector-action="filter-ticker"]');
+await fpage.waitForSelector('#active-filters .filter-chip');
+assert.match(await fpage.locator('#active-filters .filter-chip').innerText(),/NVDA/);
+await fpage.click('[data-clear-ticker]');
+await fpage.waitForFunction(()=>document.querySelector('#active-filters').hidden);
+
+// Switch to Saved tab and verify saved story appears
+await fpage.click('#saved-tab');
+assert.equal(await fpage.locator('.story').count(),1);
+if(name==='desktop') await fpage.screenshot({path:out+'/newswire-desktop-saved.png'});
+
+// Timezone toggle UTC -> ET -> Local
+const initialClock=await fpage.locator('#clock').innerText();
+assert.match(initialClock,/UTC$/);
+await fpage.click('#clock');
+assert.match(await fpage.locator('#clock').innerText(),/ET$/);
+await fpage.click('#clock');
+assert.match(await fpage.locator('#clock').innerText(),/Local$/);
+assert.deepEqual(ferrors,[]);
+await fpage.close();
+console.log('PASS '+name+' features: market strip, safe HTML, extractor, ticker chart, saved list, timezone');
+}
 }finally{await browser?.close();server.kill();}
 })().catch(e=>{console.error(e);process.exit(1)});
