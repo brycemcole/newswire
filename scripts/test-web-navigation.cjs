@@ -178,7 +178,7 @@ await fpage.click('#event-study-section [data-es-symbol="NVDA"]');
 await fpage.waitForFunction(()=>/12 matched events/i.test(document.querySelector('#event-study-section')?.innerText||''));
 await fpage.screenshot({path:out+'/newswire-'+name+'-pulse.png',fullPage:true});
 
-// Switch to Predictions & Quant -> verify signal table, 6-factor detail, Quant strip, and Walk-Forward Backtester SVG
+// Switch to Predictions & Quant -> verify signal table, 6-factor detail, Quant strip, and Single + Basket Walk-Forward Backtester SVG
 await fpage.click('#mode-tabs [data-mode="predict"]');
 await fpage.waitForSelector('#predict-panel .signal-table tbody tr');
 assert.ok(await fpage.locator('#predict-panel .signal-table tbody tr').count()>=5);
@@ -187,7 +187,12 @@ assert.ok(await fpage.locator('#predict-panel .quant-card').count()===3);
 await fpage.click('#backtest-form button[type="submit"]');
 await fpage.waitForSelector('#backtest-section .equity-svg');
 assert.match(await fpage.locator('#backtest-section').innerText(),/13\.84%/);
-await fpage.screenshot({path:out+'/newswire-'+name+'-predict.png',fullPage:name==='desktop'});
+await fpage.click('#backtest-section [data-bt-mode="basket"]');
+await fpage.waitForSelector('#bt-basket');
+await fpage.click('#backtest-form button[type="submit"]');
+await fpage.waitForFunction(()=>/16\.42%/.test(document.querySelector('#backtest-section')?.innerText||''));
+assert.match(await fpage.locator('#backtest-section').innerText(),/Per-symbol portfolio attribution/i);
+await fpage.screenshot({path:out+'/newswire-'+name+'-predict.png',fullPage:true});
 
 // Prefill Paper Trading order from NVDA prediction, submit a buy order for AMD, verify position, Portfolio Risk VaR/correlation warning & close it
 await fpage.locator('.detail-card [data-prefill-trade]').click();

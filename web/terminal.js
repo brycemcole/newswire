@@ -32,7 +32,9 @@
     quantStatus: null,
     quantError: null,
     // Walk-Forward Backtester
+    btMode: 'single',
     btSymbol: 'NVDA',
+    btBasket: 'NVDA,AAPL,MSFT,AMD,TSLA',
     btHorizon: '5d',
     btSlippage: 5,
     btAllowShort: true,
@@ -464,18 +466,35 @@
 
   async function runBacktest() {
     if (!app.state.token || desk.btLoading) return;
-    const sym = String(desk.btSymbol || 'SPY').trim().toUpperCase();
-    if (!sym) return;
     desk.btLoading = true;
     desk.btError = null;
     renderPredict();
     try {
-      desk.btResult = await app.apiPost('/v1/trading/backtest', {
-        symbol: sym,
-        horizon: desk.btHorizon,
-        slippage_bps: Number(desk.btSlippage) || 5,
-        allow_short: desk.btAllowShort,
-      }, AbortSignal.timeout(25000));
+      if (desk.btMode === 'basket') {
+        const syms = String(desk.btBasket || '').split(/[,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+        if (!syms.length) throw new Error('Enter at least one ticker symbol for basket backtest');
+        desk.btResult = {
+          mode: 'basket',
+          ...(await app.apiPost('/v1/trading/portfolio-backtest', {
+            symbols: syms,
+            horizon: desk.btHorizon,
+            slippage_bps: Number(desk.btSlippage) || 5,
+            allow_short: desk.btAllowShort,
+          }, AbortSignal.timeout(30000))),
+        };
+      } else {
+        const sym = String(desk.btSymbol || 'SPY').trim().toUpperCase();
+        if (!sym) throw new Error('Enter a symbol to backtest');
+        desk.btResult = {
+          mode: 'single',
+          ...(await app.apiPost('/v1/trading/backtest', {
+            symbol: sym,
+            horizon: desk.btHorizon,
+            slippage_bps: Number(desk.btSlippage) || 5,
+            allow_short: desk.btAllowShort,
+          }, AbortSignal.timeout(25000))),
+        };
+      }
     } catch (err) {
       desk.btError = err.message || 'Backtest failed';
     } finally {
@@ -533,6 +552,7 @@
 
   function renderBacktestSection() {
     const bt = desk.btResult;
+    const isBasketRes = bt && (bt.mode === 'basket' || Array.isArray(bt.symbolAttribution));
     let body = '<p class="muted">Run a strictly causal walk-forward simulation (signals at session close, execution at next-session open with explicit slippage and online factor weight updates).</p>';
     if (desk.btLoading) {
       body = '<p class="muted">Running causal walk-forward backtest…</p>';
@@ -540,30 +560,58 @@
       body = `<p class="error-text">${escape(desk.btError)}</p>`;
     } else if (bt) {
       const trades = Array.isArray(bt.trades) ? bt.trades.slice(-10).reverse() : [];
-      const brierNote = bt.predictionStats?.brierScore != null && bt.predictionStats?.alwaysUpBrierScore != null
-        ? `${bt.predictionStats.brierScore.toFixed(4)} vs ${bt.predictionStats.alwaysUpBrierScore.toFixed(4)}`
-        : '—';
+      const benchPct = isBasketRes ? bt.equalWeightBenchmarkPct : bt.buyAndHoldReturnPct;
+      const benchLabel = isBasketRes ? 'Equal-wt basket' : 'Buy & hold';
+      const stratTag = isBasketRes
+        ? `Portfolio (${(bt.symbols || []).length} stocks · ${bt.horizon})`
+        : `Strategy (${bt.symbol} ${bt.horizon})`;
+      const fourthSub = isBasketRes
+        ? `PF ${bt.profitFactor != null ? bt.profitFactor.toFixed(2) : '—'} · Avg exp ${bt.avgGrossExposurePct != null ? `${bt.avgGrossExposurePct.toFixed(0)}%` : '—'}`
+        : `PF ${bt.profitFactor != null ? bt.profitFactor.toFixed(2) : '—'} · Brier ${bt.predictionStats?.brierScore != null && bt.predictionStats?.alwaysUpBrierScore != null ? `${bt.predictionStats.brierScore.toFixed(4)} vs ${bt.predictionStats.alwaysUpBrierScore.toFixed(4)}` : '—'}`;
+      const attrTable = isBasketRes && Array.isArray(bt.symbolAttribution) && bt.symbolAttribution.length
+        ? `<div class="sub-head">Per-symbol portfolio attribution${bt.excludedSymbols?.length ? ` · excluded ${escape(bt.excludedSymbols.join(', '))}` : ''}</div>
+          <div class="table-wrap" style="margin-bottom:12px"><table class="data-table">
+            <thead><tr><th>Symbol</th><th>N</th><th>Win</th><th>Avg</th><th>P&amp;L</th><th>B&amp;H</th></tr></thead>
+            <tbody>${bt.symbolAttribution.map((a) => `<tr>
+              <td><strong>${escape(a.symbol)}</strong></td>
+              <td>${a.trades}</td>
+              <td>${a.winRatePct != null ? `${a.winRatePct.toFixed(0)}%` : '—'}</td>
+              <td class="${clsSign(a.avgReturnPct)}">${a.avgReturnPct != null ? fmtPct(a.avgReturnPct, 1) : '—'}</td>
+              <td class="${clsSign(a.totalPnlUsd)}">${fmtSignedUsd(a.totalPnlUsd)}</td>
+              <td class="${clsSign(a.buyAndHoldPct)}">${fmtPct(a.buyAndHoldPct, 1)}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>`
+        : '';
+
       body = `<div class="kpi-strip compact">
           <div class="kpi"><span class="kpi-label">Strategy return</span><strong class="kpi-val ${clsSign(bt.totalReturnPct)}">${fmtPct(bt.totalReturnPct)}</strong><small>${fmtUsd(bt.finalEquityUsd)}</small></div>
-          <div class="kpi"><span class="kpi-label">Buy &amp; hold</span><strong class="kpi-val ${clsSign(bt.buyAndHoldReturnPct)}">${fmtPct(bt.buyAndHoldReturnPct)}</strong><small>Excess ${fmtPct(bt.excessReturnPct)}</small></div>
+          <div class="kpi"><span class="kpi-label">${benchLabel}</span><strong class="kpi-val ${clsSign(benchPct)}">${fmtPct(benchPct)}</strong><small>Excess ${fmtPct(bt.excessReturnPct)}</small></div>
           <div class="kpi"><span class="kpi-label">Sharpe / Sortino</span><strong class="kpi-val">${bt.sharpeRatio.toFixed(2)} / ${bt.sortinoRatio.toFixed(2)}</strong><small>Max DD ${fmtPct(bt.maxDrawdownPct)}</small></div>
-          <div class="kpi"><span class="kpi-label">Trades / Win rate</span><strong class="kpi-val">${bt.totalTrades} · ${bt.winRatePct != null ? `${bt.winRatePct.toFixed(0)}%` : '—'}</strong><small>PF ${bt.profitFactor != null ? bt.profitFactor.toFixed(2) : '—'} · Brier ${brierNote}</small></div>
+          <div class="kpi"><span class="kpi-label">Trades / Win rate</span><strong class="kpi-val">${bt.totalTrades} · ${bt.winRatePct != null ? `${bt.winRatePct.toFixed(0)}%` : '—'}</strong><small>${fourthSub}</small></div>
         </div>
         <div class="chart-box bt-chart">
           <div class="chart-header">
-            <span class="legend-group"><span class="legend-item"><i class="legend-dot amber"></i>Strategy (${escape(bt.symbol)} ${escape(bt.horizon)})</span><span class="legend-item"><i class="legend-dot blue"></i>Buy &amp; Hold</span></span>
+            <span class="legend-group"><span class="legend-item"><i class="legend-dot amber"></i>${escape(stratTag)}</span><span class="legend-item"><i class="legend-dot blue"></i>${benchLabel}</span></span>
             <span>${escape(bt.startDate)} → ${escape(bt.endDate)} (${bt.sessionsEvaluated} sessions)</span>
           </div>
           ${dualCurveSvg(bt.equityCurve)}
         </div>
-        ${trades.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Entry</th><th>Exit</th><th>Side</th><th>Entry px</th><th>Exit px</th><th>Reason</th><th>P&amp;L</th></tr></thead><tbody>${trades.map((tr) => `<tr><td>${escape(tr.entryDate)}</td><td>${escape(tr.exitDate)}</td><td><span class="action-badge ${tr.side === 'long' ? 'buy' : 'short'}">${escape(tr.side)}</span></td><td>${fmtUsd(tr.entryPrice)}</td><td>${fmtUsd(tr.exitPrice)}</td><td>${escape(String(tr.exitReason).replace(/_/g, ' '))}</td><td class="${clsSign(tr.pnlUsd)}">${fmtSignedUsd(tr.pnlUsd)} (${fmtPct(tr.returnPct, 1)})</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+        ${attrTable}
+        ${trades.length ? `<div class="table-wrap"><table class="data-table"><thead><tr>${isBasketRes ? '<th>Symbol</th>' : ''}<th>Entry</th><th>Exit</th><th>Side</th><th>Entry px</th><th>Exit px</th><th>Reason</th><th>P&amp;L</th></tr></thead><tbody>${trades.map((tr) => `<tr>${isBasketRes ? `<td><strong>${escape(tr.symbol || '')}</strong></td>` : ''}<td>${escape(tr.entryDate)}</td><td>${escape(tr.exitDate)}</td><td><span class="action-badge ${tr.side === 'long' ? 'buy' : 'short'}">${escape(tr.side)}</span></td><td>${fmtUsd(tr.entryPrice)}</td><td>${fmtUsd(tr.exitPrice)}</td><td>${escape(String(tr.exitReason).replace(/_/g, ' '))}</td><td class="${clsSign(tr.pnlUsd)}">${fmtSignedUsd(tr.pnlUsd)} (${fmtPct(tr.returnPct, 1)})</td></tr>`).join('')}</tbody></table></div>` : ''}`;
     }
+
+    const modePills = `<div class="pill-group" role="group" aria-label="Backtest scope">
+      <button type="button" class="pill-btn ${desk.btMode === 'single' ? 'selected' : ''}" data-bt-mode="single">Single</button>
+      <button type="button" class="pill-btn ${desk.btMode === 'basket' ? 'selected' : ''}" data-bt-mode="basket">Basket</button>
+    </div>`;
 
     return `<div class="desk-section" id="backtest-section">
       <div class="section-header-row">
-        <div class="sub-head">Walk-forward backtester</div>
+        <div class="desk-controls"><div class="sub-head">Walk-forward backtester</div>${modePills}</div>
         <form id="backtest-form" class="inline-form">
-          <input id="bt-symbol" type="text" value="${escape(desk.btSymbol)}" maxlength="10" aria-label="Backtest symbol" placeholder="Symbol">
+          ${desk.btMode === 'basket'
+            ? `<input id="bt-basket" class="basket-input" type="text" value="${escape(desk.btBasket)}" maxlength="80" aria-label="Basket symbols" placeholder="NVDA,AAPL,MSFT,AMD">`
+            : `<input id="bt-symbol" type="text" value="${escape(desk.btSymbol)}" maxlength="10" aria-label="Backtest symbol" placeholder="Symbol">`}
           <select id="bt-horizon" aria-label="Backtest horizon">
             ${['1d', '5d', '20d'].map((h) => `<option value="${h}" ${desk.btHorizon === h ? 'selected' : ''}>${h}</option>`).join('')}
           </select>
@@ -1066,8 +1114,16 @@
       return;
     }
 
+    const btModeBtn = event.target.closest('[data-bt-mode]');
+    if (btModeBtn) {
+      desk.btMode = btModeBtn.dataset.btMode === 'basket' ? 'basket' : 'single';
+      renderPredict();
+      return;
+    }
+
     const runBtSym = event.target.closest('[data-run-bt-symbol]');
     if (runBtSym) {
+      desk.btMode = 'single';
       desk.btSymbol = runBtSym.dataset.runBtSymbol;
       desk.btHorizon = desk.horizon;
       runBacktest();
@@ -1104,6 +1160,7 @@
     const id = event.target?.id;
     if (id === 'custom-symbol-input') desk.customSymbol = event.target.value;
     else if (id === 'bt-symbol') desk.btSymbol = event.target.value;
+    else if (id === 'bt-basket') desk.btBasket = event.target.value;
     else if (id === 'bt-slippage') desk.btSlippage = event.target.value;
     else if (id === 'ord-symbol') desk.orderSymbol = event.target.value;
     else if (id === 'ord-amount') desk.orderAmount = event.target.value;
@@ -1124,7 +1181,8 @@
       predictCustomSymbol($('#custom-symbol-input')?.value);
     } else if (event.target?.id === 'backtest-form') {
       event.preventDefault();
-      desk.btSymbol = ($('#bt-symbol')?.value || 'SPY').trim().toUpperCase();
+      if (desk.btMode === 'basket') desk.btBasket = ($('#bt-basket')?.value || desk.btBasket).trim().toUpperCase();
+      else desk.btSymbol = ($('#bt-symbol')?.value || 'SPY').trim().toUpperCase();
       desk.btHorizon = $('#bt-horizon')?.value || '5d';
       desk.btSlippage = Number($('#bt-slippage')?.value ?? 5);
       desk.btAllowShort = Boolean($('#bt-short')?.checked);

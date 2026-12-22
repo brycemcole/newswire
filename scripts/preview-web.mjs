@@ -401,6 +401,53 @@ const server = createServer(async (request, response) => {
       }));
       return;
     }
+    if (url.pathname === '/v1/trading/portfolio-backtest' && request.method === 'POST') {
+      const body = await readJsonBody(request);
+      const syms = Array.isArray(body.symbols) && body.symbols.length ? body.symbols.map((s) => String(s).toUpperCase()) : ['NVDA', 'AAPL', 'MSFT', 'AMD', 'TSLA'];
+      const h = body.horizon || '5d';
+      const curve = Array.from({ length: 45 }, (_, i) => {
+        const date = new Date(Date.now() - (44 - i) * 86400000).toISOString().slice(0, 10);
+        const eq = Math.round((100000 + i * 365 + Math.sin(i * 0.42) * 1180) * 100) / 100;
+        const bh = Math.round((100000 + i * 240 + Math.cos(i * 0.35) * 1550) * 100) / 100;
+        return { date, equity: eq, benchmarkEquity: bh, drawdownPct: Math.min(0, Math.round(Math.sin(i * 0.48) * 1.9 * 100) / 100), openPositions: 2 + (i % 3) };
+      });
+      response.end(JSON.stringify({
+        symbols: syms,
+        excludedSymbols: [],
+        horizon: h,
+        startDate: curve[0].date,
+        endDate: curve[curve.length - 1].date,
+        sessionsEvaluated: curve.length,
+        initialCapitalUsd: 100000,
+        finalEquityUsd: curve[curve.length - 1].equity,
+        totalReturnPct: 16.42,
+        equalWeightBenchmarkPct: 10.58,
+        excessReturnPct: 5.84,
+        cagrPct: 28.4,
+        sharpeRatio: 2.08,
+        sortinoRatio: 2.76,
+        maxDrawdownPct: -3.24,
+        avgGrossExposurePct: 54.6,
+        totalTrades: 26,
+        winRatePct: 65.4,
+        profitFactor: 2.18,
+        avgTradeReturnPct: 1.62,
+        symbolAttribution: syms.map((s, idx) => ({
+          symbol: s,
+          trades: 4 + (idx % 4),
+          winRatePct: 58 + idx * 4,
+          totalPnlUsd: Math.round((4800 - idx * 920) * 100) / 100,
+          avgReturnPct: Math.round((2.4 - idx * 0.45) * 100) / 100,
+          buyAndHoldPct: Math.round((14.2 - idx * 2.1) * 100) / 100,
+        })),
+        equityCurve: curve,
+        trades: [
+          { symbol: syms[0], entryDate: curve[10].date, exitDate: curve[15].date, side: 'long', shares: 92, entryPrice: 131.2, exitPrice: 138.6, exitReason: 'take_profit', pnlUsd: 680.8, returnPct: 5.64, probUpAtEntry: 0.68 },
+          { symbol: syms[1] || syms[0], entryDate: curve[24].date, exitDate: curve[29].date, side: 'short', shares: 38, entryPrice: 349.0, exitPrice: 336.5, exitReason: 'horizon_exit', pnlUsd: 475.0, returnPct: 3.58, probUpAtEntry: 0.35 },
+        ],
+      }));
+      return;
+    }
     if (url.pathname === '/v1/trading/portfolio') {
       response.end(JSON.stringify(buildPortfolioPayload()));
       return;
