@@ -429,10 +429,16 @@ struct PortfolioOverview: View {
         }
         if CommandLine.arguments.contains("-portfolioPreview") {
             for range in PortfolioPerformance.ranges {
-                let points = (0..<60).map { index in
-                    PerformancePoint(id: index, date: Date.now.addingTimeInterval(Double(index - 59) * (range == .day ? 300 : 86400)), value: snapshot.totalValue - 650 + Double(index) * 11 + sin(Double(index) * 0.4) * 160)
+                let step: TimeInterval = range == .day ? 300 : 86400
+                let baseValue: Double = snapshot.totalValue - 650
+                let points: [PerformancePoint] = (0..<60).map { index in
+                    let offset = Double(index)
+                    let date = Date.now.addingTimeInterval(Double(index - 59) * step)
+                    let wave = sin(offset * 0.4) * 160
+                    let value = baseValue + offset * 11 + wave
+                    return PerformancePoint(id: index, date: date, value: value)
                 }
-                performance.preview(range, series: PerformanceSeries(points: points, baseline: snapshot.totalValue - 650))
+                performance.preview(range, series: PerformanceSeries(points: points, baseline: baseValue))
             }
             return
         }

@@ -266,6 +266,10 @@ extension NewswireAPI {
     }
 }
 
+private func signedUsd(_ value: Double) -> String {
+    "\(value >= 0 ? "+" : "-")\(Money.text(abs(value)))"
+}
+
 // MARK: - Store
 
 @Observable final class TradingDeskStore {
@@ -442,7 +446,7 @@ extension NewswireAPI {
                 "v1/trading/positions/\(symbol.uppercased())/close",
                 ["reason": "Closed from iOS Paper Desk"]
             )
-            let pnlText = res.order.realizedPnlUsd.map { String(format: " (%@$%.2f)", $0 >= 0 ? "+" : "", $0) } ?? ""
+            let pnlText = res.order.realizedPnlUsd.map { " (\(signedUsd($0)))" } ?? ""
             noticeMessage = "Closed \(res.order.symbol) @ \(Money.text(res.order.fillPrice))\(pnlText)"
             errorMessage = nil
             await refreshPortfolio()
@@ -948,8 +952,8 @@ struct TradingDeskView: View {
                     }
                     HStack(spacing: 12) {
                         metricColumn("Cash", Money.text(p.summary.cashUsd), .primary)
-                        metricColumn("Unrealized", String(format: "%@$%.2f", p.summary.unrealizedPnlUsd >= 0 ? "+" : "", p.summary.unrealizedPnlUsd), p.summary.unrealizedPnlUsd >= 0 ? .green : .red)
-                        metricColumn("Realized", String(format: "%@$%.2f", p.summary.realizedPnlUsd >= 0 ? "+" : "", p.summary.realizedPnlUsd), p.summary.realizedPnlUsd >= 0 ? .green : .red)
+                        metricColumn("Unrealized", signedUsd(p.summary.unrealizedPnlUsd), p.summary.unrealizedPnlUsd >= 0 ? .green : .red)
+                        metricColumn("Realized", signedUsd(p.summary.realizedPnlUsd), p.summary.realizedPnlUsd >= 0 ? .green : .red)
                     }
 
                     if p.equityCurve.count >= 2 {
@@ -1029,7 +1033,7 @@ struct TradingDeskView: View {
                             }
                             Spacer()
                             VStack(alignment: .trailing, spacing: 2) {
-                                Text(String(format: "%@$%.2f", pos.unrealizedPnlUsd >= 0 ? "+" : "", pos.unrealizedPnlUsd))
+                                Text(signedUsd(pos.unrealizedPnlUsd))
                                     .font(.subheadline.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(pos.unrealizedPnlUsd >= 0 ? .green : .red)
                                 Text(String(format: "%@%.2f%%", pos.unrealizedPnlPct >= 0 ? "+" : "", pos.unrealizedPnlPct))
@@ -1081,7 +1085,7 @@ struct TradingDeskView: View {
                                         .font(.caption.monospacedDigit())
                                 }
                                 if let pnl = ord.realizedPnlUsd {
-                                    Text(String(format: "%@$%.2f", pnl >= 0 ? "+" : "", pnl))
+                                    Text(signedUsd(pnl))
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(pnl >= 0 ? .green : .red)
                                 }
