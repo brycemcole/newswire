@@ -12,7 +12,7 @@ import { notify } from '../monitor/apns.mjs';
 const origin = process.env.NEWSWIRE_QUANT_URL ?? process.env.NEWSWIRE_URL ?? 'http://127.0.0.1:8787';
 const USER_AGENT = 'Mozilla/5.0 (compatible; Newswire/1.0)';
 const SYMBOLS = (process.env.QUANT_SYMBOLS ?? 'SPY,QQQ,IWM,SPX').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-const YAHOO_ALIAS = { SPX: '^GSPC', NDX: '^NDX', XSP: '^XSP', VIX: '^VIX' };
+const YAHOO_ALIAS = { SPX: '^GSPC', NDX: '^NDX', XSP: '^XSP', VIX: '^VIX', VIX3M: '^VIX3M', TNX: '^TNX' };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function loadEnvFile(filePath) {
@@ -311,12 +311,15 @@ export async function runQuantDaemonOnce(options = {}) {
     await sleep(350);
   }
 
-  // Also ingest ^VIX 5-minute bars (mapped as symbol VIX) for cross-asset volatility regime conditioning
-  try {
-    const vixBars = await fetchYahooBars5m('VIX', backfill ? 45 : 5);
-    allBars.push(...vixBars);
-  } catch (err) {
-    fetchErrors.push(`yahoo_bars_VIX: ${err.message}`);
+  // Also ingest cross-asset macro/vol 5-minute bars (VIX, VIX3M term structure, 10Y yield TNX, HYG credit)
+  for (const crossSym of ['VIX', 'VIX3M', 'TNX', 'HYG']) {
+    try {
+      const cBars = await fetchYahooBars5m(crossSym, backfill ? 45 : 10);
+      allBars.push(...cBars);
+    } catch (err) {
+      fetchErrors.push(`yahoo_bars_${crossSym}: ${err.message}`);
+    }
+    await sleep(200);
   }
 
   // Deduplicate by (symbol, valid_from) keeping the newest valid observation across providers

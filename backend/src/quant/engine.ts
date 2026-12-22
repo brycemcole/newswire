@@ -95,7 +95,16 @@ export interface QuantRuntimeState {
 }
 
 const SUPPORTED_SYMBOLS = new Set<string>(['SPY', 'QQQ', 'IWM', 'SPX', 'XSP', 'NDX']);
-const BAR_INGEST_SYMBOLS = new Set<string>([...SUPPORTED_SYMBOLS, 'VIX']);
+const CROSS_ASSET_SYMBOLS = ['VIX', 'VIX3M', 'TNX', 'HYG'] as const;
+const BAR_INGEST_SYMBOLS = new Set<string>([...SUPPORTED_SYMBOLS, ...CROSS_ASSET_SYMBOLS]);
+const INGEST_SYMBOL_ALIASES: Record<string, string> = {
+  '^VIX': 'VIX',
+  '^VIX3M': 'VIX3M',
+  '^TNX': 'TNX',
+  '^GSPC': 'SPX',
+  '^NDX': 'NDX',
+  '^XSP': 'XSP',
+};
 const STARTING_PAPER_EQUITY = 100_000;
 
 function makeId(prefix: string, parts: string[]): string {
@@ -143,7 +152,7 @@ export async function ingestBars5m(db: DB, bars: IngestBarInput[], now = Date.no
 
   for (const b of bars) {
     const rawSym = String(b.symbol ?? '').trim().toUpperCase();
-    const sym = rawSym === '^VIX' ? 'VIX' : rawSym;
+    const sym = INGEST_SYMBOL_ALIASES[rawSym] ?? rawSym;
     const vf = Date.parse(b.valid_from);
     const vt = Date.parse(b.valid_to);
     const fa = Date.parse(b.fetched_at);
@@ -468,9 +477,11 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
   const todaySession = sessionFor(today);
   const marketOpen = Boolean(todaySession && now >= todaySession.open && now < todaySession.close);
 
-  // 1. Load bitemporal 5m bars (last ~110 calendar days for >=60 trading sessions for HMM refitting) + latest fresh VIX bar
+  // 1. Load bitemporal 5m bars (last ~110 calendar days for >=60 trading sessions for HMM refitting)
+  //    plus cross-asset macro/volatility bars (VIX, VIX3M, TNX, HYG) strictly <= nowIso
   const barsSinceIso = new Date(now - 110 * 86_400_000).toISOString();
-  const [barRows, vixRow] = await Promise.all([
+  const crossSinceIso = new Date(now - 21 * 86_400_000).toISOString();
+  const [barRows, crossRows] = await Promise.all([
     db.prepare(
       `SELECT open,high,low,close,volume,source,valid_from,valid_to,system_valid_from
        FROM quant_bars_5m
@@ -479,19 +490,54 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
        ORDER BY valid_from ASC`,
     ).bind(symbol, barsSinceIso, nowIso, nowIso).all<any>(),
     db.prepare(
-      `SELECT close, valid_to
+      `SELECT symbol, close, valid_to
        FROM quant_bars_5m
-       WHERE symbol='VIX' AND valid_to <= ? AND system_valid_from <= ?
+       WHERE symbol IN ('VIX','VIX3M','TNX','HYG') AND valid_to >= ? AND valid_to <= ? AND system_valid_from <= ?
          AND (system_valid_to IS NULL OR system_valid_to > ?)
-       ORDER BY valid_to DESC LIMIT 1`,
-    ).bind(nowIso, nowIso, nowIso).first<{ close: number; valid_to: string }>().catch(() => null),
+       ORDER BY valid_to ASC`,
+    ).bind(crossSinceIso, nowIso, nowIso, nowIso).all<any>().catch(() => ({ results: [] })),
   ]);
 
-  const vixObservedMs = vixRow ? Date.parse(vixRow.valid_to) : NaN;
-  const vixFreshness = vixRow ? observationFreshness(vixObservedMs, now, 10 * 60_000) : 'unavailable';
-  const vixLevel = vixRow && (vixFreshness === 'ok' || vixFreshness === 'closed') && Number.isFinite(Number(vixRow.close)) && Number(vixRow.close) > 0
-    ? Number(vixRow.close)
+  // Summarize each cross-asset series by NY session close with strict freshness validation
+  const summarizeCrossAsset = (sym: string) => {
+    const rows = (crossRows.results ?? []).filter((r: any) => r.symbol === sym && Number.isFinite(Number(r.close)) && Number(r.close) > 0);
+    if (!rows.length) {
+      return { level: null as number | null, observedAt: null as string | null, freshness: 'unavailable' as ReturnType<typeof observationFreshness>, chg1dLog: null as number | null, chg5dLog: null as number | null, chg5dDiff: null as number | null };
+    }
+    const latest = rows[rows.length - 1];
+    const latestMs = Date.parse(String(latest.valid_to));
+    const freshness = observationFreshness(latestMs, now, 10 * 60_000);
+    const usable = freshness === 'ok' || freshness === 'closed';
+    const level = usable ? Number(latest.close) : null;
+    const byDay = new Map<string, number>();
+    for (const r of rows) {
+      const ms = Date.parse(String(r.valid_to));
+      if (Number.isFinite(ms)) byDay.set(nyDate(ms), Number(r.close));
+    }
+    const closes = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([, c]) => c);
+    const n = closes.length;
+    const chg1dLog = usable && n >= 2 ? Math.log(closes[n - 1] / closes[n - 2]) : null;
+    const chg5dLog = usable && n >= 6 ? Math.log(closes[n - 1] / closes[n - 6]) : null;
+    const chg5dDiff = usable && n >= 6 ? closes[n - 1] - closes[n - 6] : null;
+    return { level, observedAt: String(latest.valid_to), freshness, chg1dLog, chg5dLog, chg5dDiff };
+  };
+
+  const vixInfo = summarizeCrossAsset('VIX');
+  const vix3mInfo = summarizeCrossAsset('VIX3M');
+  const tnxInfo = summarizeCrossAsset('TNX');
+  const hygInfo = summarizeCrossAsset('HYG');
+
+  const vixLevel = vixInfo.level;
+  const vixFreshness = vixInfo.freshness;
+  const vixTermSlope = vixInfo.level !== null && vix3mInfo.level !== null && vix3mInfo.level > 0
+    ? Math.round((vixInfo.level / vix3mInfo.level - 1) * 10000) / 10000
     : null;
+  const crossAsset = {
+    vix: { level: vixInfo.level, chg_1d_log: vixInfo.chg1dLog, chg_5d_log: vixInfo.chg5dLog, observed_at: vixInfo.observedAt, freshness: vixInfo.freshness },
+    vix3m: { level: vix3mInfo.level, term_slope: vixTermSlope, observed_at: vix3mInfo.observedAt, freshness: vix3mInfo.freshness },
+    tnx: { level: tnxInfo.level, chg_5d: tnxInfo.chg5dDiff, observed_at: tnxInfo.observedAt, freshness: tnxInfo.freshness },
+    hyg: { level: hygInfo.level, ret_5d_log: hygInfo.chg5dLog, observed_at: hygInfo.observedAt, freshness: hygInfo.freshness },
+  };
 
   const bars: Bar5m[] = (barRows.results ?? []).map(r => ({
     open: Number(r.open),
@@ -703,14 +749,22 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
       momentum5d,
       momentum21d,
       vixLevel,
+      vixChg1d: vixInfo.chg1dLog,
+      vixChg5d: vixInfo.chg5dLog,
+      vixTermSlope,
+      tnxChg5d: tnxInfo.chg5dDiff,
+      hygRet5d: hygInfo.chg5dLog,
       tsfmPrior: options.tsfmPrior ?? null,
       artifacts,
     }, state.hedge.weights);
 
     let conformal: ConformalInterval | null = null;
     if (forecast.quantiles) {
+      const volScale = Number.isFinite(forecast.features.vol_anchor) && forecast.features.vol_anchor > 1e-4
+        ? forecast.features.vol_anchor
+        : forecast.predictedVol;
       conformal = horizon === '1d'
-        ? agACIPredictInterval(state.agaci ?? createAgACIState(0.10), forecast.quantiles)
+        ? agACIPredictInterval(state.agaci ?? createAgACIState(0.10), forecast.quantiles, volScale)
         : cptcPredictInterval(state.cptc ?? createCPTCState(horizon, 0.10), forecast.quantiles, hmmResult.latest, state.stepIndex);
     }
 
@@ -825,9 +879,10 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
     bar_observed_at: latestBar ? new Date(latestBar.validToMs).toISOString() : null,
     vix: {
       level: vixLevel,
-      observed_at: vixRow?.valid_to ?? null,
+      observed_at: vixInfo.observedAt,
       freshness: vixFreshness,
     },
+    cross_asset: crossAsset,
     data_quality: dq,
     circuit_breakers: cb,
     hmm: { probs: hmmResult.latest, regime: hmmResult.latestRegime, mean_state_durations: hmmResult.meanStateDurations },
@@ -925,8 +980,12 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
     // Update Layer 1 (AgACI or CPTC+tau-DACI), Layer 2 (Normal-Hedge), Layer 3 (ADWIN + throttled attribution)
     const state = await loadState(db, symbol, horizon);
     const hmmInfo = JSON.parse(row.hmm_probs_json) as { probs: [number, number, number] };
+    const storedFeatures = row.features_json ? (JSON.parse(row.features_json) as Record<string, number>) : {};
+    const settledVolScale = Number.isFinite(storedFeatures.vol_anchor) && storedFeatures.vol_anchor > 1e-4
+      ? storedFeatures.vol_anchor
+      : (Number.isFinite(storedFeatures.har_pred_vol) && storedFeatures.har_pred_vol > 1e-4 ? storedFeatures.har_pred_vol : undefined);
     if (horizon === '1d') {
-      state.agaci = agACIUpdate(state.agaci ?? createAgACIState(0.10), quantiles, logReturn);
+      state.agaci = agACIUpdate(state.agaci ?? createAgACIState(0.10), quantiles, logReturn, settledVolScale);
     } else {
       state.cptc = cptcUpdate(state.cptc ?? createCPTCState(horizon, 0.10), quantiles, hmmInfo.probs, state.stepIndex, logReturn);
     }

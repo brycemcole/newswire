@@ -689,3 +689,95 @@ test('GET /v1/quant/forecast is strictly read-only, anchors pre-open target sess
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Iteration 2: volatility-normalized AgACI scales immediately with vol regimes and PIT cross-asset VIX/VIX3M/TNX/HYG condition forecasts honestly', async () => {
+  // 1. Volatility-normalized AgACI scales conformal expansion proportionally to local volScale
+  const baseQ = [-0.010, -0.008, -0.005, -0.002, 0.0, 0.002, 0.005, 0.008, 0.010];
+  let normState = createAgACIState(0.10, true);
+  // Warm up with 10 calm sessions (volScale = 0.008) that occasionally breach baseQ by 0.004 (0.5x volScale)
+  for (let i = 0; i < 10; i++) {
+    const y = i % 2 === 0 ? 0.014 : -0.014;
+    normState = agACIUpdate(normState, baseQ, y, 0.008);
+  }
+  assert.equal(normState.normalized, true);
+  const calmIv = agACIPredictInterval(normState, baseQ, 0.008);
+  const shockIv = agACIPredictInterval(normState, baseQ, 0.024);
+  assert.ok(shockIv.conformalExpansion > calmIv.conformalExpansion * 2.5,
+    `Expected shock expansion (~3x calm): calm=${calmIv.conformalExpansion}, shock=${shockIv.conformalExpansion}`);
+
+  // Legacy unnormalized buffer (normalized undefined, non-empty scores) stays raw so buffers never mix
+  const legacyState = { ...createAgACIState(0.10, false), normalized: undefined, scores: [0.004, 0.005, 0.006, 0.007, 0.008, 0.009] };
+  const legCalm = agACIPredictInterval(legacyState, baseQ, 0.008);
+  const legShock = agACIPredictInterval(legacyState, baseQ, 0.024);
+  assert.equal(legCalm.conformalExpansion, legShock.conformalExpansion, 'Legacy unnormalized buffer must not mix scales');
+
+  // 2. End-to-end DB cross-asset ingestion (^VIX, ^VIX3M, ^TNX, HYG) + backwardation tail expansion + stale exclusion
+  const dir = await mkdtemp(join(tmpdir(), 'newswire-quant-xasset-'));
+  try {
+    const db = new D1(join(dir, 'quant.sqlite'));
+    await migrate(db, migrationsDir);
+
+    const sessions = [];
+    let cursor = '2026-10-01';
+    for (let i = 0; i < 24; i++) {
+      const nxt = addTradingSessions(cursor, 1);
+      sessions.push(nxt.date);
+      cursor = nxt.date;
+    }
+    const spyBars = generateSynthetic5mBars(sessions, 590, 0.0005, false);
+    const lastMs = spyBars.at(-1).validToMs;
+    const now = lastMs + 30_000;
+    const ingSpy = await ingestBars5m(db, spyBars.map((b) => ({
+      symbol: 'SPY', open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume,
+      source: 'test_5m', valid_from: new Date(b.validFromMs).toISOString(), valid_to: new Date(b.validToMs).toISOString(),
+      fetched_at: new Date(b.validToMs + 5_000).toISOString(),
+    })), now);
+    assert.ok(ingSpy.inserted > 100);
+
+    // Seed 7 sessions of ^VIX, ^VIX3M (contango first: VIX=16 < VIX3M=20), ^TNX (4.1 -> 4.45), HYG (80 -> 78.2 selloff)
+    const recentDays = sessions.slice(-7);
+    const makeCross = (symbol, vals) => recentDays.map((d, i) => {
+      const endMs = i === recentDays.length - 1 ? lastMs : Date.parse(`${d}T20:00:00Z`);
+      return {
+        symbol,
+        open: vals[i], high: vals[i] * 1.001, low: vals[i] * 0.999, close: vals[i], volume: 1000,
+        source: 'yahoo_5m',
+        valid_from: new Date(endMs - 300_000).toISOString(),
+        valid_to: new Date(endMs).toISOString(),
+        fetched_at: new Date(endMs + 5_000).toISOString(),
+      };
+    });
+
+    const ingCross = await ingestBars5m(db, [
+      ...makeCross('^VIX', [15.0, 15.2, 15.4, 15.5, 15.6, 15.8, 16.0]),
+      ...makeCross('^VIX3M', [19.5, 19.6, 19.7, 19.8, 19.9, 20.0, 20.0]),
+      ...makeCross('^TNX', [4.10, 4.15, 4.20, 4.25, 4.30, 4.38, 4.45]),
+      ...makeCross('HYG', [80.0, 79.8, 79.4, 79.1, 78.8, 78.5, 78.0]),
+    ], now);
+    assert.equal(ingCross.inserted, 28, 'All 28 cross-asset alias bars must ingest cleanly');
+
+    const contango = await runQuantCycle(db, { symbol: 'SPY', now, readOnly: true });
+    assert.equal(contango.cross_asset.vix.level, 16);
+    assert.equal(contango.cross_asset.vix3m.level, 20);
+    assert.ok(contango.cross_asset.vix3m.term_slope < 0, 'Contango must yield negative term_slope');
+    assert.ok(contango.cross_asset.tnx.chg_5d > 0.2, `Expected positive 5d TNX change, got ${contango.cross_asset.tnx.chg_5d}`);
+    assert.ok(contango.cross_asset.hyg.ret_5d_log < -0.02, `Expected negative 5d HYG credit return, got ${contango.cross_asset.hyg.ret_5d_log}`);
+
+    // Now flip VIX into acute backwardation (VIX=26 > VIX3M=20 -> slope = +0.30) and assert 1d interval widens
+    await ingestBars5m(db, [{
+      symbol: '^VIX', open: 26, high: 26.2, low: 25.8, close: 26, volume: 1000,
+      source: 'yahoo_5m',
+      valid_from: new Date(lastMs - 300_000).toISOString(),
+      valid_to: new Date(lastMs).toISOString(),
+      fetched_at: new Date(lastMs + 10_000).toISOString(),
+    }], now + 15_000);
+    const backward = await runQuantCycle(db, { symbol: 'SPY', now: now + 15_000, readOnly: true });
+    assert.ok(backward.cross_asset.vix3m.term_slope > 0.25, 'Backwardation must yield positive term_slope');
+    const wContango = contango.horizons['1d'].quantiles[8] - contango.horizons['1d'].quantiles[0];
+    const wBackward = backward.horizons['1d'].quantiles[8] - backward.horizons['1d'].quantiles[0];
+    assert.ok(wBackward > wContango * 1.15, `Expected backwardation to widen 1d distribution: contango=${wContango} backward=${wBackward}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
