@@ -12,7 +12,7 @@ import { notify } from '../monitor/apns.mjs';
 const origin = process.env.NEWSWIRE_QUANT_URL ?? process.env.NEWSWIRE_URL ?? 'http://127.0.0.1:8787';
 const USER_AGENT = 'Mozilla/5.0 (compatible; Newswire/1.0)';
 const SYMBOLS = (process.env.QUANT_SYMBOLS ?? 'SPY,QQQ,IWM,SPX').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-const YAHOO_ALIAS = { SPX: '^GSPC', NDX: '^NDX', XSP: '^XSP' };
+const YAHOO_ALIAS = { SPX: '^GSPC', NDX: '^NDX', XSP: '^XSP', VIX: '^VIX' };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function loadEnvFile(filePath) {
@@ -222,21 +222,30 @@ async function fetchThetaDataOptions(symbol, thetaUrl) {
   const res = await fetch(`${thetaUrl}/v2/bulk_snapshot/option/quote?root=${encodeURIComponent(symbol)}&exp=0`, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) return [];
   const data = await res.json();
-  // Normalized mapping placeholder ready for ThetaTerminalv3 JSON response
-  return Array.isArray(data?.response) ? data.response.slice(0, 200).map(item => ({
-    symbol,
-    expiration_date: String(item.contract?.expiration ?? ''),
-    dte: 1,
-    contract_type: item.contract?.right === 'P' ? 'put' : 'call',
-    strike: Number(item.contract?.strike ?? 0) / 1000,
-    bid: Number(item.ticks?.[0]?.[3] ?? 0),
-    ask: Number(item.ticks?.[0]?.[7] ?? 0),
-    iv: null,
-    underlying_price: Number(item.underlying_price ?? 0),
-    source: 'thetadata_v3',
-    valid_from: fetchedAt,
-    fetched_at: fetchedAt,
-  })).filter(q => q.strike > 0 && q.underlying_price > 0) : [];
+  // Preserve actual quote timestamp from ThetaData tick payload (ms_of_day + date); reject items without observation time
+  return Array.isArray(data?.response) ? data.response.slice(0, 200).map(item => {
+    const tick = item.ticks?.[0];
+    const msOfDay = Number(tick?.[0]);
+    const rawDate = String(tick?.[tick.length - 1] ?? '');
+    const obsMs = /^\d{8}$/.test(rawDate) && Number.isFinite(msOfDay)
+      ? Date.parse(`${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}T00:00:00-05:00`) + msOfDay
+      : NaN;
+    if (!Number.isFinite(obsMs)) return null;
+    return {
+      symbol,
+      expiration_date: String(item.contract?.expiration ?? ''),
+      dte: 1,
+      contract_type: item.contract?.right === 'P' ? 'put' : 'call',
+      strike: Number(item.contract?.strike ?? 0) / 1000,
+      bid: Number(tick?.[3] ?? 0),
+      ask: Number(tick?.[7] ?? 0),
+      iv: null,
+      underlying_price: Number(item.underlying_price ?? 0),
+      source: 'thetadata_v3',
+      valid_from: new Date(obsMs).toISOString(),
+      fetched_at: fetchedAt,
+    };
+  }).filter(q => q && q.strike > 0 && q.underlying_price > 0) : [];
 }
 
 async function postQuantTick(payload, bearer) {
@@ -300,6 +309,14 @@ export async function runQuantDaemonOnce(options = {}) {
     }
     maxSymbolLatencyMs = Math.max(maxSymbolLatencyMs, Date.now() - symStart);
     await sleep(350);
+  }
+
+  // Also ingest ^VIX 5-minute bars (mapped as symbol VIX) for cross-asset volatility regime conditioning
+  try {
+    const vixBars = await fetchYahooBars5m('VIX', backfill ? 45 : 5);
+    allBars.push(...vixBars);
+  } catch (err) {
+    fetchErrors.push(`yahoo_bars_VIX: ${err.message}`);
   }
 
   // Deduplicate by (symbol, valid_from) keeping the newest valid observation across providers
