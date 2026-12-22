@@ -27,6 +27,7 @@ const {
   getProactiveOverview,
   ingestThesisEvidence,
   labelGateItem,
+  listRotationSignals,
   listTheses,
   logPaperCall,
   nextDepositDate,
@@ -328,5 +329,67 @@ test('6. Position sizing suppresses dust holdings ($4 AAOI), boosts core holding
     const pick = await draftDepositPick(db, { nowMs });
     assert.notEqual(pick.symbol, 'AAOI');
     assert.notEqual(pick.symbol, 'NVDA');
+  });
+});
+
+test('7. Rotation radar returns all distinct (theme, sector) signals, deposit re-draft avoids duplicate ledger rows, and ledger settlement enforces backfill window & symmetric short alpha', async () => {
+  await withDB(async (db) => {
+    const nowMs = Date.parse('2026-12-07T16:30:00Z');
+    const signals = computeRotationSignals({
+      headlines: [
+        { title: 'Oil surges 5% after Middle East supply disruption near Hormuz', published_at: '2026-12-07T15:00:00Z' },
+        { title: 'OPEC signals deeper crude output cut into Q1', published_at: '2026-12-07T15:20:00Z' },
+      ],
+      sectorQuotes: [
+        { symbol: 'XLE', change_pct: 0.12, price: 91.5, observed_at: '2026-12-07T16:25:00Z' },
+        { symbol: 'XLI', change_pct: -0.05, price: 135.2, observed_at: '2026-12-07T16:25:00Z' },
+        { symbol: 'XLY', change_pct: -0.10, price: 210.0, observed_at: '2026-12-07T16:25:00Z' },
+      ],
+      finvizFlows: [],
+      fetchedAtMs: nowMs - 10_000,
+      nowMs,
+    });
+    await storeRotationSignals(db, signals);
+
+    // Must return ALL distinct sectors (not collapsed to 1 row by nonexistent title column!)
+    const listed = await listRotationSignals(db, 20);
+    assert.ok(listed.length >= 3, `Expected >= 3 rotation signals, got ${listed.length}`);
+    assert.ok(listed.some(s => s.sector_etf === 'XLE'));
+    assert.ok(listed.some(s => s.sector_etf === 'XLI'));
+    assert.ok(listed.some(s => s.sector_etf === 'XLY'));
+
+    // Re-drafting the same deposit_date must NOT create duplicate paper ledger entries
+    await draftDepositPick(db, { deposit_date: '2026-12-15', amount_usd: 10, entry_price: 91.5, spy_entry_price: 600, price_observed_at: '2026-12-07T16:25:00Z', nowMs });
+    await draftDepositPick(db, { deposit_date: '2026-12-15', amount_usd: 15, entry_price: 92.0, spy_entry_price: 601, price_observed_at: '2026-12-07T16:29:00Z', nowMs: nowMs + 60_000 });
+    const afterRedraft = await getPaperLedger(db, 20);
+    assert.equal(afterRedraft.entries.length, 1, 'Re-drafting same deposit_date must update existing unsettled ledger entry, not duplicate it');
+
+    // Pending call whose entry window expired without a timely quote must become unavailable (never backfilled days later!)
+    const pendingCall = await logPaperCall(db, {
+      call_type: 'gate_signal', symbol: 'NVDA', direction: 'long', rationale: 'Pending call without timely quote',
+      nowMs,
+    });
+    const lateSettle = await settlePaperLedger(db, {
+      NVDA: { price: 150, observed_at: '2026-12-11T21:05:00Z' },
+      SPY: { price: 610, observed_at: '2026-12-11T21:05:00Z' },
+    }, Date.parse('2026-12-11T21:10:00Z'));
+    assert.equal(lateSettle.entries_backfilled, 0);
+    const pendingRow = await db.prepare('SELECT entry_status, entry_price FROM proactive_paper_ledger WHERE id = ?').bind(pendingCall.id).first();
+    assert.equal(pendingRow.entry_status, 'unavailable');
+    assert.equal(pendingRow.entry_price, null);
+
+    // Short/avoid alpha: stock drops -10%, SPY drops -10% => 0% alpha (pure market beta, not +20% fake alpha!)
+    const avoidCall = await logPaperCall(db, {
+      call_type: 'thesis_alert', symbol: 'AMD', direction: 'avoid', rationale: 'Avoid AMD',
+      entry_price: 100, spy_entry_price: 600, price_observed_at: '2026-12-07T16:25:00Z', nowMs,
+    });
+    await settlePaperLedger(db, {
+      AMD: { price: 90, observed_at: '2026-12-14T21:05:00Z' },  // -10%
+      SPY: { price: 540, observed_at: '2026-12-14T21:05:00Z' }, // -10%
+    }, Date.parse('2026-12-14T21:10:00Z'));
+    const avoidRow = await db.prepare('SELECT return_1w, spy_return_1w, alpha_1w FROM proactive_paper_ledger WHERE id = ?').bind(avoidCall.id).first();
+    assert.equal(avoidRow.return_1w, 0.1);
+    assert.equal(avoidRow.spy_return_1w, -0.1);
+    assert.equal(avoidRow.alpha_1w, 0, 'Avoid call moving inline with SPY must have 0 excess alpha');
   });
 });
