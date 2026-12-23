@@ -17,3 +17,11 @@ Can an additional decision learned on *unannotated bodies* reduce acceptance of 
 ## Endpoints
 
 Primary benefit is the fraction of currently admitted negative bodies stopped. Primary cost is the fraction of currently admitted intact articles with word multiset F1 of at least 0.8 lost. Also report all intact losses. Use paired comparisons and 95% bootstrap intervals resampling publisher groups together. Report operating points even if the 99% target fails. Fewer accepted bad bodies alone cannot justify deployment. Preserve the split, implementation and model identities. Do not tune to recover a missed endpoint on the evaluation set.
+
+## Locked decisions after development, before evaluation
+
+The fit partition contains many long articles. The primary classifier (`paired`) excludes volume. It ranks each original above its own erased version by regularized conditional logistic regression on the eight features listed in `policies.json`. Only pairs accepted on both sides contribute. Each policy stops a page below its third-lowest score on 208 admitted calibration pages, with ties retained. This empirical cutoff is not a coverage guarantee.
+
+For the secondary `briefGuard` analysis, replace each calibration score by the worse of the original and a shortened copy if the first 100 inferred words still extract accurately (F1 at least .80, at least 400 characters, initial body at least 180 words). This uses no evaluation page. Other secondary comparisons include unpaired learning, adding volume, and separate confidence and text/structure features.
+
+Both interventions require at least 80 reference words, at least 80% distinct five-word phrase coverage before deletion and at most 2% afterward, excluding the primary heading. A text leaf is blanked when at least half its words are covered by matching phrases. Require at least one leaf removed. The primary intact cost denominator includes every admitted good original, whether eligible for erasure or not. Bootstrap publisher groups 10,000 times with replacement. Report absolute risk differences. The primary comparison is paired versus the existing crawler rule.
