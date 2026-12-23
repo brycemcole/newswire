@@ -49,7 +49,8 @@ function measure(row) {
   }
   const reference = row.role === 'fit' ? original.tokens : words(row.reference);
   output.words = reference.length;
-  if (row.role === 'eval') output.f1 = f1(original.tokens, reference);
+  if (row.role === 'eval' || row.role === 'natural') output.f1 = f1(original.tokens, reference);
+  if (row.role === 'natural') return { ...output, before: coverage(original.doc, reference) };
   if (reference.length < 5) return output;
   const edit = erase(html, reference);
   const residual = inspect(edit.html);
