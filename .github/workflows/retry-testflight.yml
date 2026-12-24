@@ -1,0 +1,42 @@
+name: Recover TestFlight runner allocation
+
+on:
+  workflow_run:
+    workflows: [TestFlight]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/testflight.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Retry once only if GitHub never assigned the upload runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          job=$(gh api "$run/attempts/1/jobs" --jq '
+            .jobs[] | select(.name == "upload" and .conclusion == "cancelled"
+              and (.steps | length) == 0 and (.runner_name | length) == 0) | .id')
+          if [[ -z "$job" ]]; then exit 0; fi
+          reason=$(gh api "$repo/check-runs/$job/annotations" --jq '.[].message')
+          if [[ "$reason" != *"job was not acquired by Runner"* ]]; then exit 0; fi
+          if [[ "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" != "$RELEASE_SHA" ]]; then exit 0; fi
+          if [[ "$(gh api "$run" --jq .run_attempt)" != 1 ]]; then exit 0; fi
+          gh api --method POST "$run/rerun"
