@@ -1,0 +1,407 @@
+{
+  "d1-omni-600M": {
+    "meta": {
+      "model_id": "LiquidAI/d1-omni-600M",
+      "device": "mps",
+      "load_ms": 38669.8,
+      "peak_rss_mb": 928.3,
+      "disk_mb": 6729.3
+    },
+    "overall_mean_accuracy": 0.5483,
+    "overall_mean_macro_f1": 0.5442,
+    "tasks": {
+      "topic": {
+        "n": 212,
+        "errors": 0,
+        "accuracy": 0.5283,
+        "macro_f1": 0.5472,
+        "ece": 0.1382,
+        "brier": 0.668,
+        "avg_conf_right": 0.5644,
+        "avg_conf_wrong": 0.5153,
+        "pass_0_7_frac": 0.1887,
+        "pass_0_7_acc": 0.725,
+        "latency_ms_p50": 67.0,
+        "latency_ms_p95": 107.0,
+        "latency_ms_mean": 76.5,
+        "on_topic_binary": {
+          "precision": 0.6483,
+          "recall": 0.8868,
+          "f1": 0.749,
+          "acc": 0.7028,
+          "pred_on_topic_frac": 0.684
+        }
+      },
+      "market": {
+        "n": 150,
+        "errors": 0,
+        "accuracy": 0.5267,
+        "macro_f1": 0.5109,
+        "ece": 0.044,
+        "brier": 0.5861,
+        "avg_conf_right": 0.5678,
+        "avg_conf_wrong": 0.5142,
+        "pass_0_7_frac": 0.12,
+        "pass_0_7_acc": 0.7778,
+        "latency_ms_p50": 39.9,
+        "latency_ms_p95": 64.0,
+        "latency_ms_mean": 44.3,
+        "moving_binary": {
+          "precision": 0.8103,
+          "recall": 0.47,
+          "f1": 0.5949
+        },
+        "direction_recall_on_moving": 0.4,
+        "pred_dist": {
+          "none": 92,
+          "lower": 39,
+          "higher": 19
+        }
+      },
+      "format": {
+        "n": 100,
+        "errors": 0,
+        "accuracy": 0.59,
+        "macro_f1": 0.5746,
+        "ece": 0.1031,
+        "brier": 0.4623,
+        "avg_conf_right": 0.6874,
+        "avg_conf_wrong": 0.6241,
+        "pass_0_7_frac": 0.35,
+        "pass_0_7_acc": 0.7143,
+        "latency_ms_p50": 35.8,
+        "latency_ms_p95": 123.6,
+        "latency_ms_mean": 51.8,
+        "news_binary": {
+          "precision": 0.5652,
+          "recall": 0.78,
+          "f1": 0.6555
+        }
+      }
+    }
+  },
+  "gliclass-modern-base-v3": {
+    "meta": {
+      "model_id": "knowledgator/gliclass-modern-base-v3.0",
+      "device": "mps",
+      "load_ms": 14063.8,
+      "peak_rss_mb": 836.1,
+      "disk_mb": 1739.4
+    },
+    "overall_mean_accuracy": 0.0,
+    "overall_mean_macro_f1": 0.0,
+    "tasks": {
+      "topic": {
+        "n": 212,
+        "errors": 0,
+        "accuracy": 0.0,
+        "macro_f1": 0.0,
+        "ece": 1.0,
+        "brier": 2.0,
+        "avg_conf_right": 0.0,
+        "avg_conf_wrong": 1.0,
+        "pass_0_7_frac": 1.0,
+        "pass_0_7_acc": 0.0,
+        "latency_ms_p50": 555.3,
+        "latency_ms_p95": 829.4,
+        "latency_ms_mean": 572.5,
+        "on_topic_binary": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "acc": 0.5,
+          "pred_on_topic_frac": 1.0
+        }
+      },
+      "market": {
+        "n": 150,
+        "errors": 0,
+        "accuracy": 0.0,
+        "macro_f1": 0.0,
+        "ece": 1.0,
+        "brier": 2.0,
+        "avg_conf_right": 0.0,
+        "avg_conf_wrong": 1.0,
+        "pass_0_7_frac": 1.0,
+        "pass_0_7_acc": 0.0,
+        "latency_ms_p50": 109.0,
+        "latency_ms_p95": 155.8,
+        "latency_ms_mean": 117.5,
+        "moving_binary": {
+          "precision": 0.6667,
+          "recall": 1.0,
+          "f1": 0.8
+        },
+        "direction_recall_on_moving": 0.0,
+        "pred_dist": {
+          "none.Little/no broad US market effect: small company, local/sports/lifestyle news, opinion without new facts, or recap of moves that already happened.": 67,
+          "higher.New info likely to push US stocks higher next session: de-escalation, supply relief, dovish central bank, strong data, tariff relief, or major company beat.": 83
+        }
+      },
+      "format": {
+        "n": 100,
+        "errors": 0,
+        "accuracy": 0.0,
+        "macro_f1": 0.0,
+        "ece": 1.0,
+        "brier": 2.0,
+        "avg_conf_right": 0.0,
+        "avg_conf_wrong": 1.0,
+        "pass_0_7_frac": 1.0,
+        "pass_0_7_acc": 0.0,
+        "latency_ms_p50": 84.7,
+        "latency_ms_p95": 208.6,
+        "latency_ms_mean": 98.8,
+        "news_binary": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0
+        }
+      }
+    }
+  },
+  "laya-english": {
+    "meta": {
+      "model_id": "convaiinnovations/laya/root",
+      "device": "mps",
+      "load_ms": 36135.2,
+      "peak_rss_mb": 1008.8,
+      "disk_mb": 2417.6
+    },
+    "overall_mean_accuracy": 0.4253,
+    "overall_mean_macro_f1": 0.4102,
+    "tasks": {
+      "topic": {
+        "n": 212,
+        "errors": 0,
+        "accuracy": 0.2925,
+        "macro_f1": 0.4281,
+        "ece": 0.4986,
+        "brier": 1.175,
+        "avg_conf_right": 0.8074,
+        "avg_conf_wrong": 0.7843,
+        "pass_0_7_frac": 0.6792,
+        "pass_0_7_acc": 0.3056,
+        "latency_ms_p50": 51.2,
+        "latency_ms_p95": 103.2,
+        "latency_ms_mean": 62.8,
+        "on_topic_binary": {
+          "precision": 0.5365,
+          "recall": 0.9717,
+          "f1": 0.6913,
+          "acc": 0.566,
+          "pred_on_topic_frac": 0.9057
+        }
+      },
+      "market": {
+        "n": 150,
+        "errors": 0,
+        "accuracy": 0.3533,
+        "macro_f1": 0.2178,
+        "ece": 0.2735,
+        "brier": 0.6866,
+        "avg_conf_right": 0.1015,
+        "avg_conf_wrong": 0.0736,
+        "pass_0_7_frac": 0.0,
+        "pass_0_7_acc": null,
+        "latency_ms_p50": 47.7,
+        "latency_ms_p95": 88.5,
+        "latency_ms_mean": 54.4,
+        "moving_binary": {
+          "precision": 0.6711,
+          "recall": 1.0,
+          "f1": 0.8032
+        },
+        "direction_recall_on_moving": 0.52,
+        "pred_dist": {
+          "lower": 144,
+          "higher": 5,
+          "none": 1
+        }
+      },
+      "format": {
+        "n": 100,
+        "errors": 0,
+        "accuracy": 0.63,
+        "macro_f1": 0.5848,
+        "ece": 0.4074,
+        "brier": 0.4401,
+        "avg_conf_right": 0.2758,
+        "avg_conf_wrong": 0.1319,
+        "pass_0_7_frac": 0.0,
+        "pass_0_7_acc": null,
+        "latency_ms_p50": 31.0,
+        "latency_ms_p95": 74.7,
+        "latency_ms_mean": 37.0,
+        "news_binary": {
+          "precision": 0.5783,
+          "recall": 0.96,
+          "f1": 0.7218
+        }
+      }
+    }
+  },
+  "laya-typed-decisions": {
+    "meta": {
+      "model_id": "convaiinnovations/laya/typed-decisions",
+      "device": "mps",
+      "load_ms": 46591.4,
+      "peak_rss_mb": 839.3,
+      "disk_mb": 2417.6
+    },
+    "overall_mean_accuracy": 0.4776,
+    "overall_mean_macro_f1": 0.4794,
+    "tasks": {
+      "topic": {
+        "n": 212,
+        "errors": 0,
+        "accuracy": 0.316,
+        "macro_f1": 0.4224,
+        "ece": 0.169,
+        "brier": 0.8862,
+        "avg_conf_right": 0.5715,
+        "avg_conf_wrong": 0.4274,
+        "pass_0_7_frac": 0.1038,
+        "pass_0_7_acc": 0.7273,
+        "latency_ms_p50": 65.4,
+        "latency_ms_p95": 148.2,
+        "latency_ms_mean": 93.0,
+        "on_topic_binary": {
+          "precision": 0.5048,
+          "recall": 1.0,
+          "f1": 0.6709,
+          "acc": 0.5094,
+          "pred_on_topic_frac": 0.9906
+        }
+      },
+      "market": {
+        "n": 150,
+        "errors": 0,
+        "accuracy": 0.5267,
+        "macro_f1": 0.4908,
+        "ece": 0.5033,
+        "brier": 0.6209,
+        "avg_conf_right": 0.0245,
+        "avg_conf_wrong": 0.0221,
+        "pass_0_7_frac": 0.0,
+        "pass_0_7_acc": null,
+        "latency_ms_p50": 43.0,
+        "latency_ms_p95": 81.8,
+        "latency_ms_mean": 53.2,
+        "moving_binary": {
+          "precision": 0.6846,
+          "recall": 0.89,
+          "f1": 0.7739
+        },
+        "direction_recall_on_moving": 0.7,
+        "pred_dist": {
+          "none": 20,
+          "higher": 76,
+          "lower": 54
+        }
+      },
+      "format": {
+        "n": 100,
+        "errors": 0,
+        "accuracy": 0.59,
+        "macro_f1": 0.525,
+        "ece": 0.4871,
+        "brier": 0.4406,
+        "avg_conf_right": 0.1364,
+        "avg_conf_wrong": 0.0546,
+        "pass_0_7_frac": 0.0,
+        "pass_0_7_acc": null,
+        "latency_ms_p50": 30.0,
+        "latency_ms_p95": 74.3,
+        "latency_ms_mean": 42.0,
+        "news_binary": {
+          "precision": 0.5517,
+          "recall": 0.96,
+          "f1": 0.7007
+        }
+      }
+    }
+  },
+  "opendecider-nano": {
+    "meta": {
+      "model_id": "manjunathshiva/opendecider-nano",
+      "dtype": "float32",
+      "device": "mps",
+      "load_ms": 8738.1,
+      "peak_rss_mb": 965.6,
+      "disk_mb": 2272.0
+    },
+    "overall_mean_accuracy": 0.4347,
+    "overall_mean_macro_f1": 0.4125,
+    "tasks": {
+      "topic": {
+        "n": 212,
+        "errors": 0,
+        "accuracy": 0.0708,
+        "macro_f1": 0.1217,
+        "ece": 0.3063,
+        "brier": 1.0035,
+        "avg_conf_right": 0.4066,
+        "avg_conf_wrong": 0.3597,
+        "pass_0_7_frac": 0.0,
+        "pass_0_7_acc": null,
+        "latency_ms_p50": 144.3,
+        "latency_ms_p95": 261.8,
+        "latency_ms_mean": 171.3,
+        "on_topic_binary": {
+          "precision": 0.5,
+          "recall": 1.0,
+          "f1": 0.6667,
+          "acc": 0.5,
+          "pred_on_topic_frac": 1.0
+        }
+      },
+      "market": {
+        "n": 150,
+        "errors": 0,
+        "accuracy": 0.5733,
+        "macro_f1": 0.4673,
+        "ece": 0.0708,
+        "brier": 0.5181,
+        "avg_conf_right": 0.6317,
+        "avg_conf_wrong": 0.4986,
+        "pass_0_7_frac": 0.2267,
+        "pass_0_7_acc": 0.9118,
+        "latency_ms_p50": 37.9,
+        "latency_ms_p95": 74.3,
+        "latency_ms_mean": 48.9,
+        "moving_binary": {
+          "precision": 0.6711,
+          "recall": 1.0,
+          "f1": 0.8032
+        },
+        "direction_recall_on_moving": 0.85,
+        "pred_dist": {
+          "lower": 95,
+          "higher": 54,
+          "none": 1
+        }
+      },
+      "format": {
+        "n": 100,
+        "errors": 0,
+        "accuracy": 0.66,
+        "macro_f1": 0.6486,
+        "ece": 0.0611,
+        "brier": 0.4161,
+        "avg_conf_right": 0.7293,
+        "avg_conf_wrong": 0.6525,
+        "pass_0_7_frac": 0.5,
+        "pass_0_7_acc": 0.78,
+        "latency_ms_p50": 33.1,
+        "latency_ms_p95": 78.3,
+        "latency_ms_mean": 38.4,
+        "news_binary": {
+          "precision": 0.6176,
+          "recall": 0.84,
+          "f1": 0.7119
+        }
+      }
+    }
+  }
+}
