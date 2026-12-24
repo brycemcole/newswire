@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const source = (await build({ entryPoints: ['src/quotes.ts'], bundle: true, format: 'esm', write: false })).outputFiles[0].text;
-const { resolve, shape, withOvernight } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+const { candidates, resolve, shape, withOvernight } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 
 test('articles link named companies and leave unrelated names unlinked', async t => {
   const listings = [

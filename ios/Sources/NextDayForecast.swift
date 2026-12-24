@@ -47,7 +47,13 @@ nonisolated struct NextDayForecast: Decodable, Sendable {
     }
     var fromPrice: String { baseline?.kind == "current_price" ? "the price now" : "the last close" }
     /// An older answer may point at a session that has already closed.
-    func isCurrent(at now: Date = .now) -> Bool { now.timeIntervalSince(forecastAt) < 3 * 3600 }
+    func isCurrent(at now: Date = .now) -> Bool {
+        let age = now.timeIntervalSince(forecastAt)
+        guard age >= 0, age < 3 * 3600,
+              let day = try? Date.ISO8601FormatStyle().parse(targetSession + "T12:00:00Z"),
+              let session = MarketClock.session(on: day) else { return false }
+        return now < session.end
+    }
 }
 
 @Observable final class NextDayStore {
@@ -64,13 +70,19 @@ nonisolated struct NextDayForecast: Decodable, Sendable {
         do {
             guard let baseURL = NewswireAPI.validatedURL(FeedStore.shared.serverURL) else { throw WireError.configuration }
             let found: NextDayForecast = try await NewswireAPI(baseURL: baseURL).quantRequest(path: "v1/trading/next-day", symbol: symbol)
+            guard !Task.isCancelled else { return }
+            guard found.symbol.uppercased() == symbol.uppercased(), found.isCurrent() else {
+                forecast = nil
+                failure = "No current forecast is available."
+                return
+            }
             forecast = found
             failure = nil
         } catch WireError.status(404) {
             unsupported = true
         } catch {
             guard !Task.isCancelled else { return }
-            if forecast?.isCurrent() != true { forecast = nil }
+            if forecast?.isCurrent() != true || forecast?.symbol.uppercased() != symbol.uppercased() { forecast = nil }
             failure = "The forecast couldn't be loaded."
         }
     }
@@ -147,7 +159,7 @@ struct NextDaySection: View {
                     Text("What went into this").font(.subheadline.weight(.semibold))
                     Spacer(minLength: 8)
                     if store.failure != nil {
-                        Text("Updated \(forecast.forecastAt.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.orange)
+                        Text("Refresh failed · \(forecast.forecastAt.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.orange)
                     }
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 }
