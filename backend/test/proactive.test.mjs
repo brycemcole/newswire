@@ -393,3 +393,14 @@ test('7. Rotation radar returns all distinct (theme, sector) signals, deposit re
     assert.equal(avoidRow.alpha_1w, 0, 'Avoid call moving inline with SPY must have 0 excess alpha');
   });
 });
+
+test('plan fund codes read as names, never raw codes', async () => {
+  const { readableSymbol, isPlanFundCode } = await bundleMod('src/proactive/engine.ts');
+  assert.equal(readableSymbol('SP.500.INDEX.PL.CL.D'), 'S&P 500 Index Fund');
+  assert.equal(readableSymbol('SP.SMALL.CP.IND.CL.D'), 'Small Cap Index Fund');
+  assert.equal(readableSymbol('SP.INTL.INDEX.D'), 'International Index Fund');
+  assert.equal(readableSymbol('XX.UNKNOWN.FUND.Z'), 'Plan fund');
+  assert.equal(readableSymbol('NVDA'), 'NVDA');
+  assert.equal(readableSymbol('BRK.B'), 'BRK.B');
+  assert.equal(isPlanFundCode('BRK.B'), false);
+});
