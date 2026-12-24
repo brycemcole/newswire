@@ -13,7 +13,9 @@ import SwiftUI
         WindowGroup {
             Group {
                 #if DEBUG
-                if let index = CommandLine.arguments.firstIndex(of: "-quote"), CommandLine.arguments.indices.contains(index + 1) {
+                if CommandLine.arguments.contains("-shakeReportPreview") {
+                    ShakeReportSheet(screen: UIImage(systemName: "newspaper") ?? UIImage()) {}
+                } else if let index = CommandLine.arguments.firstIndex(of: "-quote"), CommandLine.arguments.indices.contains(index + 1) {
                     NavigationStack { QuoteDetail(symbol: CommandLine.arguments[index + 1]) }
                 } else if CommandLine.arguments.contains("-articleMockups") {
                     ArticleMockupGallery()
