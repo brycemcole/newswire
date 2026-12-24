@@ -8,6 +8,16 @@ import {
   TICKER_GRAPH,
 } from './exposure';
 
+/** Plan funds (401(k) collective trusts) arrive as internal codes like SP.500.INDEX.PL.CL.D; show a name instead. */
+export function isPlanFundCode(symbol: string): boolean {
+  return (symbol.match(/\./g) ?? []).length >= 2;
+}
+
+export function readableSymbol(symbol: string): string {
+  if (!isPlanFundCode(symbol)) return symbol;
+  return TICKER_GRAPH[symbol]?.name ?? 'Plan fund';
+}
+
 export class ProactiveError extends Error {
   constructor(message: string, readonly status = 400) {
     super(message);
@@ -457,7 +467,7 @@ export function evaluateGateStory(
     const base = best.tier === 'core' ? 82 : best.tier === 'dust' ? 32 : best.tier === 'small' ? 52 : 72;
     score += base + Math.min(10, (directHits.length - 1) * 5);
     exposureType = 'direct';
-    const formatted = directHits.map(s => `${s}${classifyHoldingSize(heldMap.get(s)).label}`).join(', ');
+    const formatted = directHits.map(s => `${readableSymbol(s)}${classifyHoldingSize(heldMap.get(s)).label}`).join(', ');
     if (best.tier === 'core') {
       reasons.push(`Core holding: ${formatted}`);
       hasMaterialExposure = true;
@@ -471,7 +481,7 @@ export function evaluateGateStory(
   if (watchHits.length > 0) {
     score += directHits.length > 0 ? 10 : 62;
     if (exposureType === 'none') exposureType = 'watch';
-    reasons.push(`Price watch: ${watchHits.join(', ')}`);
+    reasons.push(`Price watch: ${watchHits.map(readableSymbol).join(', ')}`);
     hasMaterialExposure = true;
   }
   if (supplierHits.length > 0) {
@@ -480,7 +490,7 @@ export function evaluateGateStory(
     const delta = best.tier === 'core' ? 64 : best.tier === 'dust' ? 18 : best.tier === 'small' ? 38 : 54;
     score += directHits.length > 0 ? Math.min(10, Math.round(delta / 6)) : delta;
     if (exposureType === 'none') exposureType = 'supplier';
-    const desc = supplierHits.slice(0, 2).map(s => `${s.supplier} -> ${s.forHoldings.map(h => `${h}${classifyHoldingSize(heldMap.get(h)).label}`).join('/')}`).join('; ');
+    const desc = supplierHits.slice(0, 2).map(s => `${s.supplier} -> ${s.forHoldings.map(h => `${readableSymbol(h)}${classifyHoldingSize(heldMap.get(h)).label}`).join('/')}`).join('; ');
     reasons.push(best.tier === 'dust' ? `Tiny supplier link: ${desc}` : `Supplier link: ${desc}`);
     if (best.tier !== 'dust') hasMaterialExposure = true;
   }
@@ -490,7 +500,7 @@ export function evaluateGateStory(
     const delta = best.tier === 'core' ? 56 : best.tier === 'dust' ? 14 : best.tier === 'small' ? 32 : 46;
     score += directHits.length > 0 ? Math.min(8, Math.round(delta / 6)) : delta;
     if (exposureType === 'none') exposureType = 'peer';
-    const desc = peerHits.slice(0, 2).map(p => `${p.peer} vs ${p.forHoldings.map(h => `${h}${classifyHoldingSize(heldMap.get(h)).label}`).join('/')}`).join('; ');
+    const desc = peerHits.slice(0, 2).map(p => `${p.peer} vs ${p.forHoldings.map(h => `${readableSymbol(h)}${classifyHoldingSize(heldMap.get(h)).label}`).join('/')}`).join('; ');
     reasons.push(best.tier === 'dust' ? `Tiny peer link: ${desc}` : `Peer read-through: ${desc}`);
     if (best.tier !== 'dust') hasMaterialExposure = true;
   }

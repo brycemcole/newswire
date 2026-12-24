@@ -74,7 +74,7 @@ nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
 
     /// Keep the actual holding, watch, supplier or sector relationship in the UI, not the scorer's bonuses.
     var displayReason: String {
-        reason.components(separatedBy: " · ")
+        PlanFund.readable(in: reason).components(separatedBy: " · ")
             .filter { part in
                 !part.hasPrefix("Brain taste ") && !part.hasPrefix("Brain mute ")
                     && part != "No portfolio, watch, or sector exposure"
@@ -111,6 +111,31 @@ nonisolated struct ProactiveGateItem: Decodable, Identifiable, Sendable {
             guard trimmed.filter({ $0 == "." }).count >= 2 else { return token }
             return token.replacingOccurrences(of: trimmed, with: formatFundIdentifier(trimmed))
         }.joined(separator: " ")
+    }
+}
+
+extension ProactiveGateItem {
+    /// Real tickers only. Plan-fund codes are not tickers and are named in the reason instead.
+    var displaySymbols: [String] { matchedSymbols.filter { !PlanFund.isCode($0) } }
+}
+
+/// 401(k) plan funds come through the portfolio import as internal codes such as SP.500.INDEX.PL.CL.D.
+nonisolated enum PlanFund {
+    private static let names = [
+        "SP.500.INDEX.PL.CL.D": "S&P 500 Index Fund",
+        "SP.INTL.INDEX.D": "International Index Fund",
+        "SP.SMALL.CP.IND.CL.D": "Small Cap Index Fund",
+    ]
+    private static let pattern = "[A-Z0-9]+(?:\\.[A-Z0-9]+){2,}"
+
+    static func isCode(_ symbol: String) -> Bool { symbol.range(of: "^\(pattern)$", options: .regularExpression) != nil }
+    static func name(_ code: String) -> String { names[code] ?? "Plan fund" }
+    static func readable(in text: String) -> String {
+        var result = text
+        while let range = result.range(of: pattern, options: .regularExpression) {
+            result.replaceSubrange(range, with: name(String(result[range])))
+        }
+        return result
     }
 }
 
@@ -673,7 +698,9 @@ enum ProactiveSectionTab: String, CaseIterable, Identifiable {
 struct ProactiveAgentView: View {
     @State private var store = ProactiveAgentStore.shared
     @State private var selectedTab: ProactiveSectionTab = .gate
+    @State private var onlyPings = false
     @State private var editingThesis: ProactiveThesis?
+    @State private var deletingThesisSymbol: String?
     @State private var addingThesis = false
     @Environment(\.openURL) private var openURL
 
@@ -719,6 +746,15 @@ struct ProactiveAgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.refresh(syncPositions: true) }
         .task { await store.ensureLoaded() }
+        .confirmationDialog("Delete holding thesis?", isPresented: Binding(get: { deletingThesisSymbol != nil }, set: { if !$0 { deletingThesisSymbol = nil } }), titleVisibility: .visible) {
+            if let sym = deletingThesisSymbol {
+                Button("Delete \(sym) thesis", role: .destructive) {
+                    deletingThesisSymbol = nil
+                    Task { await store.deleteThesis(symbol: sym) }
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingThesisSymbol = nil }
+        }
         .sheet(isPresented: $addingThesis) {
             ThesisEditorSheet(
                 initialSymbol: store.overview?.portfolio.heldSymbols.first ?? "",
@@ -740,6 +776,25 @@ struct ProactiveAgentView: View {
                 await store.saveThesis(symbol: sym, whyOwn: why, whatBreaks: breaks)
             }
         }
+    }
+
+    private func openInApp(storyID: String? = nil, urlString: String, title: String) {
+        let fallbackURL = URL(string: urlString)
+        Task { @MainActor in
+            if AppNavigator.shared.tab != .today {
+                AppNavigator.shared.select(.today)
+                await Task.yield()
+            }
+            await FeedStore.shared.open(storyID: storyID, feed: .wire, fallback: fallbackURL, fallbackTitle: title)
+        }
+    }
+
+    private func shortStamp(_ iso: String?) -> String? {
+        guard let iso, !iso.isEmpty else { return nil }
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = fmt.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        return date?.formatted(.dateTime.month(.abbreviated).day().hour().minute())
     }
 
     // MARK: 13F Filers
@@ -838,9 +893,17 @@ struct ProactiveAgentView: View {
     private func headerSummary(_ overview: ProactiveOverviewResponse) -> some View {
         let atRisk = overview.theses.filter { $0.status == "at_risk" }.count
         return VStack(alignment: .leading, spacing: 5) {
-            Text("\(overview.portfolio.holdingsCount) holdings · \(overview.portfolio.watchesCount) watched")
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("\(overview.portfolio.holdingsCount) holdings · \(overview.portfolio.watchesCount) watched")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let stamp = shortStamp(overview.generatedAt) {
+                    Text("Updated \(stamp)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
             if atRisk > 0 {
                 Label(atRisk == 1 ? "1 thesis at risk" : "\(atRisk) theses at risk", systemImage: "exclamationmark.triangle")
                     .font(.footnote.weight(.semibold))
@@ -877,13 +940,16 @@ struct ProactiveAgentView: View {
     // MARK: 1. Portfolio-Aware Gate
 
     private func gateSection(_ gate: ProactiveGateSection) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let visibleItems = onlyPings ? gate.items.filter(\.shouldPing) : gate.items
+        return VStack(alignment: .leading, spacing: 12) {
+            Toggle("High-priority alerts only", isOn: $onlyPings)
+                .font(.subheadline)
             if gate.benchmark.totalLabeled > 0 {
                 DisclosureGroup("Feedback") {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(gate.benchmark.totalLabeled) rated · \(gate.benchmark.useful) useful · \(gate.benchmark.acted) acted on · \(gate.benchmark.noise) noise")
                         if let precision = gate.benchmark.signalPrecision {
-                            Text("\(Int((precision * 100).rounded()))% signal precision")
+                            Text("\(Int((precision * 100).rounded()))% signal precision" + (gate.benchmark.pingPrecision.map { " · \(Int(($0 * 100).rounded()))% alert precision" } ?? ""))
                         }
                     }
                     .font(.caption.monospacedDigit())
@@ -894,14 +960,14 @@ struct ProactiveAgentView: View {
                 .font(.subheadline)
             }
 
-            if gate.items.isEmpty {
-                ContentUnavailableView("No matching headlines yet", systemImage: "newspaper",
+            if visibleItems.isEmpty {
+                ContentUnavailableView(onlyPings ? "No high-priority alerts yet" : "No matching headlines yet", systemImage: "newspaper",
                                        description: Text("Check back for coverage of your holdings and watchlist."))
             } else {
-                ForEach(gate.items) { item in
+                ForEach(visibleItems) { item in
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            if let url = URL(string: item.url) { openURL(url) }
+                            openInApp(storyID: item.storyId, urlString: item.url, title: item.title)
                         } label: {
                             Text(item.title)
                                 .font(.headline)
@@ -909,7 +975,9 @@ struct ProactiveAgentView: View {
                                 .multilineTextAlignment(.leading)
                         }
                         .buttonStyle(.plain)
-                        Text(item.source).font(.caption).foregroundStyle(.secondary)
+                        Text([item.source, shortStamp(item.publishedAt)].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         let reason = item.displayReason
                         if !reason.isEmpty {
                             Text(reason).font(.subheadline).foregroundStyle(.secondary)
@@ -923,7 +991,7 @@ struct ProactiveAgentView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
-                    if item.id != gate.items.last?.id { Divider() }
+                    if item.id != visibleItems.last?.id { Divider() }
                 }
             }
         }
@@ -970,6 +1038,9 @@ struct ProactiveAgentView: View {
                             Button { editingThesis = thesis } label: {
                                 Image(systemName: "pencil").font(.caption)
                             }
+                            Button(role: .destructive) { deletingThesisSymbol = thesis.symbol } label: {
+                                Image(systemName: "trash").font(.caption)
+                            }
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Why own").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
@@ -982,16 +1053,23 @@ struct ProactiveAgentView: View {
                         if !thesis.recentEvidence.isEmpty {
                             Divider()
                             ForEach(thesis.recentEvidence.prefix(2)) { ev in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Image(systemName: ev.stance == "threatens" ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(ev.stance == "threatens" ? .red : .green)
-                                        .padding(.top, 2)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(ev.headline).font(.caption.weight(.medium))
-                                        Text(ev.summary).font(.caption2).foregroundStyle(.secondary)
+                                Button {
+                                    openInApp(urlString: ev.url, title: ev.headline)
+                                } label: {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Image(systemName: ev.stance == "threatens" ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(ev.stance == "threatens" ? .red : .green)
+                                            .padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(ev.headline).font(.caption.weight(.medium)).foregroundStyle(.primary).multilineTextAlignment(.leading)
+                                            Text([ev.source, shortStamp(ev.publishedAt), ev.summary].compactMap { $0 }.joined(separator: " · "))
+                                                .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                                        }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1018,7 +1096,7 @@ struct ProactiveAgentView: View {
         VStack(alignment: .leading, spacing: 12) {
             if rotation.signals.isEmpty {
                 ContentUnavailableView("No active rotation signals", systemImage: "arrow.triangle.2.circlepath",
-                                       description: Text("Macro news across rates, dollar, oil, and crypto rules will map into sector ETF moves and Finviz flows here."))
+                                       description: Text("Macro news across rates, dollar, oil, and crypto rules will map into sector ETF moves and flow data here."))
             } else {
                 ForEach(rotation.signals) { sig in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1051,6 +1129,10 @@ struct ProactiveAgentView: View {
                         HStack(spacing: 10) {
                             Text("Insiders: \(sig.insiderFlowBias.capitalized)").font(.caption2).foregroundStyle(.secondary)
                             Text("Institutions: \(sig.institutionalFlowBias.capitalized)").font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            if let stamp = shortStamp(sig.asOf) {
+                                Text(stamp).font(.caption2).foregroundStyle(.tertiary)
+                            }
                         }
                     }
                     .padding(13)
@@ -1067,7 +1149,7 @@ struct ProactiveAgentView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Next $10 deposit: \(picks.nextDepositDate)").font(.subheadline.weight(.semibold))
-                    Text("Drafts one buy or rebalance · place manually in Robinhood").font(.caption).foregroundStyle(.secondary)
+                    Text("Drafts one buy or rebalance · place manually in your brokerage").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Draft") {
@@ -1103,7 +1185,7 @@ struct ProactiveAgentView: View {
                             Button {
                                 Task { await store.setPickStatus(id: pick.id, status: "placed") }
                             } label: {
-                                Label(pick.status == "placed" ? "Placed in Robinhood" : "Mark Placed", systemImage: "checkmark.circle")
+                                Label(pick.status == "placed" ? "Marked Placed" : "Mark Placed", systemImage: "checkmark.circle")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
@@ -1152,6 +1234,11 @@ struct ProactiveAgentView: View {
                             } else {
                                 Text(entry.entryStatus).font(.caption2).foregroundStyle(.secondary)
                             }
+                        }
+                        if let stamp = shortStamp(entry.calledAt) {
+                            Text("Called \(stamp)")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
                         }
                         Text(entry.rationale).font(.caption).foregroundStyle(.secondary)
                         HStack(spacing: 12) {

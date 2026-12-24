@@ -33,7 +33,8 @@ nonisolated enum ArticleExtractor {
     static func article(html: String, baseURL: URL) async -> Result {
         guard let found = await ArticleModel.shared.paragraphs(in: html) else { return extract(html: html, baseURL: baseURL) }
         var paragraphs = clean(found, minimum: 0)
-        if !Summarizer.rendersFirst(baseURL), ArticleQuality.assess(paragraphs.joined(separator: "\n")) != .usable {
+        let text = paragraphs.joined(separator: "\n")
+        if !Summarizer.rendersFirst(baseURL), !ArticleQuality.needsSignIn(text), ArticleQuality.assess(text) != .usable {
             let page = extract(html: html, baseURL: baseURL)
             if page.complete, ArticleQuality.assess(page.text) == .usable { return page }
         }

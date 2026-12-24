@@ -1,0 +1,10 @@
+[Unit]
+Description=Save Newswire next-day forecasts after the close and before the open
+
+[Timer]
+OnCalendar=Mon..Fri 19:50 America/New_York
+OnCalendar=Mon..Fri 08:30 America/New_York
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

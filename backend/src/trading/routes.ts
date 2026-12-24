@@ -19,11 +19,16 @@ import {
 import { getTradingRisk } from './risk';
 import { getNewsEventStudy } from './event-study';
 import { runDbPortfolioBacktest } from './portfolio-backtest';
+import { confirmedReportDate } from '../data';
+import { nextDayForecast, nextDayScorecard, runNextDay } from './next-day';
+import { yahooIntraday } from './intraday';
+import { saveLessons } from './next-day-learner';
+import { saveReactions, storyImpact } from './story-impact';
 
 export function isTradingWriterRoute(path: string, method: string): boolean {
   if (!path.startsWith('/v1/trading/')) return false;
   if (method === 'GET') return false;
-  return path === '/v1/trading/bars';
+  return path === '/v1/trading/bars' || path === '/v1/trading/next-day/run' || path === '/v1/trading/next-day/learn';
 }
 
 export async function handleTradingRoute(
@@ -60,6 +65,31 @@ export async function handleTradingRoute(
     const horizon = cleanHorizon(url.searchParams.get('horizon'), '5d');
     const fetchMissing = url.searchParams.get('fetch') !== '0';
     return Response.json(await predictForSymbol(db, sym, { horizon, readOnly: true, fetchMissing }));
+  }
+
+  if (path === '/v1/trading/next-day' || path === '/v1/trading/next-day/scorecard') {
+    if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    return Response.json(path.endsWith('/scorecard') ? await nextDayScorecard(db) : await nextDayForecast(db, cleanTradingSymbol(url.searchParams.get('symbol') ?? 'SPY'), { reportDate: confirmedReportDate }));
+  }
+
+  if (path === '/v1/trading/next-day/learn') {
+    if (request.method !== 'POST') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const [lessons, reactions] = [await saveLessons(db, Date.now(), yahooIntraday), await saveReactions(db, Date.now(), yahooIntraday)];
+    return Response.json({ lessons, reactions });
+  }
+
+  if (path === '/v1/trading/story-impact') {
+    if (request.method !== 'GET') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const story = url.searchParams.get('story')?.slice(0, 80), symbol = url.searchParams.get('symbol');
+    if (!story && !symbol) return Response.json({ error: { code: 'invalid_request', message: 'Give a story or a symbol' } }, { status: 400 });
+    const impact = await storyImpact(db, story ? { story } : { symbol: cleanTradingSymbol(symbol) }, yahooIntraday, (s) => nextDayForecast(db, s, { reportDate: confirmedReportDate }));
+    return impact ? Response.json(impact) : Response.json({ error: { code: 'no_story', message: 'No story to judge' } }, { status: 404 });
+  }
+
+  if (path === '/v1/trading/next-day/run') {
+    if (request.method !== 'POST') return Response.json({ error: { code: 'method_not_allowed', message: 'Method not allowed' } }, { status: 405 });
+    const body = (await readBody(request).catch(() => ({}))) as { symbols?: string[] };
+    return Response.json(await runNextDay(db, { symbols: Array.isArray(body?.symbols) ? body.symbols : undefined, reportDate: confirmedReportDate }));
   }
 
   if (path === '/v1/trading/signals') {

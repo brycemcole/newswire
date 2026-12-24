@@ -166,6 +166,7 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
     private(set) var catalysts: [ChartCatalyst] = []
 
     func loadCatalysts() async {
+        let symbol = self.symbol
         #if DEBUG
         if CommandLine.arguments.contains("-chartCatalystPreview") {
             catalysts = (0..<90).compactMap { step in
@@ -186,7 +187,6 @@ nonisolated private final class RSSItems: NSObject, XMLParserDelegate {
             return
         }
         let api = NewswireAPI(baseURL: url)
-        let symbol = self.symbol
         async let urgent = try? api.page(limit: 100, category: "", query: "", filters: [.ticker(symbol), .priority("urgent")])
         async let breaking = try? api.page(limit: 100, category: "", query: "", filters: [.ticker(symbol), .priority("breaking")])
         let pages = await [urgent, breaking]

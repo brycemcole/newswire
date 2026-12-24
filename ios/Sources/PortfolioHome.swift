@@ -94,6 +94,18 @@ struct PortfolioHome: View {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     VStack(alignment: .leading, spacing: 18) {
                         if sample { sampleBanner }
+                        if !sample, let warning = syncWarning {
+                            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        } else if !sample, let updated = store.snapshot.updated {
+                            Text("Synced \(updated.formatted(.relative(presentation: .named)))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         header(sample: sample, accounts: currentAccounts, snapshot: scopeSnapshot, liveToday: today)
                     }
                     movers(lines)
@@ -458,9 +470,36 @@ struct PortfolioHome: View {
 
     // MARK: Tools
 
+    private var staleItems: [PlaidItem] { store.activeItems.filter { store.snapshot.isStale($0.id) } }
+
+    private var syncWarning: String? {
+        let scope = staleItems.filter { account == nil || $0.id == account?.item }
+        guard !scope.isEmpty else { return nil }
+        let known = scope.compactMap { item in store.snapshot.syncedAt(item: item.id).map { (item.institution, $0) } }
+        let unknown = scope.filter { store.snapshot.syncedAt(item: $0.id) == nil }.map(\.institution)
+        var parts: [String] = []
+        if let oldest = known.map(\.1).min() {
+            let names = known.map(\.0).joined(separator: ", ")
+            parts.append("\(names) didn't refresh. Oldest retained values are from \(oldest.formatted(.relative(presentation: .named))).")
+        }
+        if !unknown.isEmpty {
+            parts.append("\(unknown.joined(separator: ", ")) has no recorded successful sync time.")
+        }
+        return parts.joined(separator: " ")
+    }
+
     private func tools(sample: Bool, accounts: [PortfolioAccount]) -> some View {
         let agent = ProactiveAgentStore.shared
+        let desk = TradingDeskStore.shared
         return VStack(spacing: 0) {
+            NavigationLink { TradingDeskView().dockClearance() } label: {
+                toolRow("Predictions & Paper Desk", desk.compactSummary, icon: "chart.xyaxis.line", tint: .wireAccent)
+            }
+            Divider().padding(.leading, 52)
+            NavigationLink { QuantForecastView(pushed: true).dockClearance() } label: {
+                toolRow("Index Return Forecasts", "1d, 1w & 1m return distributions and volatility regime", icon: "waveform.path.ecg", tint: .wireAccent)
+            }
+            Divider().padding(.leading, 52)
             NavigationLink { ProactiveAgentView() } label: {
                 toolRow("Proactive Agent", agent.compactSummary, icon: "shield.lefthalf.filled", tint: agent.atRiskThesisCount > 0 ? .orange : .wireAccent)
             }

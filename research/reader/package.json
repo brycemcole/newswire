@@ -1,0 +1,10 @@
+{
+  "name": "reader-comparisons",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mozilla/readability": "0.6.0",
+    "linkedom": "0.18.15",
+    "webxtract": "0.0.3"
+  }
+}

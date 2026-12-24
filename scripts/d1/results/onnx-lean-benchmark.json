@@ -1,0 +1,64 @@
+{
+  "runtime": "onnx-only (zero PyTorch / transformers)",
+  "live_95m_previous_2tier": {
+    "window": "2026-12-22T07:38:48Z..09:14Z",
+    "total_ok": 276,
+    "errors": 0,
+    "fallbacks": 0,
+    "tasks": {
+      "impact-detail": { "model": "bge-base-int8", "n": 14, "p50_ms": 20, "p95_ms": 66, "max_ms": 66 },
+      "topic": { "model": "bge-base-int8", "n": 120, "p50_ms": 35, "p95_ms": 176, "max_ms": 240 },
+      "market": { "model": "bge-base-v2-fp32", "n": 64, "p50_ms": 46, "p95_ms": 105, "max_ms": 155 },
+      "detail_3": { "model": "bge-base-v2-fp32", "n": 41, "p50_ms": 51, "p95_ms": 91, "max_ms": 97 },
+      "detail_mixed": { "model": "bge-base-v2-fp32+d1-ft-v1", "n": 13, "p50_ms": 1021, "p95_ms": 1808, "max_ms": 1808 },
+      "duplicate": { "model": "d1-ft-v1", "n": 24, "p50_ms": 768, "p95_ms": 1320, "max_ms": 1445 }
+    }
+  },
+  "duplicate_benchmark_vs_jev_1_14_0": {
+    "eval_n": 52,
+    "ref_dist": { "new": 41, "same_0": 10, "same_1": 1 },
+    "models": [
+      { "model": "d1-ft-v1-pytorch-fp32", "p50_ms": 575.7, "p95_ms": 1323.4, "acc": 0.8462, "hits": 44 },
+      { "model": "d1-ft-v1-ort-int8", "p50_ms": 121.3, "p95_ms": 200.8, "acc": 0.7885, "hits": 41 },
+      { "model": "cross-encoder/stsb-distilroberta-base", "auc": 0.7698, "best_acc": 0.8654, "loo_acc": 0.8269 },
+      { "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "auc": 0.8314, "best_acc": 0.8462, "loo_acc": 0.8462 },
+      { "model": "cross-encoder/quora-distilroberta-base", "auc": 0.8431, "best_acc": 0.9038, "loo_acc": 0.9038 },
+      { "model": "BAAI/bge-base-en-v1.5", "auc": 0.9575, "best_acc": 0.9231, "loo_acc": 0.8846 },
+      { "model": "bge-small-en-v1.5-fp32", "p50_ms": 36.9, "p95_ms": 163.7, "auc": 0.9531, "best_acc": 0.9231, "loo_acc": 0.9038 },
+      { "model": "bge-small-en-v1.5-int8", "size_mb": 69.5, "p50_ms": 16.9, "p95_ms": 61.6, "auc": 0.9692, "oos_local_fit_th": 0.76, "oos_local_fit_acc": 0.9038, "loo_acc": 0.9231, "deployed_th": 0.75, "acc_at_th": 0.9231, "dist_at_th": { "new": 41, "same_0": 9, "same_1": 2 } }
+    ]
+  },
+  "relevance_benchmark": {
+    "teacher_n": 2000,
+    "teacher_dist": { "financial": 1049, "incidental": 951 },
+    "logged_eval_n": 50,
+    "colab_t4_cost_units": 0.03,
+    "models": [
+      { "model": "d1-ft-v1-pytorch-fp32", "p50_ms": 720.3, "p95_ms": 1266.4, "logged_acc": 0.9184, "n": 49 },
+      { "model": "d1-ft-v1-ort-int8", "p50_ms": 150.0, "p95_ms": 271.1, "logged_acc": 0.8571, "n": 49 },
+      { "model": "bge-small-int8-zs-cosine", "p50_ms": 7.5, "auc": 0.6655, "logged_acc": 0.66 },
+      { "model": "bge-small-frozen-probe", "teacher_val_acc": 0.935, "auc": 0.8497, "logged_acc": 0.8 },
+      { "model": "bge-small-rel-fp32", "size_mb": 133.1, "teacher_val_acc": 0.94, "auc": 0.8939, "logged_acc": 0.84, "d1_hits": "27/33", "ts_hits": "2/3", "outcome": "DEPLOYED" },
+      { "model": "bge-small-rel-int8", "size_mb": 69.5, "auc": 0.88, "logged_acc": 0.8, "d1_hits": "25/33", "ts_hits": "2/3", "outcome": "dropped" }
+    ]
+  },
+  "deployed_onnx_only": {
+    "load_ms": 1847.2,
+    "memory_current_bytes": 1868218368,
+    "memory_peak_bytes": 2000437248,
+    "memory_swap_bytes": 0,
+    "warm_http_smoke_ms": {
+      "impact_detail": 11.1,
+      "topic": 28.7,
+      "market": 24.2,
+      "detail_3": 43.6,
+      "detail_4_mixed": 61.9,
+      "duplicate": 21.7,
+      "dict_state": 150.9
+    },
+    "first_live_ms": {
+      "topic": 37,
+      "market": 26
+    }
+  }
+}

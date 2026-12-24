@@ -110,8 +110,9 @@ enum AppTab: Hashable { case today, portfolio, search }
 
 struct AppTabs: View {
     @State private var navigator = AppNavigator.shared
-    // Cancel restores the previous tab. Rejecting that selection reactivates Search.
     private var selection: Binding<AppTab> { Binding(get: { navigator.tab }, set: { navigator.select($0) }) }
+
+    init() { ProminentSearchTab.install }
 
     var body: some View {
         TabView(selection: selection) {
@@ -125,8 +126,8 @@ struct AppTabs: View {
                 MarketSearchTab().environment(\.askTab, .search)
             }
         }
-        // Search-tab activation is what puts Search in its own button at the trailing end of the tab bar.
-        .tabViewSearchActivation(.searchTabSelection)
+        // Don't add tabViewSearchActivation(.searchTabSelection): closing search would then restore the previous tab
+        // instead of staying on Markets. ProminentSearchTab keeps the search field at the bottom without it.
         .environment(navigator)
         .environment(\.marketSearchTab, true)
         .onOpenURL { navigator.open(url: $0) }
@@ -139,6 +140,9 @@ struct AppTabs: View {
                 case "search": navigator.select(.search)
                 default: navigator.select(.today)
                 }
+            }
+            if let index = CommandLine.arguments.firstIndex(of: "-openURL"), let url = CommandLine.arguments.dropFirst(index + 1).first.flatMap(URL.init(string:)) {
+                navigator.open(url: url)
             }
         }
         #endif
@@ -154,6 +158,23 @@ struct AppTabs: View {
     private func outlined(_ title: String, _ symbol: String) -> some View {
         Label(title, systemImage: symbol).environment(\.symbolVariants, .none)
     }
+}
+
+/// SwiftUI gives a tab one role, so a search tab can't also be the prominent one: each TabView update clears UIKit's
+/// `prominentTabIdentifier`, and Search then loses its field. While no tab is prominent, this makes it the search tab.
+private enum ProminentSearchTab {
+    static let install: Void = {
+        guard #available(iOS 27.0, *) else { return }
+        let selector = #selector(UITabBarController.setProminentTabIdentifier(_:animated:))
+        guard let method = class_getInstanceMethod(UITabBarController.self, selector) else { return }
+        typealias Setter = @convention(c) (UITabBarController, Selector, NSString?, Bool) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Setter.self)
+        let replacement: @convention(block) (UITabBarController, NSString?, Bool) -> Void = { controller, identifier, animated in
+            let search = controller.tabs.first { $0 is UISearchTab }?.identifier
+            original(controller, selector, identifier ?? search as NSString?, animated)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(replacement))
+    }()
 }
 
 private struct AskTabKey: EnvironmentKey { static let defaultValue = AppTab.today }

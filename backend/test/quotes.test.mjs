@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const source = (await build({ entryPoints: ['src/quotes.ts'], bundle: true, format: 'esm', write: false })).outputFiles[0].text;
-const { resolve, shape, withOvernight } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+const { candidates, resolve, shape, withOvernight } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 
 test('articles link named companies and leave unrelated names unlinked', async t => {
   const listings = [
@@ -25,6 +25,14 @@ test('articles link named companies and leave unrelated names unlinked', async t
   ]) {
     assert.deepEqual((await resolve(title)).map(mention => mention.symbol).sort(), [...symbols].sort(), title);
   }
+});
+
+test('abbreviated months are not company names', () => {
+  const found = candidates('AI Top 20 for Nov 25: Nvidia, OpenAI and more');
+  assert.ok(!found.includes('Nov'));
+  assert.ok(!found.includes('Nov 25'));
+  assert.ok(candidates('Nov. 25 Dec 3, 2026 Jan 9 Sept 12 roundup').every(phrase => !/^(?:nov|dec|jan|sept)/i.test(phrase)));
+  assert.ok(candidates('Novartis rallies').includes('Novartis') && candidates('Marathon Digital rallies').includes('Marathon Digital'));
 });
 
 test('quote shape separates the regular session from after hours', () => {

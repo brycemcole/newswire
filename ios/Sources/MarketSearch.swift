@@ -855,6 +855,7 @@ struct MarketSearchSheet: View, Equatable {
             .animation(.easeOut(duration: 0.18), value: listings)
         }
         .scrollDismissesKeyboard(.interactively)
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .modifier(SearchSky(page: page))
     }
 
@@ -921,6 +922,7 @@ struct MarketSearchSheet: View, Equatable {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .modifier(SearchSky(page: page))
     }
 
@@ -943,6 +945,7 @@ struct MarketSearchSheet: View, Equatable {
         }
         .scrollDisabled(detent == .peek)
         .scrollDismissesKeyboard(.interactively)
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .modifier(SearchSky(page: page))
     }
 
@@ -1329,6 +1332,7 @@ struct MarketSearchTab: View {
         }
         .environment(\.feedStore, FeedStore.shared)
         .environment(\.openURL, OpenURLAction { InAppWeb.handle($0) })
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .asksAbout(.markets)
     }
 

@@ -16,6 +16,7 @@ import { fallbackVerdict, selectFallback, watchedSymbols } from '../headline-fal
 import { devices } from '../apns.mjs';
 import { token } from '../publish.mjs';
 import { canonicalUrl, dedupeCandidates, exactDuplicate, nearIdentical, recordDedupe } from '../headline-dedupe.mjs';
+import { impactQuestions } from '../impact-questions.mjs';
 
 export const id = 'headlines';
 
@@ -42,10 +43,10 @@ export const topicQuestion = {
 export const detailQuestions = {
   relevance: {
     criteria: {
-      financial: 'Concrete financial/economic development (earnings, guidance, deals, financing, macro data, monetary/fiscal/trade policy, sanctions affecting trade/energy, shipping disruption, or war/peace with clear supply/economic risk) backed by attributed reporting, filings, data or official statements. Not rumors or speculation.',
-      incidental: 'General politics, diplomacy, military logistics, weapons deliveries, intelligence sharing, battlefield updates or rhetoric without concrete financial/economic evidence. Mentioning a company or country alone is insufficient.',
+      financial: 'Concrete financial, trade, supply, or economic development—including earnings, guidance, deals, financing, macro data, monetary/fiscal/trade policy, trade/energy sanctions, attacks on or disruption of oil tankers, commercial shipping, ports, chokepoints, or energy/power infrastructure, or war/peace with clear supply or economic risk—backed by attributed reporting, filings, data or official statements. Not rumors or speculation.',
+      incidental: 'General politics, diplomacy, military logistics, weapons deliveries, intelligence sharing, battlefield updates or rhetoric without concrete financial, trade, shipping, or energy/supply evidence. Mentioning a company or country alone is insufficient.',
     },
-    instructions: 'Does the supplied reporting itself establish concrete financial relevance? Do not invent hypothetical market impact.',
+    instructions: 'Does the supplied reporting itself establish concrete financial, trade, shipping, or energy/supply relevance? Do not invent hypothetical market impact.',
   },
   format: {
     criteria: {
@@ -56,7 +57,7 @@ export const detailQuestions = {
   },
   priority: {
     criteria: {
-      breaking: 'Rare major shock a US markets trader needs an immediate alert for: market crash/halt, Fed/Treasury decision, major US data, major war escalation with concrete economic/supply risk, landmark US financial ruling, death/ouster of an iconic business leader/megacap CEO, or event moving US stocks, yields, dollar or oil now. Not routine military/diplomatic updates.',
+      breaking: 'Rare major shock with immediate broad impact on US markets, macro/Fed policy, oil/energy supply, or a mega-cap US public company: market crash/halt, Fed/Treasury crisis decision, major US macro surprise, major war escalation disrupting shipping/energy, landmark US financial ruling, major trade/tariff escalation, or sudden departure/incapacitation of a mega-cap US public CEO or central bank head. Must move or threaten US stocks, yields, dollar, or oil broadly. Not private-company or crypto founder disputes, routine military/diplomatic updates, or narrow company gossip.',
       urgent: 'Significant time-sensitive US corporate/policy news or foreign news with a clear US market channel worth reading today, not worth interrupting for.',
       normal: 'Routine coverage, analysis, features, incremental updates, or local foreign incidents without a clear US market channel.',
     },
@@ -92,6 +93,7 @@ const formats = new Set(config.skip_sections ?? ['video', 'videos', 'live', 'liv
 const quotePage = /stock price,?\s*news,?\s*quote\s*(?:&|and)\s*history$|latest stock news\s*(?:&|and)\s*headlines$|stock forecasts?$|price target\s*(?:&|and)\s*analyst|interactive stock chart|^earnings calendar for\b|^-\s*(?:yahoo|ap news|reuters)|^meta_title_|^associated press news:\s*breaking|^sports\s*-/i;
 const regionalYahoo = /^yahoo!?\s*finance\s+(?:canada|australia|singapore|uk|india|hong kong|nz|new zealand)/i;
 const skipCulturePublishers = /^(?:defector|aftermath|hell gate|flaming hydra|range media)$/i;
+const lowSignalPublishers = /^(?:seeking alpha|motley fool|the motley fool|benzinga|tipranks|zacks|investorplace|simply wall st|business insider|pr newswire|globenewswire|business wire)$/i;
 const generalNewsPublishers = /^(?:cbs news|abc news|pbs newshour|npr|the guardian|washington post|sky news|bbc|al jazeera|techcrunch|business insider|the verge|404 media)$/i;
 export const watchlistSignal = /\b(?:stock|stocks|s&p|nasdaq|dow|equit|market|markets|wall street|rally|selloff|sell-off|rout|futures|bond|bonds|yield|yields|treasury|treasuries|fed|federal reserve|powell|fomc|ecb|boj|boe|pboc|central bank|rate|rates|inflation|cpi|pce|ppi|gdp|jobs|payroll|unemployment|recession|economy|economic|consumer|retail sales|manufacturing|pmi|tariff|tariffs|trade|sanction|sanctions|export control|embargo|oil|crude|brent|wti|opec|gas|lng|energy|pipeline|refiner|tanker|hormuz|red sea|suez|shipping|freight|war|strike|strikes|attack|attacks|missile|drone|iran|israel|russia|ukraine|china|taiwan|gulf|houthi|nato|ceasefire|peace|protest|protests|bank|banks|banking|credit|loan|lending|default|bankruptcy|liquidity|debt|earnings|revenue|profit|eps|guidance|forecast|outlook|quarter|q[1-4]|merger|acquisition|buyout|ipo|layoff|layoffs|job cuts|antitrust|doj|ftc|sec|ai|openai|anthropic|nvidia|tsmc|asml|apple|microsoft|google|alphabet|amazon|meta|tesla|jpmorgan|goldman|dimon|buffett|semiconductor|chip|chips|data center|dollar|yen|euro|yuan|gold|copper|commodity|commodities|bitcoin|crypto|deficit|shutdown|budget|stimulus|housing|home|homes|builder|mortgage|airline|boeing|ceo|cfo|chief executive|midterm|midterms|election|senate|house|poll|funding|valuation)\b/i;
 
@@ -237,10 +239,23 @@ export function balanceHeadlines(events, maxX = config.max_x_per_run ?? 2, { pub
     .filter(event => !event.tags.includes('x') || xCount++ < maxX);
 }
 
+// Daily or weekly roundups ("AI Top 20 for Nov 25", "Morning digest", "Week in review") collect many items and report no single new event,
+// so they are features however the classifier scores their urgency.
+export function isDigest(title) {
+  return /\b(?:top\s+\d+|\d+\s+(?:things|stories|links)|(?:daily|weekly|morning|evening|market|news|ai)\s+(?:digest|round-?up|recap|wrap|briefing|newsletter)|round-?ups?|digest|week in review|what you missed)\b/i.test(title)
+    || /^(?:the\s+)?(?:daily|weekly)\b/i.test(title);
+}
+
 export function acceptedTopic(answers, { x = false, minimum = config.min_confidence ?? 0.7 } = {}) {
   const topic = classified.find(candidate => candidate.id === answers.topic?.choice);
-  if (!topic || !(answers.topic.confidence >= minimum) || !answers.format || !(answers.format.confidence >= minimum)) return null;
-  if ((x || topic.id === 'geopolitical-security') && (answers.relevance?.choice !== 'financial' || !(answers.relevance.confidence >= minimum))) return null;
+  const formatMin = answers.format?.choice === 'news' && answers.priority?.confidence >= minimum && ['breaking', 'urgent'].includes(answers.priority?.choice)
+    ? Math.min(minimum, 0.55)
+    : minimum;
+  if (!topic || !(answers.topic.confidence >= minimum) || !answers.format || !(answers.format.confidence >= formatMin)) return null;
+  const systemicGeopolitics = !x && topic.id === 'geopolitical-security' && answers.format.choice === 'news'
+    && answers.significance?.choice === 'systemic-event' && answers.significance?.confidence >= minimum
+    && answers.relevance?.choice !== 'incidental';
+  if ((x || topic.id === 'geopolitical-security') && !systemicGeopolitics && (answers.relevance?.choice !== 'financial' || !(answers.relevance.confidence >= minimum))) return null;
   if (topic.id === 'options-flow' && (answers.evidence?.choice !== 'attributed' || !(answers.evidence.confidence >= minimum))) return null;
   return answers.format.choice === 'news' || (topic.allow_analysis && (!x || topic.allow_x_analysis) && answers.format.choice === 'feature') ? topic.id : null;
 }
@@ -396,6 +411,7 @@ export async function run({ lookbackHours, tier } = {}) {
           ...(onTopic || entry.matched.length ? await ask(text, detailFor(entry.item, topic.choice)) : {}),
           ...(onTopic && topic.choice === 'options-flow' ? await ask(classificationText(entry.item, { full: true }), optionsFlowQuestion) : {}),
         };
+        if (answers.format && isDigest(entry.item.title)) answers.format = { choice: 'feature', confidence: 1 };
         const verdict = {
           topic: acceptedTopic(answers, { x: entry.item.x, minimum }),
           format: answers.format?.choice ?? null,
@@ -489,10 +505,29 @@ export async function run({ lookbackHours, tier } = {}) {
     const labels = matched.map(topic => topic.label ?? topic.id).join(', ');
     const when = new Date(item.stamp).toISOString().replace('T', ' ').slice(0, 16);
     const flow = matched.some(topic => topic.id === 'options-flow');
-    let effectivePriority = flow ? 'normal' : priority ?? best.priority ?? 'normal';
-    const velocityEscalated = !flow && !item.x && format === 'news' && significance !== 'routine-company-update'
+    const lowSignal = lowSignalPublishers.test(item.publisher ?? '');
+    let effectivePriority = flow ? 'normal' : priority ?? (best.priority === 'breaking' ? 'normal' : best.priority) ?? 'normal';
+    const velocityEscalated = !flow && !item.x && !lowSignal && format === 'news' && significance !== 'routine-company-update'
       && velocity?.highVelocity && effectivePriority === 'urgent';
     if (velocityEscalated) effectivePriority = 'breaking';
+    let marketImpact = verdicts[key]?.marketImpact;
+    if (effectivePriority === 'breaking' && marketImpact === undefined) {
+      const marketRes = await ask(classificationText(item), { market: impactQuestions.market }).catch(() => null);
+      if (marketRes?.market?.choice && Number.isFinite(marketRes.market.confidence)) {
+        marketImpact = { choice: marketRes.market.choice, confidence: marketRes.market.confidence };
+        if (verdicts[key]) verdicts[key].marketImpact = marketImpact;
+        await checkpoint().catch(() => {});
+      }
+    }
+    const marketTags = [];
+    if (marketImpact?.choice === 'none' && marketImpact.confidence >= 0.75) {
+      if (effectivePriority === 'breaking') {
+        effectivePriority = significance === 'material-company-event' && !lowSignal ? 'urgent' : 'normal';
+      }
+      marketTags.push('low-market-impact');
+    } else if (['higher', 'lower'].includes(marketImpact?.choice) && marketImpact.confidence >= 0.5) {
+      marketTags.push('market-moving');
+    }
     events.push({
       key,
       title: item.title,
@@ -506,7 +541,7 @@ export async function run({ lookbackHours, tier } = {}) {
       category: best.category ?? 'general',
       priority: effectivePriority,
       tickers: [],
-      tags: [...new Set(['deterministic', item.x ? 'x' : 'headlines', ...matched.map(topic => topic.id), ...(significance ? [significance] : []), ...(format === 'feature' ? ['feature'] : []), ...(velocity?.highVelocity ? ['corroborated-velocity'] : [])])],
+      tags: [...new Set(['deterministic', item.x ? 'x' : 'headlines', ...matched.map(topic => topic.id), ...(significance ? [significance] : []), ...(format === 'feature' ? ['feature'] : []), ...(velocity?.highVelocity ? ['corroborated-velocity'] : []), ...marketTags])],
     });
   }
 

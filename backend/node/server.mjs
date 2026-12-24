@@ -10,7 +10,7 @@ import { timingSafeEqual } from 'node:crypto';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const dataDir = process.env.NEWSWIRE_DATA ?? join(homedir(), '.local', 'share', 'newswire-server');
 const port = Number(process.env.PORT ?? 8787);
-const webDir = process.env.NEWSWIRE_WEB ?? join(here, '..', '..', 'web');
+const publicDir = join(here, '..', 'public');
 
 const plain = value => value === undefined ? null : typeof value === 'boolean' ? Number(value) : value instanceof ArrayBuffer ? new Uint8Array(value) : value;
 
@@ -65,12 +65,11 @@ export async function migrate(db, dir) {
   }
 }
 
-const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
+const types = { '.json': 'application/json' };
 const assets = {
   async fetch(request) {
-    let path = normalize(decodeURIComponent(new URL(request.url).pathname)).replace(/^(\.\.[/\\])+/, '');
-    if (path.endsWith('/')) path += 'index.html';
-    try { return new Response(await readFile(join(webDir, path)), { headers: { 'Content-Type': types[extname(path)] ?? 'application/octet-stream' } }); }
+    const path = normalize(decodeURIComponent(new URL(request.url).pathname)).replace(/^(\.\.[/\\])+/, '');
+    try { return new Response(await readFile(join(publicDir, path)), { headers: { 'Content-Type': types[extname(path)] ?? 'application/octet-stream' } }); }
     catch { return new Response('Not found', { status: 404 }); }
   },
 };

@@ -128,10 +128,12 @@ export async function runStockAlerts() {
   const directory = join(homedir(), '.config', 'newswire');
   const file = join(directory, 'stock-alert-state.json');
   const state = JSON.parse(await readFile(file, 'utf8').catch(() => '{}'));
+  const missing = state.__missing && typeof state.__missing === 'object' ? { ...state.__missing } : {};
   const jwt = await credentials();
   let delivered = 0;
   let liveUpdates = 0;
   const failures = [];
+  const unusableEnvironments = new Set();
   const sessionDevices = targets.filter(d => JSON.parse(d.session_alerts ?? '[]').length);
   if (sessionDevices.length) {
     let schedule;
@@ -162,8 +164,12 @@ export async function runStockAlerts() {
     }
   }
   for (const symbol of symbols) {
+    if ((symbol.match(/\./g)?.length ?? 0) >= 2) continue;
+    const skippedUntil = missing[symbol]?.until ?? 0;
+    if (Date.now() < skippedUntil) continue;
     try {
       const quote = await liveQuote(symbol);
+      delete missing[symbol];
       for (const device of targets.filter(d => JSON.parse(d.stock_symbols ?? '[]').includes(symbol) || JSON.parse(d.price_watches ?? '[]').some(w => w.symbol === symbol))) {
         const deviceKey = `stocks:${device.token}`;
         const deviceState = state[deviceKey]?.values ?? {};
@@ -191,23 +197,33 @@ export async function runStockAlerts() {
           }
         }
         for (const event of events) {
+          if (unusableEnvironments.has(device.environment)) continue;
           const client = connect(device.environment === 'sandbox' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com');
           client.on('error', () => {});
           const result = await send(client, jwt, device, { aps: { alert: { body: event.title }, sound: 'default', 'thread-id': `stock:${symbol}` }, symbol });
           client.close();
-          if (result.status !== 200) { failures.push(`stock push ${result.status} ${result.reason ?? ''}`); continue; }
+          if (result.status !== 200) {
+            if (result.reason === 'BadEnvironmentKeyInToken') unusableEnvironments.add(device.environment);
+            failures.push(`stock push ${device.environment} ${result.status} ${result.reason ?? ''}`.trim());
+            continue;
+          }
           for (const key of event.marks) deviceState[key] = { at: new Date().toISOString(), ...(event.quoteAt ? { quoteAt: event.quoteAt, armed: false } : {}) };
           delivered++;
         }
         state[deviceKey] = { at: new Date().toISOString(), values: Object.fromEntries(Object.entries(deviceState).filter(([key, value]) => key.startsWith('session:') ? JSON.parse(device.session_alerts ?? '[]').some(a => key.startsWith(`session:${a.id}:`)) : key.startsWith('target:') ? JSON.parse(device.price_watches ?? '[]').some(w => key === `target:${w.id}`) : Date.now() - Date.parse(value.at) < 2 * 86400000)) };
       }
-    } catch (error) { failures.push(`${symbol}: ${error.message}`); }
+    } catch (error) {
+      if (/^404\b/.test(error.message ?? '')) missing[symbol] = { until: Date.now() + 6 * 3600000, error: error.message };
+      failures.push(`${symbol}: ${error.message}`);
+    }
   }
   const kept = Object.fromEntries(Object.entries(state).filter(([key]) => targets.some(d => key === `stocks:${d.token}`)));
+  const activeMissing = Object.fromEntries(Object.entries(missing).filter(([symbol, entry]) => symbols.includes(symbol) && Date.now() < (entry?.until ?? 0)));
+  if (Object.keys(activeMissing).length) kept.__missing = activeMissing;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(file + '.tmp', JSON.stringify(kept), { mode: 0o600 });
   await rename(file + '.tmp', file);
-  return { monitored: symbols.length, delivered, liveUpdates, failures };
+  return { monitored: symbols.length, delivered, liveUpdates, failures: [...new Set(failures)] };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   console.log(JSON.stringify(await runStockAlerts()));
