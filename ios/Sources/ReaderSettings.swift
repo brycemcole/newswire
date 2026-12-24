@@ -394,12 +394,7 @@ import UIKit
     }
 
     private func openResolved(_ story: Story) {
-        if Summarizer.shared.hasNativeContent(for: story) {
-            path = NavigationPath([story])
-        } else {
-            ReadState.shared.mark(story)
-            InAppWeb.open(story.url)
-        }
+        path = NavigationPath([story])
     }
 
     func open(storyID: String?, feed: FeedMode, fallback: URL?, fallbackTitle: String? = nil) async {

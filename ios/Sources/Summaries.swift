@@ -125,7 +125,7 @@ nonisolated struct ArticlePage: Sendable {
             guard let saved = await Self.read() else { return }
             for (key, value) in saved.summaries where summaries[key] == nil { summaries[key] = value }
             for (key, value) in saved.images where images[key] == nil { images[key] = value }
-            for (key, value) in saved.articleText ?? [:] where texts[key] == nil { texts[key] = value }
+            for (key, value) in saved.articleText ?? [:] where texts[key] == nil && !ArticleQuality.needsSignIn(value) { texts[key] = value }
             for (key, value) in saved.glances ?? [:] where glances[key] == nil { glances[key] = value }
             for (key, value) in saved.briefs ?? [:] where briefs[key] == nil { briefs[key] = value }
             for (key, value) in saved.videos ?? [:] where videos[key] == nil { videos[key] = value }
@@ -258,8 +258,8 @@ nonisolated struct ArticlePage: Sendable {
     private static let minNativeSummaryLength = 400
 
     /// True when this story already has readable native content ready (cached article text,
-    /// offline saved text, non-reader body/tweet, or a substantial summary) and can open directly
-    /// in `StoryDetail` with zero loading wait. Short RSS teasers open the publisher link instead.
+    /// offline saved text, non-reader body/tweet, or a substantial summary). `StoryDetail` shows the
+    /// publisher's page for the rest until their text has been read from it.
     func hasNativeContent(for story: Story) -> Bool {
         guard story.opensInReader else { return true }
         let key = story.url.absoluteString
@@ -584,20 +584,51 @@ nonisolated struct ArticlePage: Sendable {
 }
 
 @MainActor enum RenderedPage {
-    /// The page once its HTML has been parsed, or nothing while it is still loading or asking for a captcha.
+    /// The page once its HTML has been parsed, or nothing while it is still loading, asking for a captcha or asking
+    /// the reader to sign in. The Times sends the text first and decides on the last a few seconds later.
     private static let source = """
     (() => {
       if (document.readyState === 'loading') return null;
       if (document.querySelector('#px-captcha, [id^="px-captcha"], iframe[src*="captcha-delivery"]') || /are you a robot|verify you are human|access to this page has been denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 600))) return null;
+      const has = (name) => document.querySelector(`[id^="${name}"], [data-testid^="${name}"]`);
+      if (has('gateway-content') || has('optimistic-truncator') || (has('vi-gateway-container') && (document.readyState !== 'complete' || performance.now() < 4000))) return null;
       const video = [...document.querySelectorAll('article video, main video')].map((v) => v.currentSrc || v.src || v.querySelector('source')?.src || '').find((src) => src && !src.startsWith('blob:'));
       return { html: document.documentElement.outerHTML, video: video || '' };
     })()
     """
 
+    static let browserName = "Version/26.0 Mobile/15E148 Safari/604.1"
+
+    static func isRedirect(_ url: URL) -> Bool {
+        ["news.google.com", "consent.google.com"].contains(url.host()?.lowercased() ?? "")
+    }
+
+    /// Reads the article on a web view, again whenever the page has changed.
+    final class Reader {
+        private(set) var best: ArticlePage?
+        private var html = ""
+        private var text = ""
+
+        /// True once the article has come out the same twice. Ads and tickers keep a page changing for as long as it
+        /// is open; the article settles long before that.
+        func read(_ view: WKWebView, at url: URL) async -> Bool {
+            guard let found = try? await view.evaluateJavaScript(source) as? [String: String], let current = found["html"] else { return false }
+            let previous = text
+            if current != html {
+                html = current
+                var page = ArticlePage(await ArticleExtractor.article(html: html, baseURL: url))
+                page.video = page.video ?? ArticleExtractor.playable(found["video"] ?? "", relativeTo: url)
+                text = page.text
+                if ArticleQuality.assess(text) != .invalid, text.count >= best?.text.count ?? 0 { best = page }
+            }
+            return text == previous && ArticleQuality.assess(text) == .usable
+        }
+    }
+
     static func load(_ url: URL, refresh: Bool = false) async -> ArticlePage? {
         let configuration = WKWebViewConfiguration()
         if refresh { configuration.websiteDataStore = .nonPersistent() }
-        configuration.applicationNameForUserAgent = "Version/26.0 Mobile/15E148 Safari/604.1"
+        configuration.applicationNameForUserAgent = browserName
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         let blockRules = #"[{"trigger":{"url-filter":".*","resource-type":["image","media","font","style-sheet"]},"action":{"type":"block"}}]"#
         if let ruleList = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "newswire-reader-block", encodedContentRuleList: blockRules) {
@@ -610,9 +641,7 @@ nonisolated struct ArticlePage: Sendable {
         window?.addSubview(view)
         defer { view.stopLoading(); view.removeFromSuperview() }
         view.load(URLRequest(url: url, cachePolicy: refresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy, timeoutInterval: 8))
-        var best: ArticlePage?
-        var html = ""
-        var text = ""
+        let reader = Reader()
         var resolvedURL: URL?
         var serverResult: ArticlePage?
         var serverTask: Task<Void, Never>?
@@ -621,10 +650,7 @@ nonisolated struct ArticlePage: Sendable {
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return nil }
             if Summarizer.shared.scrolling { continue }
             let currentURL = view.url ?? url
-            let currentHost = currentURL.host()?.lowercased() ?? ""
-            if currentHost == "news.google.com" || currentHost == "consent.google.com" {
-                continue
-            }
+            if isRedirect(currentURL) { continue }
             if currentURL.absoluteString != url.absoluteString, resolvedURL == nil {
                 resolvedURL = currentURL
                 // Kick off server-side extraction immediately on redirect instead of waiting for polling to finish.
@@ -633,30 +659,20 @@ nonisolated struct ArticlePage: Sendable {
                     await MainActor.run { serverResult = found }
                 }
             }
-            if let found = try? await view.evaluateJavaScript(source) as? [String: String], let current = found["html"] {
-                let previous = text
-                if current != html {
-                    html = current
-                    var page = ArticlePage(await ArticleExtractor.article(html: html, baseURL: currentURL))
-                    guard !Task.isCancelled else { return nil }
-                    page.video = page.video ?? ArticleExtractor.playable(found["video"] ?? "", relativeTo: currentURL)
-                    text = page.text
-                    if ArticleQuality.assess(text) != .invalid, text.count >= best?.text.count ?? 0 { best = page }
-                }
-                // Ads and tickers keep a page changing for as long as it is open; the article settles long before that.
-                if text == previous, ArticleQuality.assess(text) == .usable { break }
-            }
+            let settled = await reader.read(view, at: currentURL)
+            guard !Task.isCancelled else { return nil }
+            if settled { break }
             if let defuddled = serverResult, ArticleQuality.assess(defuddled.text) == .usable {
-                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video, title: best?.title)
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? reader.best?.image, video: reader.best?.video, title: reader.best?.title)
             }
         }
-        if let serverTask, ArticleQuality.assess(best?.text ?? "") != .usable {
+        if let serverTask, ArticleQuality.assess(reader.best?.text ?? "") != .usable {
             await serverTask.value
-            if let defuddled = serverResult, defuddled.text.count > (best?.text.count ?? 0) {
-                return ArticlePage(text: defuddled.text, image: defuddled.image ?? best?.image, video: best?.video, title: best?.title)
+            if let defuddled = serverResult, defuddled.text.count > (reader.best?.text.count ?? 0) {
+                return ArticlePage(text: defuddled.text, image: defuddled.image ?? reader.best?.image, video: reader.best?.video, title: reader.best?.title)
             }
         }
-        return best
+        return reader.best
     }
 }
 

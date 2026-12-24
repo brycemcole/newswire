@@ -3,9 +3,14 @@ import Foundation
 nonisolated enum ArticleQuality {
     enum Assessment: Sendable { case invalid, suspicious, usable }
 
+    /// The publisher cut the article off here until the reader signs in, so it is left to its own page.
+    static func needsSignIn(_ text: String) -> Bool {
+        text.contains("log into your Times account") || text.contains("Want all of The Times?")
+    }
+
     static func assess(_ text: String) -> Assessment {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return .invalid }
+        guard !text.isEmpty, !needsSignIn(text) else { return .invalid }
         let paragraphs = text.split(whereSeparator: \.isNewline).map(String.init)
         if paragraphs.contains(where: ArticleExtractor.looksLikeCode) { return .invalid }
         if text.contains(/^(?i)(access denied|access to this page has been denied|just a moment|verify you are human|enable javascript|please enable javascript|are you a robot|checking your browser)/) { return .invalid }

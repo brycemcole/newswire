@@ -362,12 +362,7 @@ struct FeedView: View {
     private var isWireLayout: Bool { feedLayout != "editorial" }
 
     private func openStory(_ story: Story) {
-        if Summarizer.shared.hasNativeContent(for: story) {
-            store.path.append(story)
-        } else {
-            ReadState.shared.mark(story)
-            InAppWeb.open(story.url)
-        }
+        store.path.append(story)
     }
 
     private var hidesMarketDock: Bool {
@@ -956,11 +951,16 @@ extension Date {
 }
 
 struct StoryDetail: View {
+    /// The publisher's page stands in while the article has no text of its own, or stays because the reader asked for it.
+    private enum WebPage { case hidden, standIn, chosen }
+
     let story: Story
     @Environment(\.feedStore) private var feedStore
-    @State private var loading = false
+    @State private var loading = true
     @State private var attempt = 0
     @State private var rerender = false
+    @State private var webPage = WebPage.hidden
+    @State private var webPageReady = false
     @State private var moreDetail = false
     @State private var interaction: String?
     @State private var impact = StoryImpactStore()
@@ -1045,7 +1045,7 @@ struct StoryDetail: View {
                         .transition(.opacity)
                     } else if story.hasDistinctSummary && !story.isBrain {
                         Text(StoryHTML.plainText(story.summary)).fixedSize(horizontal: false, vertical: true)
-                    } else if loading {
+                    } else if loading || webPage == .standIn {
                         Label("Loading article", systemImage: "doc.text").font(.subheadline).foregroundStyle(.secondary)
                             .symbolEffect(.pulse, options: .repeating)
                     } else {
@@ -1070,6 +1070,29 @@ struct StoryDetail: View {
                 relatedSection
             }.padding(20).frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity)
         }
+        .overlay {
+            if webPage != .hidden {
+                ArticleWebPage(url: story.url) {
+                    webPageReady = true
+                } onArticle: { page in
+                    var page = page
+                    page.validated = true
+                    Summarizer.shared.remember(page, for: story)
+                    if webPage == .standIn { webPage = .hidden }
+                } onFailure: {
+                    webPage = .hidden
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+                .background(Color(uiColor: .systemBackground), ignoresSafeAreaEdges: .all)
+                .opacity(webPageReady ? 1 : 0)
+                .allowsHitTesting(webPageReady)
+                .accessibilityHidden(!webPageReady)
+                .transition(.opacity)
+                .onDisappear { webPageReady = false }
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: webPage)
+        .animation(.easeOut(duration: 0.2), value: webPageReady)
         .dockClearance()
         #if DEBUG
         .defaultScrollAnchor(CommandLine.arguments.contains("-articlePreviewEnd") ? .bottom : .top)
@@ -1096,23 +1119,36 @@ struct StoryDetail: View {
         }
         .task { await impact.follow(.story(story.id)) }
         .task(id: attempt) {
-            await Summarizer.shared.load()
-            if !rerender, let pending = Summarizer.shared.pendingPreload(story) {
-                loading = true
-                await pending.value
-                loading = false
-            }
-            guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
             loading = true
-            let useBrowser = rerender
             defer { loading = false; rerender = false }
+            await Summarizer.shared.load()
+            if !rerender, let pending = Summarizer.shared.pendingPreload(story) { await pending.value }
+            guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
+            if !rerender, Summarizer.shared.unextractable.contains(key), !Summarizer.shared.hasNativeContent(for: story) {
+                webPage = .standIn
+                return
+            }
+            let useBrowser = rerender
+            // A publisher that has not answered by now is quicker to read from its own page.
+            let standIn = Task {
+                try? await Task.sleep(for: .seconds(1.2))
+                if !Task.isCancelled, !Summarizer.shared.hasNativeContent(for: story), webPage == .hidden { webPage = .standIn }
+            }
+            defer { standIn.cancel() }
             let target = story
             if let page = await Summarizer.page(story.url, render: useBrowser, force: useBrowser, onPartial: { partial in
                 await MainActor.run { Summarizer.shared.applyPartial(partial, for: target) }
             }), ArticleQuality.assess(page.text) != .invalid {
                 Summarizer.shared.remember(page, for: story, reload: useBrowser)
+                if webPage == .standIn { webPage = .hidden }
+                // A teaser or a real brief: only the page itself can tell which.
+                if !useBrowser, ArticleQuality.assess(page.text) != .usable, var full = await RenderedPage.load(story.url), full.text.count >= page.text.count {
+                    full.validated = true
+                    Summarizer.shared.remember(full, for: story)
+                }
             } else if self.excerpt.isEmpty {
                 Summarizer.shared.markUnextractable(story)
+                if !Summarizer.shared.hasNativeContent(for: story), webPage == .hidden { webPage = .standIn }
             }
         }
         .task(id: excerpt.count) {
@@ -1188,11 +1224,16 @@ struct StoryDetail: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button {
-                            rerender = true
-                            attempt += 1
-                        } label: { Label(canReload ? "Reload Article" : "Load Article in Newswire", systemImage: "arrow.clockwise") }
-                        .disabled(loading)
+                        if canReload {
+                            Button {
+                                rerender = true
+                                attempt += 1
+                            } label: { Label("Reload Article", systemImage: "arrow.clockwise") }
+                            .disabled(loading)
+                        }
+                        Button { webPage = webPage == .hidden ? .chosen : .hidden } label: {
+                            webPage == .hidden ? Label("Show Web Page", systemImage: "safari") : Label("Show Article", systemImage: "doc.text")
+                        }
                     } label: {
                         Image(systemName: loading && rerender ? "arrow.clockwise" : "ellipsis")
                             .symbolEffect(.rotate, options: .repeating, isActive: loading && rerender)
@@ -1311,12 +1352,7 @@ struct StoryDetail: View {
                 ForEach(Array(related.stories.enumerated()), id: \.element.id) { index, other in
                     if index > 0 { Divider() }
                     Button {
-                        if Summarizer.shared.hasNativeContent(for: other) {
-                            feedStore?.path.append(other)
-                        } else {
-                            ReadState.shared.mark(other)
-                            InAppWeb.open(other.url)
-                        }
+                        feedStore?.path.append(other)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(other.source) · \(other.publishedAt.wireAge)")
@@ -1354,7 +1390,7 @@ struct StoryDetail: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14, style: .continuous))
             }
-        } else if ["http", "https"].contains(story.url.scheme?.lowercased() ?? "") {
+        } else if !loading || !excerpt.isEmpty, ["http", "https"].contains(story.url.scheme?.lowercased() ?? "") {
             Button {
                 rerender = true
                 attempt += 1
