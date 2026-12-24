@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { freshForAlert, notify, wake } from './apns.mjs';
 import { syncCalendar } from './calendar.mjs';
 import { withFileLock } from './evidence-store.mjs';
-import { publish, recent, recordPublished } from './publish.mjs';
+import { patchStory, publish, recent, recordPublished } from './publish.mjs';
 import { alertCadenceOpen, importance, minimumImportance, pickAlert, reviewAlerts, sameAlertEvent } from './alert-review.mjs';
 import { classifierIdentity, classifierUsage } from './jev.mjs';
 import { classifyImpacts } from './impacts.mjs';
@@ -127,6 +127,10 @@ const { failures, candidates, fresh, published, alerts, proposed, review, stale 
   }).map(entry => entry.story) : [];
   const review = proposed.length ? await reviewAlerts(proposed, await recent(6).catch(() => [])) : { approved: [], held: [], failures: [] };
   failures.push(...review.failures);
+  if (!dryRun && review.held.length) {
+    await Promise.all(review.held.filter(({ story, draft }) => draft && story?.id && story.priority === 'breaking').map(({ story }) =>
+      patchStory(story.id, { priority: 'urgent' }).catch(error => failures.push(`hold demote ${story.id}: ${error.message}`))));
+  }
   const chosen = pickAlert(review.approved.filter(story => freshForAlert(story)), lastAlert);
   const alerts = chosen ? [chosen] : [];
   // Warm the Worker's /v1/extract cache for notified and breaking/urgent stories so tapping an alert or

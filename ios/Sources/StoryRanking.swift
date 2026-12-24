@@ -88,16 +88,18 @@ nonisolated enum StoryRanking {
             let watched = !tickers.isDisjoint(with: interests)
             let routine = isRoutine(story)
             let lowSignal = isLowSignalSource(story.source)
+            let lowImpact = story.tags.contains("low-market-impact")
             let priority = routine ? 0.0 : story.priority == "breaking" ? 9.0 : story.priority == "urgent" ? 5.0 : 0
             let corroborated = !routine && story.tags.contains("corroborated-velocity") ? 2.5 : 0
             let systemic = !lowSignal && story.tags.contains("systemic-event") ? 2.2 : 0
             let marketMover = !routine && !lowSignal && story.tags.contains("us-market-movers") ? 1.2 : 0
+            let marketMoving = !routine && !lowSignal && story.tags.contains("market-moving") ? 1.5 : 0
             let material = !routine && !lowSignal && story.tags.contains("material-company-event") ? 0.6 : 0
-            shielded[index] = watched || priority > 0 || systemic > 0 || corroborated > 0
+            shielded[index] = watched || (!lowImpact && (priority > 0 || systemic > 0 || corroborated > 0))
             let personal = held ? 2.5 : watched ? 1.5 : 0
-            let relevance = routine ? (held ? 0.8 : watched ? 0.5 : 0.15) : 1.0
+            let relevance = routine ? (held ? 0.8 : watched ? 0.5 : 0.15) : (lowImpact && !watched ? 0.45 : 1.0)
             let sourceWeight = sourceMultiplier(story.source, personal: held || watched)
-            let impact = max(priority, max(corroborated, systemic)) + marketMover + material
+            let impact = max(priority, max(corroborated, systemic)) + marketMover + marketMoving + material
             return freshness * (1 + impact + personal) * relevance * sourceWeight
         }
         for members in groups.values where members.count > 1 {
@@ -212,11 +214,6 @@ nonisolated enum StoryRanking {
 
         func topScore(_ story: Story) -> Double? {
             guard !isRoutine(story) else { return nil }
-            let ageSeconds = max(now.timeIntervalSince(story.publishedAt), 0)
-            let isSameDay = calendar.isDate(story.publishedAt, inSameDayAs: now)
-            // Keep today's full session (and late-night items within 18h) eligible; drop stale older items.
-            guard isSameDay || ageSeconds <= 18 * 3600 else { return nil }
-
             let primary = isPrimarySource(story.source)
             let lowSignal = isLowSignalSource(story.source)
             let tickers = storyTickers(story)
@@ -227,7 +224,20 @@ nonisolated enum StoryRanking {
             let isCorroborated = story.tags.contains("corroborated-velocity")
             let isSystemic = story.tags.contains("systemic-event")
             let isMarketMover = story.tags.contains("us-market-movers")
+            let isMarketImpact = story.tags.contains("market-moving")
+            let isLowImpact = story.tags.contains("low-market-impact")
             let isMaterial = story.tags.contains("material-company-event")
+
+            if isLowImpact && !held && !watched { return nil }
+            // Ungrounded major-breaking items without tickers, corroboration, systemic scope, or market impact stay in Wire.
+            if story.tags.contains("major-breaking") && !isMarketImpact && !isSystemic && !isCorroborated && !held && !watched && tickers.isEmpty {
+                return nil
+            }
+
+            let ageSeconds = max(now.timeIntervalSince(story.publishedAt), 0)
+            let isSameDay = calendar.isDate(story.publishedAt, inSameDayAs: now)
+            let maxAgeHours: Double = (isBreaking || isSystemic || isMarketImpact) ? 20 : 18
+            guard isSameDay || ageSeconds <= maxAgeHours * 3600 else { return nil }
 
             // Require a real importance signal so Top Today never pads with ordinary normal-priority chatter.
             let qualifies =
@@ -236,6 +246,7 @@ nonisolated enum StoryRanking {
                 || (isCorroborated && !lowSignal)
                 || (isMarketMover && primary)
                 || (isSystemic && primary && !story.tags.contains("feature"))
+                || (isMarketImpact && (primary || isSystemic || isUrgent) && !story.tags.contains("feature"))
                 || (held && (isMaterial || isUrgent || isBreaking))
             guard qualifies else { return nil }
 
@@ -247,6 +258,7 @@ nonisolated enum StoryRanking {
             else if isUrgent { weight += 7.0 }
             if isCorroborated { weight += 4.0 }
             if isMarketMover { weight += 2.8 }
+            if isMarketImpact { weight += 2.5 }
             if isSystemic { weight += 2.0 }
             if held { weight += 3.0 }
             else if watched { weight += 1.2 }

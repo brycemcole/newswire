@@ -59,6 +59,31 @@ export async function publish(story) {
   throw lastError ?? new Error('Ingest failed');
 }
 
+export async function patchStory(id, patch) {
+  const url = new URL(`/v1/stories/${encodeURIComponent(id)}`, origin);
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('HTTPS required');
+  const response = await fetch(url, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${await token()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+    signal: AbortSignal.timeout(15000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`${response.status} ${payload.error?.message ?? 'patch failed'}`);
+  if (payload.story?.id) {
+    await withFileLock(mirrorFile, async () => {
+      const mirror = JSON.parse(await readFile(mirrorFile, 'utf8').catch(() => 'null')) ?? {};
+      const stories = new Map((mirror.stories ?? []).map(item => [item.id, item]));
+      const prev = stories.get(payload.story.id);
+      if (prev) {
+        stories.set(payload.story.id, { ...prev, priority: payload.story.priority, tags: payload.story.tags ?? prev.tags });
+        await writeMirror({ ...mirror, stories: [...stories.values()] });
+      }
+    }).catch(() => {});
+  }
+  return payload.story;
+}
+
 const mirrorFile = join(homedir(), '.config', 'newswire', 'story-mirror.json');
 const FULL_SYNC_MS = 3600000;
 const OVERLAP_MS = 2 * 3600000;
@@ -74,7 +99,7 @@ async function fetchStories(since, maxPages) {
     const response = await fetch(url, { headers: { Authorization: `Bearer ${await token()}` }, signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`recent stories ${response.status}`);
     const payload = await response.json();
-    stories.push(...(payload.stories ?? []).map(story => ({ id: story.id, title: story.title, summary: story.summary ?? '', source: story.source, url: story.url, published_at: story.published_at, received_at: story.received_at, tags: story.tags })));
+    stories.push(...(payload.stories ?? []).map(story => ({ id: story.id, title: story.title, summary: story.summary ?? '', source: story.source, url: story.url, published_at: story.published_at, received_at: story.received_at, priority: story.priority, tags: story.tags })));
     cursor = payload.next_cursor;
     if (!cursor) return stories;
   }
@@ -101,6 +126,7 @@ export async function recordPublished(story) {
     url: story.url,
     published_at: story.published_at ?? new Date().toISOString(),
     received_at: story.received_at ?? new Date().toISOString(),
+    priority: story.priority ?? 'normal',
     tags: story.tags ?? [],
   };
   await withFileLock(mirrorFile, async () => {

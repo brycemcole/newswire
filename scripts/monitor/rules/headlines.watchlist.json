@@ -80,8 +80,8 @@
       "id": "major-breaking",
       "label": "major breaking news",
       "category": "markets",
-      "priority": "breaking",
-      "description": "Rare, major market, economic, corporate or financial-leadership shock: death/incapacitation of an iconic business leader or megacap CEO, exchange halt, systemic bank failure, or surprise sovereign default. Prefer over other topics. Not routine updates, earnings, analyst notes, crime, sports or entertainment."
+      "priority": "normal",
+      "description": "Rare shock with immediate broad impact on US markets, the economy, or a major US public company: market crash or exchange halt, systemic bank failure, surprise sovereign default, surprise Fed/Treasury crisis action, or sudden exit/incapacitation of a mega-cap US public company CEO or central bank head. Not private-company or crypto founder disputes, routine updates, earnings, analyst notes, crime, sports or entertainment."
     },
     {
       "id": "geopolitical-security",

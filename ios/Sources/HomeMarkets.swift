@@ -259,7 +259,7 @@ struct AlertTopicsView: View {
                     })) { Label(topic.title, systemImage: topic.symbol) }
                 }
             } footer: {
-                Text("Urgent and breaking stories notify you. Muted topics still appear on the wire. Stock alerts for your holdings are separate.")
+                Text("Breaking market-moving stories notify you. Muted topics still appear on the wire. Stock alerts for your holdings are separate.")
             }
         }
         .navigationTitle("Notifications")

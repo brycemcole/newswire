@@ -98,7 +98,7 @@ export async function notify(stories) {
         if (muted(device, story)) continue;
         const result = await send(client, jwt, device, payload);
         if (result.status === 200) continue;
-        if (result.reason === 'BadEnvironmentKeyInToken') { unusable = true; break; }
+        if (result.reason === 'BadEnvironmentKeyInToken') { failures.push(`apns ${environment}: BadEnvironmentKeyInToken`); unusable = true; break; }
         if (result.status === 410 || result.reason === 'BadDeviceToken' || result.reason === 'Unregistered') {
           await fetch(new URL(`/v1/devices/${device.token}`, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${bearer}` } }).catch(() => {});
         } else failures.push(`apns ${result.status} ${result.reason ?? ''}`.trim());
@@ -132,7 +132,7 @@ export async function wake() {
     for (const device of group) {
       const result = await send(client, jwt, device, { aps: { 'content-available': 1 } }, 'background');
       if (result.status === 200) continue;
-      if (result.reason === 'BadEnvironmentKeyInToken') break;
+      if (result.reason === 'BadEnvironmentKeyInToken') { failures.push(`apns wake ${environment}: BadEnvironmentKeyInToken`); break; }
       if (result.status === 410 || result.reason === 'BadDeviceToken' || result.reason === 'Unregistered') {
         await fetch(new URL(`/v1/devices/${device.token}`, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${bearer}` } }).catch(() => {});
       } else failures.push(`apns wake ${result.status} ${result.reason ?? ''}`.trim());

@@ -521,7 +521,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     if (path !== '/v1/attest' && path !== '/v1/attest/challenge' && path !== '/v1/attest/session') throw new ApiError(404, 'not_found', 'Route not found');
     return attestRoute(request, path, env);
   }
-  const write = path === '/v1/ingest' || (path === '/v1/stories' && request.method === 'POST') || (/^\/v1\/stories\/([^/]+)$/.test(path) && request.method === 'DELETE')
+  const write = path === '/v1/ingest' || (path === '/v1/stories' && request.method === 'POST') || (/^\/v1\/stories\/([^/]+)$/.test(path) && (request.method === 'DELETE' || request.method === 'PATCH'))
     || (path === '/v1/devices' && request.method === 'GET') || (/^\/v1\/devices\/([^/]+)$/.test(path) && request.method === 'DELETE')
     || path.startsWith('/v1/ai/worker/')
     || (path === '/v1/feedback' && request.method !== 'POST') || path.startsWith('/v1/feedback/')
@@ -877,6 +877,20 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext, ai?: AI
     const row = await env.DB.prepare('SELECT * FROM stories WHERE id = ?').bind(match[1]).first();
     if (!row) throw new ApiError(404, 'not_found', 'Story not found');
     return json({ story: story(row) });
+  }
+  if (match && request.method === 'PATCH') {
+    query(url.searchParams, []);
+    if (!uuid.test(match[1])) invalid('Invalid story id');
+    const body = await readBody(request);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('Expected a patch object');
+    const data = body as Record<string, unknown>;
+    if (Object.keys(data).some(key => key !== 'priority' && key !== 'tags') || (data.priority === undefined && data.tags === undefined)) invalid('Invalid story patch');
+    const nextPriority = data.priority === undefined ? null : choice(data.priority, 'priority', priorities);
+    const nextTags = data.tags === undefined ? null : JSON.stringify([...new Set(array(data.tags, 'tags', 40))].slice(0, 20));
+    const updated = await env.DB.prepare('UPDATE stories SET priority = COALESCE(?, priority), tags = COALESCE(?, tags) WHERE id = ? AND retracted_at IS NULL').bind(nextPriority, nextTags, match[1]).run();
+    const row = await env.DB.prepare('SELECT * FROM stories WHERE id = ?').bind(match[1]).first();
+    if (!row) throw new ApiError(404, 'not_found', 'Story not found');
+    return json({ story: story(row), updated: updated.meta.changes > 0 });
   }
   if (match && request.method === 'DELETE') {
     query(url.searchParams, []);
