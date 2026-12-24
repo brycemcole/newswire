@@ -1047,13 +1047,12 @@ struct StoryDetail: View {
                         Text(StoryHTML.plainText(story.summary)).fixedSize(horizontal: false, vertical: true)
                     } else if loading || webPage == .standIn {
                         Label("Loading article", systemImage: "doc.text").font(.subheadline).foregroundStyle(.secondary)
-                            .symbolEffect(.pulse, options: .repeating)
                     } else {
                         HStack(spacing: 12) {
                             Button { InAppWeb.open(story.url) } label: { Label("Open in Safari", systemImage: "safari") }
                                 .buttonStyle(.borderedProminent)
                                 .tint(Color.wireAccent)
-                            Button { attempt += 1 } label: { Label("Try again", systemImage: "arrow.clockwise") }
+                            Button { rerender = true; attempt += 1 } label: { Label("Try again", systemImage: "arrow.clockwise") }
                                 .buttonStyle(.bordered)
                         }
                         .font(.subheadline.weight(.semibold))
@@ -1124,6 +1123,7 @@ struct StoryDetail: View {
             await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) { await pending.value }
             guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
+            if !rerender, BlockedHosts.contains(story.url) { return }
             if !rerender, Summarizer.shared.unextractable.contains(key), !Summarizer.shared.hasNativeContent(for: story) {
                 webPage = .standIn
                 return

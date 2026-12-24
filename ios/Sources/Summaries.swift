@@ -552,14 +552,20 @@ nonisolated struct ArticlePage: Sendable {
         onPartial: (@Sendable (ArticlePage) async -> Void)? = nil
     ) async -> ArticlePage? {
         let url = URL(string: url.absoluteString.replacingOccurrences(of: "&amp;", with: "&")) ?? url
+        guard force || !BlockedHosts.contains(url) else { return nil }
         let load: @Sendable () async -> ArticlePage? = {
-            await ArticleLoader.load(render: render, rendersFirst: rendersFirst(url), fetch: { retry in
+            let page = await ArticleLoader.load(render: render, rendersFirst: rendersFirst(url), fetch: { retry in
                 await fetched(url, refresh: force || retry)
             }, rendered: {
                 await RenderedPage.load(url, refresh: force)
             }, extracted: {
                 await extracted(url)
             }, onPartial: onPartial)
+            if let page, page.text.count < 600, BlockedHosts.isWall(page.text) {
+                BlockedHosts.mark(url)
+                return nil
+            }
+            return page
         }
         // Coalesce concurrent non-forced fetches for the same (url, render) across drain/preload/prepare/detail.
         guard !force, onPartial == nil else { return await load() }

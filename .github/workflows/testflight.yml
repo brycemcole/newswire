@@ -24,14 +24,15 @@ jobs:
     concurrency:
       group: testflight-upload
       cancel-in-progress: true
-    runs-on: macos-26-intel
-    timeout-minutes: 60
+    runs-on: xcode-27
+    timeout-minutes: 30
     outputs:
       build_number: ${{ steps.build.outputs.build_number }}
     defaults:
       run:
         working-directory: ios
     env:
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
       ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
     steps:
@@ -49,23 +50,14 @@ jobs:
           build_number=$(( 100 + GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT ))
           echo "BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
-      - name: Install XcodeGen
-        run: |
-          if ! command -v xcodegen >/dev/null; then
-            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
-            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
-            mkdir -p "$RUNNER_TEMP/xg"
-            "$RUNNER_TEMP/xcodegen/install.sh" "$RUNNER_TEMP/xg"
-            echo "$RUNNER_TEMP/xg/bin" >> "$GITHUB_PATH"
-          fi
-      - run: xcodegen --version && xcodegen generate
+      - run: command -v xcodegen >/dev/null || brew install xcodegen
+      - run: xcodegen generate
       - name: Revoke CI signing certificates
         env:
           ASC_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
         run: ruby ci/revoke_ci_certs.rb
       - name: Archive
         run: |
-          xcodebuild -version
           xcodebuild archive -project Newswire.xcodeproj -scheme Newswire -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Newswire.xcarchive" \
             -derivedDataPath "$RUNNER_TEMP/dd" -allowProvisioningUpdates \
