@@ -1,0 +1,9 @@
+[Unit]
+Description=Teach Newswire forecasts every five minutes
+
+[Timer]
+OnCalendar=*:02/5
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

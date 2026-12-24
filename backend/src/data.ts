@@ -7,6 +7,9 @@ import { optionContracts, providerData, type MarketDataEnv } from './market-prov
 import { cleanHorizon, cleanTradingSymbol, getTradingPortfolio, predictForSymbol, TradingError } from './trading/engine';
 import { getTradingRisk } from './trading/risk';
 import { getNewsEventStudy } from './trading/event-study';
+import { nextDayForecast } from './trading/next-day';
+import { yahooIntraday } from './trading/intraday';
+import { storyImpact } from './trading/story-impact';
 
 export interface DataEnv extends MarketDataEnv { FRED_API_KEY?: string }
 export { DataError } from './errors';
@@ -398,6 +401,16 @@ export async function pulseCalendar(env: DataEnv, asOf: number, historyHours: nu
     const a = e.impact === 'High' && Date.parse(e.at) <= Math.min(asOf, Date.now()) ? await actual(e, env).catch(() => undefined) : undefined;
     return { title: e.title, at: e.at, impact: e.impact, forecast: e.forecast || null, actual: a?.text ?? null, surprise: a?.surprise ?? null, threshold: measure?.surprise ?? null };
   }));
+}
+
+/** The company's confirmed next report date, or null when Yahoo has none or only an estimate. Throws when the calendar cannot be read. */
+export async function confirmedReportDate(symbol: string): Promise<number | null> {
+  const data = await yahooAuthed<{ quoteSummary?: { result?: Record<string, unknown>[] } }>(`https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=calendarEvents`);
+  const result = data.quoteSummary?.result?.[0];
+  if (!result) throw new DataError(502, `No Yahoo calendar for ${symbol}`);
+  const calendar = objectValue(objectValue(result.calendarEvents).earnings);
+  const when = yahooRaw(Array.isArray(calendar.earningsDate) ? calendar.earningsDate[0] : undefined);
+  return when === undefined || calendar.isEarningsDateEstimate === true ? null : when * 1000;
 }
 
 // Bellwether report dates, consensus EPS and the matching reported quarter, refreshed by the cron trigger because 21 Yahoo
@@ -2490,6 +2503,70 @@ const filing13FCUSIPs = (cik: string, filing: HistoricalFiling) => {
 tools.push(...filingTools({ cik, submissions }));
 
 tools.push(
+  {
+    name: 'next_day_forecast',
+    path: 'trading/next-day',
+    description: 'Where a US stock or ETF is likely to close next session: an estimate, an 80% range, every input behind it, and scheduled events before the close. The estimate follows the live after-hours or pre-market price. For SPY and QQQ, the usual daily drift shifts it slightly, and so do stories and live markets, but only by as much as they have recently improved it. The VIX, recent swings, past misses, earnings news and Fed or jobs days set the range. Prefer this over stock_prediction for tomorrow. Read-only.',
+    params: { symbol: { type: 'string', description: 'Ticker symbol (e.g. NVDA, AAPL, SPY)', required: true } },
+    async run(args, env) {
+      let symbol: string;
+      try { symbol = cleanTradingSymbol(args.symbol); } catch (err) { throw new DataError(400, err instanceof TradingError ? err.message : 'Invalid symbol'); }
+      const f = await nextDayForecast(env.DB, symbol, { reportDate: confirmedReportDate });
+      const from = f.baseline?.kind === 'current_price' ? 'from the current price' : 'from the last close';
+      const rows: Row[] = f.expected && f.range80 && f.baseline ? [
+        { label: 'Estimated close', value: `$${fmt(f.expected.price)}`, detail: `${signed(f.expected.change_pct, 2, '%')} ${from} of $${fmt(f.baseline.price)}` },
+        { label: '80% range', value: `$${fmt(f.range80.low)} to $${fmt(f.range80.high)}`, detail: `${signed(f.range80.low_pct, 1, '%')} to ${signed(f.range80.high_pct, 1, '%')}. In past testing the close landed inside ${Math.round(f.tested.coverage * 100)}% of the time over ${f.tested.days} days${f.tested.closes_only ? ', using closing prices only' : ''}.` },
+        { label: 'Chance of a higher close', value: `${fmt(f.prob_up! * 100, 0)}%` },
+        ...(f.current ? [{ label: 'Trading now', value: `$${fmt(f.current.price)}`, detail: `${signed(f.current.change_pct, 2, '%')} vs last close (${f.current.session})`, date: f.current.at }] : []),
+      ] : [{ label: 'Forecast', value: 'Unavailable', detail: f.notes.join(' ') }];
+      return {
+        title: `${f.symbol} forecast for ${f.target_session}`, source: 'Newswire next-day forecast',
+        url: `https://bryce-newswire.bryce-e19.workers.dev/v1/trading/next-day?symbol=${encodeURIComponent(f.symbol)}`, as_of: f.forecast_at,
+        note: `${f.notes.length ? `${f.notes.join(' ')} ` : ''}${f.learning?.status === 'learning' ? `After ${f.learning.hours.toLocaleString('en-US')} hours of testing, stories count for ${fmt(f.learning.stories_weight * 100, 0)}% of their full effect and live markets for ${fmt(f.learning.markets_weight * 100, 0)}%. ` : ''}Not investment advice.`,
+        sections: [
+          { title: 'Next close', rows },
+          ...(f.inputs.length ? [{ title: 'What went into it', rows: f.inputs.map((i): Row => ({ label: i.label, value: i.reading, detail: i.effect_pct === null ? 'Recorded, not used' : i.group === 'range' ? `Range ${signed(i.effect_pct, 0, '%')} vs an average day` : `Estimate ${signed(i.effect_pct, 2, '%')}` })) }] : []),
+          ...(f.learning?.stories.some((s) => Math.abs(s.effect_pct) >= 0.001) ? [{ title: 'Stories moving the estimate most', rows: f.learning.stories.filter((s) => Math.abs(s.effect_pct) >= 0.001).slice(0, 5).map((s): Row => ({ label: s.source, value: s.title, detail: `Estimate ${signed(s.effect_pct, 3, '%')}`, date: s.at })) }] : []),
+          ...(f.coming_up.length ? [{ title: 'Before this close', rows: f.coming_up.map((e): Row => ({ label: e.title, value: '', date: e.at })) }] : []),
+          { title: 'News since the last close', rows: f.news.status === 'unavailable' ? [{ label: 'News', value: 'Unavailable' }] : f.news.stories.length ? f.news.stories.map((s) => ({ label: s.source, value: s.title, date: s.at })) : [{ label: 'News', value: 'No stories about this company' }] },
+        ],
+      };
+    },
+  },
+  {
+    name: 'story_impact',
+    path: 'trading/story-impact',
+    description: 'How far a US stock could still move by the close on a news story, what it has done since, the 80% range at the close, and how similar past stories turned out. Works within seconds of a story arriving. Give a story id, or a symbol for its most important event since the last close. It sizes the move and does not predict direction. Read-only.',
+    params: {
+      story: { type: 'string', description: 'Newswire story id' },
+      symbol: { type: 'string', description: 'Ticker symbol, to use its most important event since the last close' },
+    },
+    async run(args, env) {
+      if (!args.story && !args.symbol) throw new DataError(400, 'Give a story id or a ticker symbol');
+      let symbol: string | undefined;
+      try { symbol = args.story ? undefined : cleanTradingSymbol(args.symbol); } catch (err) { throw new DataError(400, err instanceof TradingError ? err.message : 'Invalid symbol'); }
+      const s = await storyImpact(env.DB, args.story ? { story: args.story } : { symbol }, yahooIntraday, (ticker) => nextDayForecast(env.DB, ticker, { reportDate: confirmedReportDate }));
+      if (!s) throw new DataError(404, args.story ? 'Story not found' : `No event for ${symbol} since the last close`);
+      const rows: Row[] = [
+        { label: 'Story', value: s.story.title, detail: s.story.source, date: s.story.received_at },
+        ...(s.label ? [{ label: 'Kind of event', value: s.label, detail: s.times_everyday === null ? undefined : `Moves have been ${fmt(s.times_everyday, 1)}x the size of everyday news` }] : []),
+        ...(s.price ? [{ label: s.status === 'closed' ? 'Close' : 'Price', value: `$${fmt(s.price.value)}`, detail: `${s.moved_pct === null ? 'No trade since the story' : `${signed(s.moved_pct, 2, '%')} since the story`}, ${signed(s.since_close_pct ?? 0, 2, '%')} from the last close`, date: s.price.at }] : []),
+        ...(s.typical_pct !== null ? [{ label: 'Typical move still to come', value: `±${fmt(s.typical_pct)}%`, detail: `By the ${s.session} close` }] : []),
+        ...(s.range80 ? [
+          { label: '80% range at the close', value: `$${fmt(s.range80.low)} to $${fmt(s.range80.high)}`, detail: `About ±${fmt(s.range80.pct)}% by the ${s.session} close${s.range_from === 'next_day_forecast' ? ', the same range as the next-day forecast' : ''}${s.tested ? `. In past testing ${Math.round(s.tested.coverage * 100)}% of ${s.tested.events.toLocaleString('en-US')} moves landed inside` : ''}` },
+        ] : []),
+      ];
+      return {
+        title: `${s.symbol ?? 'Market'} story impact`, source: 'Newswire event memory', as_of: s.as_of,
+        url: `https://bryce-newswire.bryce-e19.workers.dev/v1/trading/story-impact?${args.story ? `story=${encodeURIComponent(args.story)}` : `symbol=${encodeURIComponent(symbol!)}`}`,
+        note: `${s.note ? `${s.note} ` : ''}Similar events predict the size of a move, not its direction. After earnings, the range usually shrinks by about a third in the first 30 minutes of regular trading. Not investment advice.`,
+        sections: [
+          { title: 'From here', rows },
+          ...(s.similar.count ? [{ title: 'Similar stories', rows: [{ label: 'Ended higher', value: `${s.similar.higher} of ${s.similar.count}`, detail: 'From when each story arrived to that close' }, ...s.similar.examples.map((e): Row => ({ label: e.symbol, value: signed(e.move_pct, 1, '%'), detail: e.title, date: e.at }))] }] : []),
+        ],
+      };
+    },
+  },
   {
     name: 'stock_prediction',
     path: 'trading/predict',

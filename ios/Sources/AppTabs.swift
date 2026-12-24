@@ -141,6 +141,9 @@ struct AppTabs: View {
                 default: navigator.select(.today)
                 }
             }
+            if let index = CommandLine.arguments.firstIndex(of: "-openURL"), let url = CommandLine.arguments.dropFirst(index + 1).first.flatMap(URL.init(string:)) {
+                navigator.open(url: url)
+            }
         }
         #endif
         .task {

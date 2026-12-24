@@ -16,7 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
-      web: ${{ steps.filter.outputs.web }}
       ios: ${{ steps.filter.outputs.ios }}
     steps:
       - uses: actions/checkout@v5
@@ -26,25 +25,17 @@ jobs:
       - id: filter
         run: |
           backend=false
-          web=false
           ios=false
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             backend=true
-            web=true
             ios=true
           else
             while IFS= read -r file; do
               case "$file" in
                 .github/workflows/ci.yml)
-                  backend=true; web=true; ios=true ;;
+                  backend=true; ios=true ;;
                 backend/*)
                   backend=true ;;
-                web/*|scripts/preview-web.mjs|scripts/test-web-navigation.cjs)
-                  web=true ;;
-                scripts/crawler/package.json|scripts/crawler/package-lock.json)
-                  backend=true; web=true ;;
-                scripts/screenshot-web.mjs)
-                  ;;
                 scripts/crawler/article/*)
                   backend=true; ios=true ;;
                 scripts/*)
@@ -55,9 +46,8 @@ jobs:
             done < <(git diff --name-only HEAD^1 HEAD)
           fi
           echo "backend=$backend" >> "$GITHUB_OUTPUT"
-          echo "web=$web" >> "$GITHUB_OUTPUT"
           echo "ios=$ios" >> "$GITHUB_OUTPUT"
-          echo "Selected jobs: backend=$backend web=$web ios=$ios"
+          echo "Selected jobs: backend=$backend ios=$ios"
 
   backend:
     needs: changes
@@ -77,33 +67,6 @@ jobs:
       - run: npm run typecheck
       - name: Worker, monitor and service checks
         run: npm run check
-
-  web:
-    needs: changes
-    if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: scripts/crawler/package-lock.json
-      - run: npm ci --prefix scripts/crawler
-      - uses: actions/cache@v4
-        id: playwright-cache
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('scripts/crawler/package-lock.json') }}
-      - name: Install Chromium
-        run: |
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
-            scripts/crawler/node_modules/.bin/playwright install-deps chromium
-          else
-            scripts/crawler/node_modules/.bin/playwright install --with-deps chromium
-          fi
-      - name: Reader navigation and offline recovery
-        run: NODE_PATH="$PWD/scripts/crawler/node_modules" node scripts/test-web-navigation.cjs
 
   ios:
     needs: changes

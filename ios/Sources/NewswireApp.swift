@@ -963,6 +963,7 @@ struct StoryDetail: View {
     @State private var rerender = false
     @State private var moreDetail = false
     @State private var interaction: String?
+    @State private var impact = StoryImpactStore()
     @State private var savedStories = SavedStories.shared
     @State private var selectedQuote: Quote?
     @State private var asking = false
@@ -1018,6 +1019,7 @@ struct StoryDetail: View {
                     filterLinks(story.tickers.map(WireFilter.ticker), separator: "  ·  ")
                         .font(.system(.subheadline, design: .monospaced).weight(.semibold)).foregroundStyle(.secondary)
                 }
+                StoryImpactCard(impact.impact)
                 if !story.isTweet, glance != nil || preparingGlance {
                     glanceCard.transition(.opacity)
                 } else {
@@ -1092,6 +1094,7 @@ struct StoryDetail: View {
         .onReceive(Summarizer.shared.updates(for: key)) {
             summaryTick += 1
         }
+        .task { await impact.follow(.story(story.id)) }
         .task(id: attempt) {
             await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) {

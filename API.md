@@ -59,6 +59,8 @@ Required: external_id (1–200), title (1–300), source (1–100), url (absolut
 | `stock_history` | `stock/history?symbol=BB&period=ytd` | Yahoo Finance chart; price return excludes dividends |
 | `stock_fundamentals` | `stock/fundamentals?symbol=BB` | Yahoo Finance quote summary and reported-quarter history; no management guidance |
 | `stock_news` | `stock/news?symbol=BB&company=BlackBerry&days=180` | Yahoo Finance public headlines matched to ticker |
+| `next_day_forecast` | `trading/next-day?symbol=NVDA` | Newswire estimate of the next close with an 80% range; see [QUANT.md](QUANT.md#next-day-forecast) |
+| `story_impact` | `trading/story-impact?story=ID` or `?symbol=NVDA` | How far a stock could still move on a story, with similar past stories and what happened; see [QUANT.md](QUANT.md#next-day-forecast) |
 | `wire_search` | `wire/search?q=&days=30` | D1 full-text index (`stories_fts`) |
 | `sec_filings`, `insider_trades`, `holders` | `sec/filings?symbol=`, `sec/insiders?symbol=`, `sec/holders?symbol=` | SEC EDGAR, Yahoo (13F) |
 | `contracts` | `contracts?company=` | USAspending, falling back to FPDS |

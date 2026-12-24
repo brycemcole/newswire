@@ -313,6 +313,13 @@ struct QuoteDetail: View {
                 // Keep the switcher where it was so a new page starts at its top instead of mid-scroll.
                 if pagesPinned { proxy.scrollTo("pageTop", anchor: .top) }
             }
+            #if DEBUG
+            .task {
+                guard CommandLine.arguments.contains("-quoteOverview") else { return }
+                try? await Task.sleep(for: .seconds(6))
+                proxy.scrollTo("pageTop", anchor: .top)
+            }
+            #endif
         }
         // Measured outside the switcher's own bar, so showing that bar can't move the line it's compared against.
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { navigationBottom = $0 }
@@ -458,6 +465,9 @@ struct QuoteDetail: View {
         let instrument = summary?.text("price", "quoteType") ?? model.live?.instrument
         switch visiblePage {
         case .overview:
+            if NextDayStore.supports(symbol, instrument: instrument), let day = model.live, day.currency == "USD" {
+                NextDaySection(symbol: symbol, isStock: instrument == "EQUITY", format: day.money)
+            }
             HoldingSection(symbol: symbol, chart: model.live)
             StockDigestCard(name: name, move: dayMove, price: price, model: news)
             QuoteNewsSection(symbol: symbol, name: name, instrument: instrument, move: dayMove, price: price, model: news,

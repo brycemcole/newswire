@@ -23,14 +23,6 @@ For changes to quote, portfolio, or forecast data behavior, state the relevant i
 
 Type checks and unit tests do not tell you whether a screen looks right. For any change to what a user sees, produce a screenshot, look at it (open the PNG), and fix what is wrong. Screenshots go in `screenshots/` (gitignored). Do not commit them; attach or describe them in the PR instead.
 
-### Web reader (`web/`), works anywhere including Linux/cloud sessions
-
-```sh
-NODE_PATH=$(npm root -g) node scripts/screenshot-web.mjs            # writes screenshots/web/desktop.png and phone.png
-```
-
-This starts `scripts/preview-web.mjs` (synthetic `[TEST]` stories, token `preview-only`, no network or real data) and captures desktop and phone widths with Playwright. Playwright and Chromium are preinstalled in Claude Code on the web (`PLAYWRIGHT_BROWSERS_PATH` is set; do not run `playwright install`). To capture a different state, copy the script and add clicks before `page.screenshot`.
-
 ### iOS app (`ios/`), needs macOS with Xcode
 
 ```sh
