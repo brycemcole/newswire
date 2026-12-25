@@ -157,8 +157,6 @@ struct EarningsHistoryView: View {
 
     @ViewBuilder private var reported: some View {
         let rows = history.filter { $0.annual == (tab == "Annual") }
-        Text("Every period returned by Yahoo Finance, newest first. Coverage varies by company; this is not a complete lifetime archive. Missing metrics are unavailable, not zero.")
-            .font(.caption).foregroundStyle(.secondary)
         if let historyFailure { failure(historyFailure) }
         if !loading && rows.isEmpty {
             ContentUnavailableView("No reported history available", systemImage: "calendar.badge.exclamationmark")
@@ -173,14 +171,10 @@ struct EarningsHistoryView: View {
                 }
             }
         }
-        Text("Reported diluted EPS may differ from the adjusted EPS used for analyst beat/miss comparisons. Historical revenue consensus is not supplied by this feed.")
-            .font(.caption).foregroundStyle(.secondary)
         fetched(historyFetched)
     }
 
     @ViewBuilder private var estimates: some View {
-        Text("Analyst consensus, not company guidance or reported results. Forecasts can change. The provider does not supply a consensus observation timestamp; the retrieval time below does not establish freshness.")
-            .font(.caption).foregroundStyle(.secondary)
         if let forecastFailure { failure(forecastFailure) }
         if !loading && forecasts.filter({ $0.isValid() }).isEmpty {
             ContentUnavailableView("No current estimates available", systemImage: "chart.bar.doc.horizontal")
@@ -231,7 +225,7 @@ struct EarningsHistoryView: View {
 
     @ViewBuilder private func fetched(_ date: Date?) -> some View {
         if let date {
-            Text("Yahoo Finance · retrieved \(date.formatted(date: .abbreviated, time: .shortened)). Pull to refresh.")
+            Text("Yahoo Finance · fetched \(date.formatted(date: .abbreviated, time: .shortened))")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }

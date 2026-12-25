@@ -557,8 +557,6 @@ struct QuantForecastView: View {
             }
         } header: {
             Text("Expected Return Ranges")
-        } footer: {
-            Text("Outer bar shows the calibrated 90% outcome band, inner bar shows the central 60% range, and the dot marks the median.")
         }
     }
 
@@ -959,11 +957,11 @@ struct QuantOutlookStrip: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Text("1DTE: \(f.options1Dte.selected.structure) · Tap for 1w/1m ranges, live expert weights, shadow e-values & settled scorecard")
+                        Text("1DTE: \(f.options1Dte.selected.structure)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Tap to inspect 1d/1w/1m quantile bands, self-correction weights, and settled outcomes.")
+                        Text("1d · 1w · 1m ranges")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -109,6 +109,7 @@ nonisolated enum DataText {
     static func quarterWindow(_ text: String) -> String {
         guard let date = DataFormat.date(String(text.prefix(10))) else { return text }
         var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
         calendar.timeZone = .gmt
         let first = (calendar.component(.month, from: date) - 1) / 3 * 3
         let months = calendar.shortStandaloneMonthSymbols
@@ -136,17 +137,6 @@ nonisolated enum DataText {
         }
     }
 
-    /// The next 13F is due 45 days after the following quarter end: "2026-09-30" → "Feb 14".
-    static func next13FDue(after period: String) -> String? {
-        guard let date = DataFormat.date(String(period.prefix(10))) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .gmt
-        guard let start = calendar.date(byAdding: .day, value: 1, to: date),
-              let nextEnd = calendar.date(byAdding: .day, value: -1, to: calendar.date(byAdding: .month, value: 3, to: start) ?? start),
-              let due = calendar.date(byAdding: .day, value: 45, to: nextEnd) else { return nil }
-        return due.formatted(Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day())
-    }
-
     /// "2026-08-07" → "Aug 7, 2026", or "Aug 7" in the current year.
     static func day(_ text: String) -> String {
         guard let date = DataFormat.date(String(text.prefix(10))) else { return text }
@@ -164,6 +154,7 @@ nonisolated enum DataText {
             if let match = part.wholeMatch(of: /([\d,]+) shares( in prior report)?/), let shares = number(match.1) {
                 return match.2 == nil ? "\(compact(shares)) shares" : "Held \(compact(shares)) shares last quarter"
             }
+            if let match = part.wholeMatch(of: /([\d.]+%) of portfolio/) { return String(match.1) }
             if let match = part.wholeMatch(of: /prior ([\d,]+)/), let shares = number(match.1) { return "was \(compact(shares))" }
             return part
         }
@@ -174,7 +165,7 @@ nonisolated enum DataText {
     static func positionChange(_ label: String?) -> (text: String, tint: Color)? {
         guard let label else { return nil }
         switch label {
-        case "NEW": return ("New position", .green)
+        case "NEW": return ("New", .green)
         case "EXITED": return ("Sold out", .red)
         default: break
         }

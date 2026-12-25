@@ -145,7 +145,7 @@ struct StoryImpactCard: View {
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    Text("Moves run from when each story arrived to that day's close. \(impact.similar.higher.formatted()) of \(impact.similar.count.formatted()) similar stories ended higher.")
+                    Text("\(impact.similar.higher.formatted()) of \(impact.similar.count.formatted()) ended higher")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 8)

@@ -596,8 +596,6 @@ struct PulseDetail: View {
                             PulseSparkline(points: history).frame(height: 120).padding(.vertical, 6)
                         } header: {
                             Text("Last 12 hours")
-                        } footer: {
-                            Text("Above the dotted line leans higher; below leans lower.")
                         }
                     }
                     if let inputs = pulse.components.market?.inputs {
@@ -605,8 +603,6 @@ struct PulseDetail: View {
                             DisclosureGroup("All market inputs") {
                                 ForEach(inputs) { input in row(input) }
                             }
-                        } footer: {
-                            Text("Combines current price moves, classified headlines, economic data and results from the biggest companies. SPY and QQQ adjust from completed forecasts as results arrive. This experimental index is not a probability; saved forecasts show how it actually performed.")
                         }
                     }
                 } else {

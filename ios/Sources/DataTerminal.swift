@@ -494,8 +494,6 @@ struct DataScreen: View {
                     if let error { Text("Could not refresh: \(error)").font(.footnote).foregroundStyle(.secondary) }
                     if let presentation {
                         seriesOverview(presentation)
-                    } else if !designed, let explanation = DataExplanation.page(route) {
-                        explanationCard(explanation)
                     }
                     if !lookbackOptions.isEmpty {
                         Picker("Look back", selection: $lookback) {
@@ -539,7 +537,6 @@ struct DataScreen: View {
                     default:
                         if let presentation {
                             seriesComparisons(presentation)
-                            explanationCard(presentation.explanation)
                             seriesHistory(presentation)
                         } else {
                             ForEach(payload.sections, id: \.title) { section in
@@ -562,8 +559,6 @@ struct DataScreen: View {
                         if resultLimit < maximum {
                             Button("Load older \(route.path == "sec/filings" ? "filings" : "transactions")") { resultLimit = maximum }
                                 .font(.subheadline.weight(.semibold))
-                        } else {
-                            Text("Showing up to \(maximum) recent filings available through this source. Open the source below for its full archive.").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if designed { sourceFooter(payload) } else { footer(payload) }
@@ -750,8 +745,7 @@ struct DataScreen: View {
                     }
                 }
             }
-            DataCard(title: "Popular managers",
-                     footer: "Form 13F reports are quarter-end holdings filed up to 45 days later. They show what a manager owned, not what it is trading today.") {
+            DataCard(title: "Popular managers") {
                 ForEach(Array(Self.popularManagers.enumerated()), id: \.offset) { index, manager in
                     Button {
                         searchText = manager.1
@@ -787,7 +781,7 @@ struct DataScreen: View {
         if rows.isEmpty {
             ContentUnavailableView.search(text: submittedSearch).padding(.top, 40)
         } else {
-            DataCard(title: rows.count == 1 ? "1 filer" : "\(rows.count) filers", footer: "Parent companies and affiliates that report separately appear as separate filers.") {
+            DataCard(title: rows.count == 1 ? "1 filer" : "\(rows.count) filers") {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     let quarter = DataText.quarter(row.value.replacingOccurrences(of: "As of ", with: ""))
                     let subtitle = [quarter, row.date.map { "filed " + DataText.day($0) }].compactMap(\.self).joined(separator: " · ")
@@ -805,7 +799,7 @@ struct DataScreen: View {
     // MARK: 13F portfolio
 
     private struct InstitutionalGroup: Hashable {
-        let key: String, title: String, list: String, order: String
+        let key: String, title: String, list: String
     }
 
     private func institutionalReport(_ payload: DataPayload) -> some View {
@@ -825,22 +819,22 @@ struct DataScreen: View {
         let periodEnd = period?.value
         let asOf = periodEnd.map(DataText.day) ?? "quarter end"
         let groups: [InstitutionalGroup] = institutionalFilter == "Buying"
-            ? [InstitutionalGroup(key: "New positions", title: "New positions", list: "new", order: "Largest first"),
-               InstitutionalGroup(key: "Increased positions", title: "Added to", list: "increased", order: "Biggest adds first")]
-            : [InstitutionalGroup(key: "Reduced positions", title: "Trimmed", list: "reduced", order: "Biggest cuts first"),
-               InstitutionalGroup(key: "Exited positions", title: "Sold out", list: "exited", order: "Largest first")]
+            ? [InstitutionalGroup(key: "New positions", title: "New positions", list: "new"),
+               InstitutionalGroup(key: "Increased positions", title: "Added to", list: "increased")]
+            : [InstitutionalGroup(key: "Reduced positions", title: "Trimmed", list: "reduced"),
+               InstitutionalGroup(key: "Exited positions", title: "Sold out", list: "exited")]
 
         return VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(managerName).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true)
-                Text([periodEnd.map { DataText.quarter($0) + " report · holdings on " + DataText.day($0) }, filed.map { "filed " + DataText.day($0) }].compactMap(\.self).joined(separator: ", "))
+                Text([periodEnd.map { DataText.quarter($0) + " · " + DataText.day($0) }, filed.map { "filed " + DataText.day($0) }].compactMap(\.self).joined(separator: ", "))
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 4)
 
             DataCard {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Portfolio value on \(asOf)").font(.subheadline).foregroundStyle(.secondary)
+                    Text(asOf).font(.subheadline).foregroundStyle(.secondary)
                     Text(portfolio?.value ?? "—").font(.system(.largeTitle, weight: .bold)).monospacedDigit()
                     if let valueChange {
                         Text("\(valueChange) vs \(priorPeriod.map(DataText.day) ?? "last report")")
@@ -849,7 +843,7 @@ struct DataScreen: View {
                     }
                     if let nowRow {
                         HStack(spacing: 6) {
-                            Text("Today, if unchanged").foregroundStyle(.secondary)
+                            Text("Today").foregroundStyle(.secondary)
                             Text(nowRow.value).fontWeight(.semibold)
                             if let detail = nowRow.detail?.components(separatedBy: " vs ").first {
                                 Text(detail).foregroundStyle(detail.hasPrefix("+") ? Color.green : .orange)
@@ -857,17 +851,17 @@ struct DataScreen: View {
                         }
                         .font(.subheadline).monospacedDigit().padding(.top, 4)
                         if let coverage = nowRow.detail?.firstMatch(of: /(\d+)% of value priced/) {
-                            Text("Based on \(coverage.1)% of reported value with live quotes").font(.caption).foregroundStyle(.tertiary)
+                            Text("\(coverage.1)% priced").font(.caption).foregroundStyle(.tertiary)
                         }
                     }
                     if let optionsRow {
-                        Text("Excludes \(optionsRow.value) of options exposure").font(.caption).foregroundStyle(.tertiary).padding(.top, 2)
+                        Text("Excludes \(optionsRow.value) options").font(.caption).foregroundStyle(.tertiary).padding(.top, 2)
                     }
                 }
                 .padding(.vertical, 14)
                 Divider()
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Changes since \(priorPeriod.map(DataText.day) ?? "the last report")").font(.footnote).foregroundStyle(.secondary)
+                    Text("Since \(priorPeriod.map(DataText.day) ?? "last report")").font(.footnote).foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 140 : 68), alignment: .leading)], alignment: .leading, spacing: 12) {
                         activityStat("New", metric("New positions"), .green)
                         activityStat("Added", metric("Increased positions"), .green)
@@ -882,8 +876,6 @@ struct DataScreen: View {
                 institutionalPerformance(performance.rows, chart: chart, period: periodEnd)
             }
 
-            institutionalTimingNote(managerName: managerName, period: periodEnd, prior: priorPeriod)
-
             Picker("Portfolio view", selection: $institutionalFilter) {
                 Text("Buying").tag("Buying")
                 Text("Selling").tag("Selling")
@@ -892,7 +884,7 @@ struct DataScreen: View {
             .pickerStyle(.segmented)
 
             if institutionalFilter == "All", let holdings {
-                DataCard(title: "All positions · \((payload.page?.total ?? holdings.rows.count).formatted())", trailing: "Largest first") {
+                DataCard(title: "All positions · \((payload.page?.total ?? holdings.rows.count).formatted())") {
                     ForEach(Array(holdings.rows.enumerated()), id: \.offset) { index, row in
                         positionRow(row, period: periodEnd)
                         if index < holdings.rows.count - 1 { RowDivider() }
@@ -910,7 +902,7 @@ struct DataScreen: View {
                     let section = payload.sections.first(where: { $0.title == group.key })
                     let rows = section?.rows ?? []
                     let total = section?.total ?? rows.count
-                    DataCard(title: "\(group.title) · \(total.formatted())", trailing: rows.isEmpty ? nil : group.order) {
+                    DataCard(title: "\(group.title) · \(total.formatted())") {
                         if rows.isEmpty {
                             Text("None this quarter").font(.subheadline).foregroundStyle(.secondary).frame(minHeight: 48)
                         }
@@ -960,13 +952,10 @@ struct DataScreen: View {
                 }
             }
 
-            if let explanation = DataExplanation.page(route) {
-                aboutCard("About 13F data", [explanation.meaning, explanation.reading] + [explanation.methodology].compactMap(\.self))
-            }
         }
     }
 
-    /// How the reported holdings have done since, priced daily at their reported share counts. An estimate, labeled as one.
+    /// How the reported holdings have done since, priced daily at their reported share counts.
     private func institutionalPerformance(_ rows: [DataPayload.Row], chart: DataPayload.Series, period: String?) -> some View {
         let returns = rows.filter { $0.change != nil }
         let basket = rows.first(where: { $0.label == "Basket" })
@@ -976,9 +965,6 @@ struct DataScreen: View {
         let points = chart.points.filter { $0.x >= start }
         let base = points.first?.value ?? 1
         let up = (points.last?.value ?? base) >= base
-        let basketSize = basket?.value ?? "holdings"
-        let coverage = basket?.detail?.components(separatedBy: " · ").first.map { " (\($0))" } ?? ""
-        let reportDay = period.map(DataText.day) ?? "the report date"
         return DataCard(title: "Estimated performance", trailing: basket?.value) {
             VStack(alignment: .leading, spacing: 12) {
                 if let selected, let change = selected.change {
@@ -1029,8 +1015,6 @@ struct DataScreen: View {
                         }
                     }
                 }
-                Text("An estimate, not the fund’s reported returns. It prices the largest \(basketSize) from the report\(coverage) daily at their \(reportDay) share counts. Before \(reportDay) it shows what these holdings did, not what the fund owned, and it can’t see trades made since.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 14)
         }
@@ -1038,30 +1022,6 @@ struct DataScreen: View {
 
     private static func percentLabel(_ value: Double) -> String {
         "\(value >= 0 ? "+" : "")\(value.formatted(.number.precision(.fractionLength(0))))%"
-    }
-
-    /// The three things people misread on a 13F: what the dollar figures are, what "bought" can mean, and what "today" assumes.
-    private func institutionalTimingNote(managerName: String, period: String?, prior: String?) -> some View {
-        let window = period.map(DataText.quarterWindow) ?? "the quarter"
-        let day = period.map(DataText.day) ?? "quarter end"
-        let due = period.flatMap(DataText.next13FDue)
-        let lines: [(String, String)] = [
-            ("calendar", "13F reports only show what \(managerName) held on the last day of each quarter, not trade dates. A new or added position was bought sometime in \(window)."),
-            ("dollarsign.circle", "Dollar amounts are each position’s value on \(day). “First bought” is the first quarter it showed up in, from the last two years of reports."),
-            ("clock", "“If still held” uses today’s price on the reported shares. The fund may have traded since\(due.map { "; the next report is due by \($0)" } ?? "")."),
-        ]
-        return DataCard(title: "How to read this") {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(lines, id: \.1) { icon, text in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Image(systemName: icon).foregroundStyle(.secondary).frame(width: 18)
-                        Text(text).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .font(.footnote)
-                }
-            }
-            .padding(.vertical, 14)
-        }
     }
 
     private func loadMoreButton(count: Int, of total: Int, loading: Bool, action: @escaping () async -> Void) -> some View {
@@ -1115,7 +1075,7 @@ struct DataScreen: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let now = row.currentValue {
-                    todayValue(now, change: row.currentChange, since: period)
+                    todayValue(now, change: row.currentChange)
                 }
             }
         }
@@ -1132,16 +1092,15 @@ struct DataScreen: View {
         }
     }
 
-    /// "$151.5M now · −31.5%" → "If still held: $151.5M today, −31.5% since Sep 30".
-    private func todayValue(_ text: String, change: Double?, since period: String?) -> some View {
+    /// "$151.5M now · −31.5%" with color on the percentage.
+    private func todayValue(_ text: String, change: Double?) -> some View {
         let parts = text.components(separatedBy: " now")
         let amount = parts.first ?? text
         let percent = change.map { "\($0 >= 0 ? "+" : "−")\(abs($0).formatted(.number.precision(.fractionLength(1))))%" }
             ?? parts.dropFirst().first?.replacingOccurrences(of: " · ", with: "").trimmingCharacters(in: .whitespaces)
         let up = change.map { $0 >= 0 } ?? (percent?.hasPrefix("+") ?? true)
-        let sinceDay = period.map(DataText.day) ?? "the report"
-        let line = percent.map { Text("If still held: \(amount) today, \(Text($0).foregroundStyle(up ? Color.green : .orange)) since \(sinceDay)") }
-            ?? Text("If still held: \(amount) today")
+        let line = percent.map { Text("\(amount) now · \(Text($0).foregroundStyle(up ? Color.green : .orange))") }
+            ?? Text("\(amount) now")
         return line
             .font(.footnote).monospacedDigit().foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1165,26 +1124,16 @@ struct DataScreen: View {
         return "Established companies"
     }
 
-    private func flowFooter(_ title: String) -> String? {
-        if title.hasPrefix("Recently listed") { return "Listed in the last 18 months. IPO and spinoff allocations can exaggerate these changes." }
-        if title.hasPrefix("Top holders") { return "Affiliated filers combined, from each stock's listed top holders across the first 8 screened stocks." }
-        return nil
-    }
-
     private func finvizInstitutionalReport(_ payload: DataPayload) -> some View {
         let sections = payload.sections.filter { !$0.rows.isEmpty }.sorted { flowRank($0.title) < flowRank($1.title) }
         return VStack(alignment: .leading, spacing: 22) {
-            Text("Large US stocks where total institutional ownership changed most in the latest quarterly filings.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
             Picker("Institutional ownership direction", selection: $institutionalFlowSide) {
                 Text("Ownership rising").tag("buying")
                 Text("Ownership falling").tag("selling")
             }
             .pickerStyle(.segmented)
             ForEach(sections, id: \.title) { section in
-                DataCard(title: flowTitle(section.title), footer: flowFooter(section.title)) {
+                DataCard(title: flowTitle(section.title)) {
                     ForEach(Array(section.rows.enumerated()), id: \.offset) { index, row in
                         if section.title.hasPrefix("Top holders") {
                             flowHolderRow(row)
@@ -1198,7 +1147,6 @@ struct DataScreen: View {
             if sections.isEmpty {
                 ContentUnavailableView("No matching stocks", systemImage: "chart.bar.xaxis", description: Text("No large-cap stocks moved in this direction."))
             }
-            if let note = payload.note { aboutCard("About this data", [note]) }
         }
     }
 
@@ -1274,10 +1222,6 @@ struct DataScreen: View {
     private func institutionalActivityReport(_ payload: DataPayload) -> some View {
         let sections = payload.sections.filter { !$0.rows.isEmpty }
         return VStack(alignment: .leading, spacing: 22) {
-            Text("Quarter-over-quarter SEC Form 13F buys and sells across active institutional managers.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
             Picker("13F activity direction", selection: $institutionalFlowSide) {
                 Text("Buying").tag("buying")
                 Text("Selling").tag("selling")
@@ -1299,7 +1243,6 @@ struct DataScreen: View {
             if sections.isEmpty {
                 ContentUnavailableView("No matching 13F moves", systemImage: "building.2", description: Text("No qualifying buys or sells were reported in this quarter."))
             }
-            if let note = payload.note { aboutCard("About this data", [note]) }
         }
     }
 
@@ -1391,10 +1334,6 @@ struct DataScreen: View {
         let rows = (payload.sections.first?.rows ?? []).filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) }
         let days = Dictionary(grouping: rows) { $0.date ?? "" }.sorted { $0.key > $1.key }
         return VStack(alignment: .leading, spacing: 22) {
-            Text("Stock trades that House members, spouses and dependents reported to the Clerk. Reports can be filed up to 45 days after a trade.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
             ForEach(days, id: \.key) { day, items in
                 DataCard(title: DataFormat.date(day).map { Calendar.current.isDateInToday($0) ? "Today" : Calendar.current.isDateInYesterday($0) ? "Yesterday" : $0.formatted(.dateTime.weekday(.wide).month(.wide).day()) } ?? "Filed") {
                     ForEach(Array(items.enumerated()), id: \.offset) { index, row in
@@ -1421,7 +1360,9 @@ struct DataScreen: View {
             Monogram(text: Monogram.initials(row.label), tint: .indigo, circle: true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.label).font(.body.weight(.medium)).foregroundStyle(.primary)
-                Text([district, "Periodic transaction report"].compactMap(\.self).joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                if let district {
+                    Text(district).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
@@ -1497,7 +1438,7 @@ struct DataScreen: View {
                 }
                 .padding(.horizontal, 4)
             } else {
-                Text("Live vessel positions aren't coming in for this strait right now. Daily traffic below is measured from satellite AIS.")
+                Text("No live vessel positions for this strait.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
@@ -1550,21 +1491,6 @@ struct DataScreen: View {
 
     // MARK: Shared
 
-    private func aboutCard(_ title: String, _ paragraphs: [String]) -> some View {
-        DataCard {
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(paragraphs, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                }
-                .padding(.top, 8)
-            } label: {
-                Label(title, systemImage: "info.circle").font(.body.weight(.medium)).foregroundStyle(.primary)
-            }
-            .tint(.secondary)
-            .padding(.vertical, 14)
-        }
-    }
-
     private func sourceFooter(_ payload: DataPayload) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let source = URL(string: payload.url) {
@@ -1599,17 +1525,7 @@ struct DataScreen: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text("Retrieved \(DataFormat.stamp(payload.asOf)). Reporting periods appear with each reading.").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
-        }
-    }
-
-    private func explanationCard(_ explanation: DataExplanation) -> some View {
-        QuoteSection("What this tells you") {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(explanation.meaning).font(.subheadline)
-                Text(explanation.reading).font(.subheadline).foregroundStyle(.secondary)
-            }
-            .fixedSize(horizontal: false, vertical: true)
+            Text("Updated \(DataFormat.stamp(payload.asOf))").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
         }
     }
 
@@ -1621,8 +1537,6 @@ struct DataScreen: View {
                 if let comparison = series.comparisonText {
                     Text(comparison).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Text(series.transform == "yoy" ? "Compared with the same period last year" : series.transform == "diff" ? "Change from the preceding reporting period" : "Reported level")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1639,7 +1553,7 @@ struct DataScreen: View {
                         }
                         Text(series.period(row.date)).font(.caption).foregroundStyle(.secondary)
                         let difference = series.latest.value - row.value
-                        Text(difference == 0 ? "Same as the latest reading" : "Latest is \(series.value(abs(difference), difference: true)) \(difference > 0 ? "higher" : "lower")")
+                        Text(difference == 0 ? "Unchanged" : "\(series.value(abs(difference), difference: true)) \(difference > 0 ? "higher" : "lower")")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 12)
@@ -1648,9 +1562,9 @@ struct DataScreen: View {
                 if let low = visiblePoints.map(\.value).min(), let high = visiblePoints.map(\.value).max() {
                     Divider()
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Range shown in chart").font(.subheadline.weight(.semibold))
+                        Text("Range").font(.subheadline.weight(.semibold))
                         Text("\(series.value(low)) to \(series.value(high))").font(.subheadline).monospacedDigit()
-                        if let first = visiblePoints.first { Text("\(series.period(first.x)) through \(series.period(series.latest.x))").font(.caption).foregroundStyle(.secondary) }
+                        if let first = visiblePoints.first { Text("\(series.period(first.x)) – \(series.period(series.latest.x))").font(.caption).foregroundStyle(.secondary) }
                     }
                     .padding(.top, 12)
                 }
@@ -1663,12 +1577,8 @@ struct DataScreen: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if let historyError { Text(historyError).font(.caption).foregroundStyle(.secondary) }
                 if let history {
-                    Text("\(visiblePoints.count.formatted()) readings in this range. Full source history begins \(series.period(history.observations.first?.date ?? "")).")
+                    Text("\(visiblePoints.count.formatted()) readings · since \(series.period(history.observations.first?.date ?? ""))")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("Chart points are reduced for readability. The list keeps every available reading.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("Loading full source history. The server chart may contain fewer points than the original series.").font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(Array(visiblePoints.reversed().prefix(historyLimit)), id: \.x) { point in
                     HStack(alignment: .firstTextBaseline) {
@@ -1682,7 +1592,7 @@ struct DataScreen: View {
                     Button("Show \(min(100, visiblePoints.count - historyLimit)) older readings") { historyLimit += 100 }
                         .font(.subheadline.weight(.semibold)).padding(.vertical, 4)
                 }
-                if let history { Text("History retrieved \(history.fetched.formatted(date: .abbreviated, time: .shortened)) from FRED.").font(.caption).foregroundStyle(.secondary) }
+                if let history { Text("FRED · \(history.fetched.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
             }
         }
     }
@@ -1741,7 +1651,7 @@ private struct DataRowView: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if let date = row.date {
-                    Text("Reported for \(reportingPeriod(date))").font(.caption).foregroundStyle(.secondary)
+                    Text(reportingPeriod(date)).font(.caption).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1785,7 +1695,7 @@ private struct DataRowView: View {
         } else {
             amount = abs(change).formatted(.number.precision(.fractionLength(0...2))) + (row.value.contains("%") ? " percentage points" : "")
         }
-        return change == 0 ? "Unchanged from prior reading" : "\(amount) \(change > 0 ? "higher" : "lower") than the prior reading"
+        return change == 0 ? "Unchanged" : "\(change > 0 ? "+" : "−")\(amount) vs prior"
     }
     private func reportingPeriod(_ text: String) -> String {
         if let series = row.series, SeriesPresentation.isMonthly(series), let date = DataFormat.date(text) {
