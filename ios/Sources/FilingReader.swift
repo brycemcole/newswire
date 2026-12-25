@@ -174,7 +174,7 @@ struct FilingReaderView: View {
                         ForEach(filing.document.blocks.indices, id: \.self) { index in
                             FilingBlockView(block: filing.document.blocks[index], scale: filing.scales[index]).id(index)
                         }
-                        Text("Source: SEC EDGAR. Formatting is converted from the filed document; open it on SEC.gov for the original layout.")
+                        Text("SEC EDGAR")
                             .font(.caption).foregroundStyle(.secondary).padding(.top, 12)
                     }
                 }

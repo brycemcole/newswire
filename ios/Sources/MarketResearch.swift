@@ -554,8 +554,6 @@ struct MarketResearchView: View {
             } else {
                 Text("AI forecast")
             }
-        } footer: {
-            Text("DeepSeek researches headlines, market data and the web, then commits to each call before its target time. Every call is scored against actual prices. Not investment advice.")
         }
     }
 
@@ -616,7 +614,6 @@ struct MarketResearchView: View {
                 }
             }
         } header: { Text("AI track record · \(symbol)") }
-        footer: { Text("Brier score: lower is better and 0.25 is a coin flip. A real edge needs dozens of settled calls before it means much.") }
     }
 
     private func scoreRow(_ score: MarketResearchResponse.AgentScore) -> some View {
@@ -735,11 +732,7 @@ struct MarketResearchView: View {
                 Label("No frozen forecast saved yet", systemImage: "hourglass")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
-            Text(item.latest == nil ? "Forecasts will be saved before the open and near the close, then checked against what prices actually did." : "This view keeps the original forecast so we can compare it with the market's later move.")
-                .font(.subheadline).fixedSize(horizontal: false, vertical: true)
             Label(item.status == .available ? "Forecast available · uncalibrated" : item.status == .limited ? "Limited inputs" : "Collecting evidence", systemImage: item.status == .available ? "waveform.path.ecg" : "hourglass")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("Still being tested. The index isn't a percentage chance of prices rising.")
                 .font(.caption).foregroundStyle(.secondary)
             if let latest = item.latest {
                 if !latest.evidence.isEmpty { forecastEvidence("Why", items: latest.evidence) }
@@ -762,7 +755,6 @@ struct MarketResearchView: View {
                 if let result = item.horizons[horizon] { horizonRow(horizon, result) }
             }
         } header: { Text("Measured performance") }
-        footer: { Text("Rates below are measured from saved outcomes for each horizon. They are not calibrated probabilities or expected returns.") }
     }
 
     private func discoverySection(_ item: MarketResearchResponse.Discovery?) -> some View {
@@ -1132,7 +1124,7 @@ struct PredictionHistorySection: View {
                 }
             } header: { Text("Prediction history") }
             footer: {
-                Text("\(period.comparison) Tap a day for the original outlook. Neutral calls aren't scored for accuracy.")
+                Text(period.comparison)
             }
             .task(id: symbol) {
                 showAll = false
