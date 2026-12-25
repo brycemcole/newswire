@@ -331,7 +331,7 @@ struct AskSheet: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(market ? "What do you want to know about the markets?" : "What do you want to know about \(thread.name)?")
+            Text(market ? "Ask about markets" : "Ask about \(thread.name)")
                 .font(.title3.weight(.semibold))
             VStack(spacing: 0) {
                 ForEach(suggestions, id: \.self) { text in
@@ -518,7 +518,7 @@ struct ChatHistoryList: View {
         }
         .overlay {
             if history.threads.isEmpty {
-                ContentUnavailableView("No past chats", systemImage: "bubble.left.and.text.bubble.right", description: Text("Questions you ask are saved here."))
+                ContentUnavailableView("No past chats", systemImage: "bubble.left.and.text.bubble.right")
             }
         }
         .navigationTitle("Past Chats")
@@ -868,7 +868,7 @@ struct StockAISettings: View {
             } header: {
                 Text("Answers")
             } footer: {
-                Text("Detailed answers explain the why and what to watch next. Turn on Research above the chat bar to check more sources before answering; replies take longer and use more of your plan.")
+                Text("Research checks more sources — slower and uses more quota.")
             }
             if provider == "deepSeek" {
                 Section {
@@ -893,7 +893,7 @@ struct StockAISettings: View {
                 } header: {
                     Text("DeepSeek API key")
                 } footer: {
-                    Text("The key is stored in this device's Keychain and sent only to DeepSeek. Saving a key doesn't switch providers; choose DeepSeek above to use it.")
+                    Text("Stored in Keychain and sent only to DeepSeek. Saving doesn't switch the active provider.")
                 }
             }
             if provider == "chatGPT" { chatGPTSection }
@@ -905,7 +905,7 @@ struct StockAISettings: View {
                 } header: {
                     Text(provider == "chatGPT" ? "Use ChatGPT for" : "Use DeepSeek for")
                 } footer: {
-                    Text("Features turned off here use Apple's models instead.")
+                    Text("Off = Apple on-device.")
                 }
                 .disabled(provider == "deepSeek" && !hasKey || provider == "chatGPT" && !account.ready)
             }
@@ -974,10 +974,10 @@ struct StockAISettings: View {
 
     private var footer: String {
         switch provider {
-        case "chatGPT": account.ready ? "Questions, article text and fetched market context go directly to OpenAI and count toward your ChatGPT plan's limits. On Plus, the five-hour limit is shared with every app that uses your plan. Your brokerage holdings are never included." : "Sign in below to answer with your ChatGPT plan. Until then Apple's models answer."
-        case "newswire": "DeepSeek V4.1 Flash through OpenCode. Free, with a 200K context window and no API key needed. Questions, article text and fetched market context go through your Newswire server. Brokerage holdings are never included. Free availability and rate limits may change."
-        case "deepSeek": hasKey ? "Questions, article text and fetched market context go directly to DeepSeek, billed to your account. Your brokerage holdings are never included." : "Add an API key below to use DeepSeek. Until then Apple's models answer."
-        default: "Answers are generated on this device. Market research still needs an internet connection."
+        case "chatGPT": account.ready ? "Direct to OpenAI · counts toward plan limits (5h shared on Plus) · holdings never included." : "Sign in below to use your plan. Until then, Apple on-device answers."
+        case "newswire": "DeepSeek V4.1 Flash via OpenCode · free, 200K context, no key · routed via Newswire server · holdings never included · limits may change."
+        case "deepSeek": hasKey ? "Direct to DeepSeek · billed to your account · holdings never included." : "Add an API key below. Until then, Apple on-device answers."
+        default: "On-device · market research still needs internet."
         }
     }
 }

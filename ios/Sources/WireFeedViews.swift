@@ -351,7 +351,7 @@ struct WireFeedPreview: View {
                 ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
                     WireSectionHeader(
                         title: dayIndex == 0 ? (day.isToday ? "Wire" : "Wire · \(day.label)") : day.label,
-                        detail: dayIndex == 0 ? "Newest first" : nil
+                        detail: nil
                     )
                     .listRowInsets(EdgeInsets(top: dayIndex == 0 ? 12 : 10, leading: 16, bottom: 3, trailing: 16))
                     .listRowBackground(Color.clear)

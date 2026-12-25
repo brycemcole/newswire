@@ -27,7 +27,7 @@ nonisolated struct MarketOutlook: Codable, Equatable, Sendable {
 
     var triggerBandLabel: String? {
         guard let sym = benchmarkSymbol, let down = triggerDownPct, let up = triggerUpPct else { return nil }
-        return "Watches \(sym) · re-checks at \(Self.signedPct(down)) / \(Self.signedPct(up))"
+        return "Re-checks \(sym) at \(Self.signedPct(down)) / \(Self.signedPct(up))"
     }
 
     private static func signedPct(_ value: Double) -> String {
@@ -208,7 +208,7 @@ extension NewswireAPI {
         generating = true
         error = nil
         startedAt = clock()
-        let initial = prefersMac() ? "Checking stocks and headlines…" : "Reading the market…"
+        let initial = prefersMac() ? "Checking markets…" : "Loading…"
         activity = initial
         progressLog = [initial]
         thinking = ""
@@ -368,7 +368,7 @@ extension NewswireAPI {
                 }
                 if chat.streamingText != streamingText {
                     streamingText = chat.streamingText
-                    if !chat.streamingText.isEmpty { recordProgress("Writing the outlook…") }
+                    if !chat.streamingText.isEmpty { recordProgress("Writing…") }
                 }
                 try await Task.sleep(for: .milliseconds(150))
             }
@@ -381,7 +381,7 @@ extension NewswireAPI {
             return
         }
         guard let answer = chat.messages.last, !answer.user, let parsed = Self.parse(answer.text) else {
-            fail("The outlook came back in an unexpected shape.")
+            fail("Unexpected outlook format.")
             return
         }
         let session = MarketClock.session(on: started)
@@ -526,13 +526,13 @@ extension NewswireAPI {
         error = nil
         generating = true
         startedAt = clock().addingTimeInterval(-14)
-        activity = "Writing the outlook…"
+        activity = "Writing…"
         progressLog = [
-            "Reading the market…",
-            "Checking SPY, QQQ, VIX and 10Y yields…",
-            "Checking economic and earnings calendar…",
-            "Searching the web…",
-            "Writing the outlook…"
+            "Loading…",
+            "Checking SPY, QQQ, VIX, 10Y…",
+            "Checking calendar…",
+            "Searching web…",
+            "Writing…"
         ]
         thinking = "S&P 500 futures are modestly firmer overnight while VIX sits near 14 and the 10-year yield is steady. Cross-checking Tuesday's PCE consensus and major tech earnings before framing the base case and downside risk."
         streamingText = """
@@ -645,7 +645,7 @@ struct MarketOutlookRow: View {
                 .font(.caption)
                 .foregroundStyle(proactive.atRiskThesisCount > 0 ? Color.orange : Color.wireAccent)
                 .accessibilityHidden(true)
-            Text("Proactive")
+            Text("Outlook")
                 .font(.footnote.weight(.bold))
                 .foregroundStyle(.secondary)
             Text("·").foregroundStyle(.tertiary)
@@ -714,14 +714,14 @@ struct MarketOutlookRow: View {
         } else if let error = store.error {
             Label(Self.friendlyError(error), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).lineLimit(1)
         } else if !outlook.current(at: now) {
-            Label("Written before \(outlook.validUntil.formatted(date: .omitted, time: .shortened)); updating soon", systemImage: "clock")
+            Label("Expired \(outlook.validUntil.formatted(date: .omitted, time: .shortened)) · updating", systemImage: "clock")
                 .font(.caption).foregroundStyle(.orange).lineLimit(1)
         }
     }
 
     private static func friendlyError(_ error: String) -> String {
         if error.contains("(429)") || error.localizedCaseInsensitiveContains("rate limit") {
-            return "Update paused (rate limit) · will retry shortly"
+            return "Rate limited · retrying soon"
         }
         return "Update failed · \(error)"
     }
@@ -730,18 +730,18 @@ struct MarketOutlookRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled").font(.caption).foregroundStyle(Color.wireAccent)
-                Text("Proactive").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
+                Text("Outlook").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
             }
             if store.generating {
-                Text("Writing today's market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
-                Text(store.activity ?? "Reading the market…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text("Writing outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Text(store.activity ?? "Loading…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if let error = store.error {
                 Text("Outlook unavailable").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                 Text(Self.friendlyError(error)).font(.caption).foregroundStyle(.orange).lineLimit(2)
             } else if !store.canGenerate {
-                Text("Connect your Newswire server in Settings to load the market outlook.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Connect your Newswire server in Settings.").font(.subheadline).foregroundStyle(.secondary)
             } else {
-                Text("Writing today's market outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Writing outlook…").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
             }
         }
     }
@@ -792,7 +792,7 @@ struct MarketOutlookDetail: View {
             } else {
                 ContentUnavailableView("Sign in to ChatGPT",
                                        systemImage: "chart.line.uptrend.xyaxis",
-                                       description: Text("Sign in to ChatGPT in Settings to generate a daily market outlook."))
+                                       description: Text("Sign in via Settings."))
                     .padding(.top, 80)
             }
         }
@@ -822,8 +822,6 @@ struct MarketOutlookDetail: View {
                 HStack(spacing: 6) {
                     Image(systemName: "chart.line.uptrend.xyaxis").foregroundStyle(Color.wireAccent)
                     Text("Outlook").fontWeight(.bold)
-                    Text("·").foregroundStyle(.tertiary)
-                    Text("In progress")
                     if store.startedAt != nil {
                         Text("·").foregroundStyle(.tertiary)
                         Text("\(elapsed)s").monospacedDigit()
@@ -832,7 +830,7 @@ struct MarketOutlookDetail: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             }
-            Text("Writing the market outlook")
+            Text("Writing outlook")
                 .font(.title2.weight(.bold))
                 .fixedSize(horizontal: false, vertical: true)
             progressCard
@@ -948,7 +946,7 @@ struct MarketOutlookDetail: View {
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                Text("Written by AI from Newswire data, stories and web sources. It can be wrong; it is not investment advice.")
+                Text("AI-generated from Newswire & web sources. Not investment advice.")
                     .font(.caption).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
@@ -958,7 +956,7 @@ struct MarketOutlookDetail: View {
 
     private func provenance(_ outlook: MarketOutlook, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Written \(outlook.generatedAt.formatted(.dateTime.weekday(.abbreviated).hour().minute())) · covers until \(outlook.validUntil.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
+            Text("\(outlook.generatedAt.formatted(.dateTime.weekday(.abbreviated).hour().minute())) · until \(outlook.validUntil.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
                 .foregroundStyle(.secondary)
             if let trigger = outlook.triggerNote ?? outlook.triggerBandLabel {
                 Label(trigger, systemImage: "waveform.path.ecg").foregroundStyle(.secondary)
@@ -968,7 +966,7 @@ struct MarketOutlookDetail: View {
             } else if let error = store.error {
                 Label("Latest update failed: \(error)", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             } else if !outlook.current(at: now) {
-                Label("No longer current; a new outlook is on the way.", systemImage: "clock").foregroundStyle(.orange)
+                Label("Expired · updating soon", systemImage: "clock").foregroundStyle(.orange)
             }
         }
         .font(.caption)

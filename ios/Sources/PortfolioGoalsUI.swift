@@ -18,21 +18,6 @@ extension GoalReview.Status {
     }
 }
 
-enum GoalIdeas {
-    static let all = ["Keep my portfolio balanced", "Don't let any stock pass 20%", "Find stocks worth buying", "Tell me when news hits my holdings"]
-}
-
-private struct StatusPill: View {
-    let review: GoalReview
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(review.status.color).frame(width: 8, height: 8)
-            Text(review.status.label).font(.subheadline.weight(.medium))
-        }
-    }
-}
-
 /// The full goals and ideas lists, shown on their own screen.
 struct GoalsListSections: View {
     @State private var goals = GoalStore.shared
@@ -55,7 +40,7 @@ struct GoalsListSections: View {
             } header: {
                 Text("Goals")
             } footer: {
-                if goals.goals.isEmpty { Text("Say what you want from this portfolio, like \"no stock above 20%\" or \"tell me when news hits what I own\", and it is watched for you.") }
+                if goals.goals.isEmpty { Text("Example: \"No stock above 20%\".") }
             }
             Section {
                 ForEach(showAllIdeas ? goals.ideas : Array(goals.ideas.prefix(3))) { idea in
@@ -63,10 +48,10 @@ struct GoalsListSections: View {
                 }
                 if goals.ideas.count > 3 && !showAllIdeas { Button("\(goals.ideas.count - 3) more") { showAllIdeas = true } }
                 NavigationLink { FullReviewView() } label: {
-                    Text("I can write a full review of your portfolio")
+                    Text("Full portfolio review")
                 }
                 if goals.ideas.isEmpty && goals.refreshingIdeas {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Looking through your holdings and the news…").foregroundStyle(.secondary) }
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading ideas…").foregroundStyle(.secondary) }
                 }
             } header: {
                 Text("Ideas")
@@ -148,11 +133,11 @@ struct PortfolioGoalsSection: View {
             if goals.goals.isEmpty && goals.ideas.isEmpty {
                 Section {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Tell me what you want from this portfolio").font(.headline)
-                        Text("I'll watch your holdings and the news against it. For example, \"no single position above 20%\" or \"tell me when news hits what I own\".")
+                        Text("Set a goal").font(.headline)
+                        Text("Example: \"No stock above 20%\" or \"Alert on news for holdings\".")
                             .font(.subheadline).foregroundStyle(.secondary)
                         if goals.refreshingIdeas {
-                            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Looking through your holdings and the news…").font(.subheadline).foregroundStyle(.secondary) }
+                            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading ideas…").font(.subheadline).foregroundStyle(.secondary) }
                         }
                         Button("Write a goal") { adding = true }.buttonStyle(.glass).padding(.top, 2)
                     }
@@ -293,9 +278,9 @@ struct AddGoalView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    TextField("What should I watch for?", text: $text, axis: .vertical)
+                    TextField("Goal", text: $text, axis: .vertical)
                         .font(.system(size: 30, weight: .bold)).lineLimit(1...4).focused($focused)
-                    Text("I'll check your holdings and the news against this whenever you open Portfolio, and tell you what I'd change. You decide; nothing is traded.")
+                    Text("Checked against holdings and news when Portfolio opens. Nothing is traded.")
                         .font(.title3).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Or start from").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 6)
@@ -395,10 +380,10 @@ private struct ReviewBody: View {
             if !review.headline.isEmpty { Text(review.headline).font(.title3.weight(.semibold)) }
             MarkdownText(review.body, sources: review.sources)
             if review.partialData {
-                Label("Some brokerage data was stale or missing for this review.", systemImage: "exclamationmark.triangle.fill")
+                Label("Some brokerage data was stale or missing.", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote).foregroundStyle(.orange)
             } else if let asOf = review.portfolioAsOf {
-                Text("Portfolio data as of \(asOf.formatted(.dateTime.month().day().hour().minute())) · \(review.provider)")
+                Text("\(asOf.formatted(.dateTime.month().day().hour().minute())) · \(review.provider)")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Text("Suggestions only, not financial advice. Nothing is traded.").font(.caption2).foregroundStyle(.tertiary)
@@ -416,16 +401,10 @@ struct FullReviewView: View {
             }
             if let review = goals.fullReview {
                 Section { ReviewBody(review: review) }
-            } else if !goals.reviewingFull {
-                Section {
-                    ForEach(["How balanced you are, and what's too concentrated", "What's driving your results", "News affecting what you own", "How you're doing on your goals", "What to consider doing next"], id: \.self) {
-                        Label($0, systemImage: "checkmark")
-                    }
-                } header: { Text("The review covers") }
             }
             Section {
                 Button { Task { await goals.runFullReview() } } label: {
-                    if goals.reviewingFull { HStack { ProgressView(); Text("Researching your portfolio…").padding(.leading, 6) } }
+                    if goals.reviewingFull { HStack { ProgressView(); Text("Reviewing…").padding(.leading, 6) } }
                     else { Label(goals.fullReview == nil ? "Run full review" : "Run again", systemImage: "arrow.clockwise") }
                 }
                 .disabled(goals.reviewingFull)

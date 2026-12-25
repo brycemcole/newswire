@@ -328,8 +328,8 @@ struct SinceVisitCard: View {
             let impact = isHeld && shares > 0 ? HomeFormat.dollars(shares * (quote.price - base)) : nil
             let detail: String
             if let story { detail = [impact, story.title].compactMap { $0 }.joined(separator: " · ") }
-            else if let impact { detail = "\(impact) on your \(shares.formatted(.number.precision(.fractionLength(0...2)))) shares" }
-            else { detail = isHeld ? "Your position" : "On your watchlist" }
+            else if let impact { detail = "\(impact) · \(shares.formatted(.number.precision(.fractionLength(0...2)))) sh" }
+            else { detail = isHeld ? "Held" : "Watchlist" }
             result.append(Item(id: "move-\(symbol)", symbol: symbol, title: HomeFormat.display(symbol), value: HomeFormat.percent(move),
                                tint: HomeFormat.tint(move), detail: detail, icon: nil,
                                score: abs(move) * (isHeld ? 2 : 1) + (story == nil ? 0 : 1.5), story: story, brief: impact))
@@ -355,7 +355,7 @@ struct SinceVisitCard: View {
         let items = items
         if HomeSymbols.tracked.isEmpty {
             Button(action: onFindSymbols) {
-                Text("Star a few symbols or link a brokerage to see what moved while you were away.")
+                Text("Star symbols or link a brokerage")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
             }.buttonStyle(.plain)
@@ -365,7 +365,7 @@ struct SinceVisitCard: View {
                     .font(.subheadline.weight(.semibold)).frame(height: 30).accessibilityAddTraits(.isHeader)
                 ForEach(items) { chip($0) }
                 if items.isEmpty {
-                    Text("Nothing moved 1% or more").font(.subheadline).foregroundStyle(.secondary).frame(height: 30)
+                    Text("No moves ≥1%").font(.subheadline).foregroundStyle(.secondary).frame(height: 30)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -669,7 +669,7 @@ struct PositionMoversCard: View {
         let rows = rows
         if rows.isEmpty {
             Button(action: openPortfolio) {
-                Text("Link a brokerage to see your positions here.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Link a brokerage").font(.subheadline).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
             }.buttonStyle(.plain)
         } else {
@@ -936,8 +936,8 @@ struct OutlookLine: View {
     @Environment(\.scenePhase) private var phase
 
     private var record: String {
-        guard let hitRate, graded > 0 else { return "Not yet graded" }
-        return "\(Int((hitRate * 100).rounded()))% right · \(graded) graded"
+        guard let hitRate, graded > 0 else { return "Ungraded" }
+        return "\(Int((hitRate * 100).rounded()))% · \(graded) graded"
     }
 
     var body: some View {
@@ -957,7 +957,7 @@ struct OutlookLine: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 4) {
                                 if embedded { Text(PulseStore.names[store.symbol] ?? store.symbol).foregroundStyle(.secondary) }
-                                Text(pulse.call?.headline ?? "Outlook unavailable")
+                                Text(pulse.call?.headline ?? "Unavailable")
                                     .foregroundStyle(note.standing == .current ? pulse.tint : Color.secondary)
                                 if embedded { Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary) }
                             }
@@ -968,7 +968,7 @@ struct OutlookLine: View {
                         }
                     }
                 } else {
-                    Text(store.failed ? "Outlook unavailable" : "Loading outlook…").font(.subheadline).foregroundStyle(.secondary)
+                    Text(store.failed ? "Unavailable" : "Loading…").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -977,7 +977,6 @@ struct OutlookLine: View {
         }
         .buttonStyle(PressSpringStyle())
         Group { if embedded { button } else { button.homeCard() } }
-        .accessibilityHint("Shows what is moving the market")
         .sheet(isPresented: $showing) { PulseDetail() }
         .task(id: "\(store.symbol)-\(phase == .active)") {
             guard phase == .active, !FinancialFreshnessPreview.active else { return }
@@ -1059,7 +1058,7 @@ struct PriceAlertComposer: View {
                     TextField("Target price", text: $target).keyboardType(.decimalPad).monospacedDigit()
                 } footer: {
                     if let price, let targetValue {
-                        Text("Alerts when \(HomeFormat.display(symbol)) moves \(targetValue >= price ? "above" : "below") \(targetValue.formatted(.currency(code: "USD"))), \(HomeFormat.percent((targetValue / price - 1) * 100)) from here.")
+                        Text("\(targetValue >= price ? "Above" : "Below") \(targetValue.formatted(.currency(code: "USD"))) (\(HomeFormat.percent((targetValue / price - 1) * 100)))")
                     }
                 }
                 if let price {

@@ -628,7 +628,7 @@ import UIKit
 
     private static func message(for error: Error) -> String {
         if let network = error as? URLError, [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost].contains(network.code) {
-            return "Offline or unreachable. Loaded stories remain available; pull to retry."
+            return "Offline — showing cached stories."
         }
         return error.localizedDescription
     }

@@ -103,7 +103,7 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
             if live == nil {
                 self.error = error.localizedDescription
             } else {
-                refreshWarning = "Quote refresh failed — showing last received price."
+                refreshWarning = "Refresh failed · cached price"
             }
         }
     }
@@ -151,7 +151,7 @@ nonisolated struct WatchEntry: Codable, Hashable, Sendable {
             if charts[range] == nil {
                 self.error = error.localizedDescription
             } else {
-                refreshWarning = "Chart refresh failed — showing cached history."
+                refreshWarning = "Refresh failed · cached chart"
             }
         }
     }
@@ -637,11 +637,11 @@ struct QuoteDetail: View {
         }
         for (label, key) in [("50-day avg", "fiftyDayAverage"), ("200-day avg", "twoHundredDayAverage")] {
             if let move = relative(summary?.raw("summaryDetail", key)) {
-                notes[label] = StatNote(text: "Price \(percent(move))", tint: QuoteFormat.color(move))
+                notes[label] = StatNote(text: percent(move), tint: QuoteFormat.color(move))
             }
         }
         if let move = relative(summary?.raw("summaryDetail", "allTimeHigh")) {
-            notes["All-time high"] = StatNote(text: "\(percent(move)) from high", tint: QuoteFormat.color(move))
+            notes["All-time high"] = StatNote(text: percent(move), tint: QuoteFormat.color(move))
         }
         return notes
     }
@@ -805,10 +805,7 @@ struct QuoteDetail: View {
                 if !years.isEmpty { AnnualChart(years: years, currency: currency) }
                 Button { showingEarnings = true } label: {
                     HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("All earnings & estimates").font(.subheadline.weight(.semibold))
-                            Text("Quarterly, annual, revenue & EPS forecasts").font(.caption).foregroundStyle(.secondary)
-                        }
+                        Text("All earnings & estimates").font(.subheadline.weight(.semibold))
                         Spacer(minLength: 8)
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                     }
@@ -903,7 +900,6 @@ struct QuoteDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { aboutExpanded.toggle() } }
                         .accessibilityAddTraits(.isButton)
-                        .accessibilityHint(aboutExpanded ? "Collapses the description" : "Expands the description")
                 }
                 StatGrid(stats: facts)
                 if let website {
@@ -1172,7 +1168,7 @@ private struct EarningsChart: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("EPS actual vs estimate").font(.caption).foregroundStyle(.secondary)
+            Text("EPS").font(.caption).foregroundStyle(.secondary)
             Chart {
                 ForEach(quarters) { quarter in
                     let dim = selected != nil && selected != quarter.id
@@ -1258,7 +1254,7 @@ private struct AnnualChart: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Annual revenue & earnings").font(.caption).foregroundStyle(.secondary)
+            Text("Annual").font(.caption).foregroundStyle(.secondary)
             Chart {
                 ForEach(years) { year in
                     let opacity = selected == nil || selected == year.id ? 1.0 : 0.3
@@ -1399,7 +1395,6 @@ private struct CatalystCard: View {
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityHint("Opens the story")
                     } else {
                         details(event)
                     }

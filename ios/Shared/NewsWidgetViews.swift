@@ -288,14 +288,14 @@ private struct EmptyNews: View {
         case .accessoryRectangular:
             VStack(alignment: .leading) {
                 Text("Newswire").font(.headline)
-                Text("Open the app to load stories").font(.caption).foregroundStyle(.secondary)
+                Text("No stories yet").font(.caption).foregroundStyle(.secondary)
             }
         default:
             VStack(alignment: .leading, spacing: 6) {
                 Image(systemName: "newspaper.fill").font(.title2).foregroundStyle(.secondary)
                 Spacer()
                 Text("Newswire").font(.headline)
-                Text("Open the app to load the latest stories.").font(.caption).foregroundStyle(.secondary)
+                Text("No stories yet").font(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }

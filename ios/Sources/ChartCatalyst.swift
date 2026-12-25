@@ -65,7 +65,7 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
             }
             return Self(id: "earnings:\(date.timeIntervalSince1970)", kind: .earnings, date: date, dateOnly: true,
                         title: "Earnings" + (item["date"]?.text.map { " · \($0)" } ?? ""),
-                        detail: details.isEmpty ? nil : details.joined(separator: " · "), source: "Yahoo Finance · report date; time unavailable")
+                        detail: details.isEmpty ? nil : details.joined(separator: " · "), source: "Yahoo Finance · date only")
         }
     }
 
@@ -95,7 +95,7 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
             guard case let .object(items)? = value?[key] else { continue }
             for (id, item) in items {
                 guard let date = item["date"]?.date else { continue }
-                let detail = kind == .dividend ? item["amount"]?.raw.map { "Dividend per share: \($0.formatted()) in quote currency" } : item["splitRatio"]?.text
+                let detail = kind == .dividend ? item["amount"]?.raw.map { "\($0.formatted()) / sh" } : item["splitRatio"]?.text
                 events.append(Self(id: key + id, kind: kind, date: date, title: kind == .dividend ? "Ex-dividend" : "Stock split", detail: detail, source: "Yahoo Finance"))
             }
         }
@@ -218,7 +218,7 @@ nonisolated struct ChartCatalyst: Identifiable, Sendable {
             used.insert(best.event.id)
             let percent = move.change.formatted(.percent.precision(.fractionLength(1)).sign(strategy: .always()))
             let event = ChartCatalyst(id: best.event.id, kind: .news, date: best.event.date, title: best.event.title,
-                                      detail: "Possible catalyst for a \(percent) move · cause not confirmed",
+                                      detail: "Near \(percent) move · unconfirmed",
                                       source: best.event.source, tagged: best.event.tagged, story: best.event.story)
             result.append(Driver(move: move, event: event))
         }

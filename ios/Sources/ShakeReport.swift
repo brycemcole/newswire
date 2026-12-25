@@ -88,7 +88,7 @@ struct ShakeReportSheet: View {
                 } header: {
                     Text("Screenshots")
                 } footer: {
-                    Text("Sent with the app version, iOS version and device model. A coding agent turns it into a draft pull request.")
+                    Text("Includes app/iOS version and device model. Opens a draft PR.")
                 }
 
                 if let failure {

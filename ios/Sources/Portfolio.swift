@@ -135,7 +135,7 @@ struct PortfolioView: View {
                         }
                         if holdings.isEmpty {
                             if search.isEmpty {
-                                ContentUnavailableView("No open positions", systemImage: "chart.pie", description: Text("Cash and sale proceeds remain included in your account value and performance."))
+                                ContentUnavailableView("No open positions", systemImage: "chart.pie", description: Text("Cash is included in account value."))
                             } else { ContentUnavailableView.search(text: search) }
                         }
                     } header: {
@@ -150,7 +150,7 @@ struct PortfolioView: View {
                             .textCase(nil)
                         }
                     } footer: {
-                        Text("≈ estimated from trade history")
+                        Text("≈ est. from trades")
                     }
                 } else if !store.activeItems.isEmpty {
                     Section { Text(store.syncing ? "Syncing…" : "No holdings").foregroundStyle(.secondary) }
@@ -297,10 +297,8 @@ struct PositionRow: View {
                     Text(gainText(gain))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(Money.tint(gain))
-                    Text("Unrealized").font(.caption2).foregroundStyle(.secondary)
                 } else {
-                    Text("Unrealized unavailable").font(.caption2).foregroundStyle(.secondary)
-                    Text(position.costBasis == nil ? "Cost unavailable" : "Value unavailable")
+                    Text(position.costBasis == nil ? "No cost basis" : "No value")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
@@ -391,7 +389,7 @@ struct BrokerageSyncView: View {
         ("Choose an environment", "Production connects real brokerages (the free Trial plan uses it). Sandbox uses fake data; sign in with user_good / pass_good."),
         ("Register the redirect URI", "In Developers > API, add \(PlaidClient.redirectURI) under Allowed redirect URIs. Brokerages like Fidelity and Schwab need it."),
         ("Add your keys", "Enter the client ID and the secret for that environment below."),
-        ("Connect a brokerage", "Open the Portfolio tab, choose Connect account, and sign in through Plaid. Newswire reads positions only."),
+        ("Connect a brokerage", "Open the Portfolio tab, choose Add Brokerage, and sign in through Plaid. Newswire reads positions only."),
     ]
 
     var body: some View {

@@ -137,7 +137,7 @@ struct FilingReaderView: View {
                     Button("Try again") { attempt += 1 }.buttonStyle(.bordered)
                 }
             } else {
-                ProgressView("Loading filing…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .navigationTitle(title ?? filing?.document.title ?? "Filing")

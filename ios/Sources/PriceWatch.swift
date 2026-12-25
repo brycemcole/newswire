@@ -12,10 +12,10 @@ nonisolated struct PriceWatch: Codable, Identifiable, Equatable {
 
     var alertDescription: String {
         if let percent {
-            return "Notify on a \(direction == "either" ? "±" : direction == "above" ? "+" : "−")\(percent.formatted())% daily move"
+            return "\(direction == "either" ? "±" : direction == "above" ? "+" : "−")\(percent.formatted())% daily move"
         }
-        if let target { return "Alert at or \(direction == "above" ? "above" : "below") \(target.formatted(.number.precision(.fractionLength(2))))" }
-        return "Live Activity only · no price notification"
+        if let target { return "\(direction == "above" ? "≥" : "≤") \(target.formatted(.number.precision(.fractionLength(2))))" }
+        return "Live Activity only"
     }
 }
 
@@ -283,19 +283,20 @@ struct PriceWatchView: View {
                     }
                 }.disabled(saving || symbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (mode == "target" && target.isEmpty) || preview)
             } header: { Text("New price watch") } footer: {
-                Text(mode == "percent" ? "Compared with the previous close. Alerts on a new crossing, with at least 30 minutes between alerts. Requires a fresh quote and a previous close." : mode == "target" ? "Notifies once when the price meets your target. Remove and add again to rearm. For options, enter the full contract symbol, such as AAPL261218C00250000." : "Shows the price on your Lock Screen after you start a Live Activity. This choice does not send price notifications.")
+                Text(mode == "percent" ? "vs. prev close · fresh quote · 30m cooldown" : mode == "target" ? "One-shot (re-add to rearm). Options: OCC symbol, e.g. AAPL261218C00250000." : "Lock Screen only · no push alerts.")
             }
-            Section("Watching") {
-                if displayed.isEmpty { Text("Add a symbol and choose when to be notified.").foregroundStyle(.secondary) }
-                ForEach(displayed) { watch in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(watch.symbol).font(.headline)
-                        Text(watch.alertDescription).font(.subheadline).foregroundStyle(.secondary)
-                        Button(store.isLive(watch) ? "Stop Live Activity" : "Start Live Activity", systemImage: "waveform.path") {
-                            Task { if store.isLive(watch) { await store.stop(watch) } else { await store.start(watch) } }
-                        }.disabled(preview)
+            if !displayed.isEmpty {
+                Section("Watching") {
+                    ForEach(displayed) { watch in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(watch.symbol).font(.headline)
+                            Text(watch.alertDescription).font(.subheadline).foregroundStyle(.secondary)
+                            Button(store.isLive(watch) ? "Stop Live Activity" : "Start Live Activity", systemImage: "waveform.path") {
+                                Task { if store.isLive(watch) { await store.stop(watch) } else { await store.start(watch) } }
+                            }.disabled(preview)
+                        }
+                        .swipeActions { Button("Remove", role: .destructive) { Task { await store.remove(watch) } }.disabled(preview) }
                     }
-                    .swipeActions { Button("Remove", role: .destructive) { Task { await store.remove(watch) } }.disabled(preview) }
                 }
             }
             Section {
@@ -314,10 +315,10 @@ struct PriceWatchView: View {
                 LabeledContent("Frequent Live Activity updates", value: frequent ? "On" : "Off")
                 Button("Open notification and Live Activity settings", systemImage: "gear") { Task { await openSettings() } }.disabled(preview)
             } header: { Text("Delivery setup") } footer: {
-                Text("Allow notifications, banners and sounds in iOS Settings. Focus and Scheduled Summary can delay alerts. Enable Live Activities and More Frequent Updates for faster Lock Screen prices.")
+                Text("Allow banners & sounds in iOS Settings; Focus can delay alerts. Enable Live Activities & More Frequent Updates for faster Lock Screen prices.")
             }
             Section {
-                Text("Newswire checks Yahoo directly every 15 seconds while open. Server pushes keep Live Activities updated when the app is in the background. Prices may be delayed by the provider; iOS controls Live Activity delivery. The quote time shows when the price was observed. Activities last up to eight hours; alerts continue after they end.")
+                Text("Yahoo every 15s while open; server push in background. Quotes may be delayed. Activities last up to 8h; alerts continue after.")
             }.font(.footnote).foregroundStyle(.secondary)
         }
         .scrollEdgeEffectStyle(.soft, for: .all)

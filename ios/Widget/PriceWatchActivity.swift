@@ -9,10 +9,10 @@ struct PriceWatchActivityWidget: Widget {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(context.attributes.symbol).font(.headline)
                     if let target = context.state.target {
-                        Text("\(context.state.direction == "above" ? "At or above" : "At or below") \(target.formatted(.currency(code: context.state.currency)))")
+                        Text("\(context.state.direction == "above" ? "≥" : "≤") \(target.formatted(.currency(code: context.state.currency)))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(context.isStale ? "Quote delayed" : "Quoted \(context.state.quotedAt.formatted(date: .omitted, time: .standard))")
+                    Text(context.isStale ? "Delayed" : context.state.quotedAt.formatted(date: .omitted, time: .standard))
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
@@ -35,7 +35,7 @@ struct PriceWatchActivityWidget: Widget {
                     HStack {
                         if context.state.reached { Label("Target met", systemImage: "checkmark.circle.fill") }
                         Spacer()
-                        Text(context.isStale ? "Quote delayed" : "Quoted \(context.state.quotedAt.formatted(date: .omitted, time: .standard))")
+                        Text(context.isStale ? "Delayed" : context.state.quotedAt.formatted(date: .omitted, time: .standard))
                     }.font(.caption)
                 }
             } compactLeading: {

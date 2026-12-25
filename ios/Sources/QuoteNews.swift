@@ -381,7 +381,7 @@ struct StockDigestCard: View {
             if visible {
                 QuoteSection {
                     HStack(spacing: 6) {
-                        Text((model.phase == .reading ? "Reading stories…" : "Digest").uppercased())
+                        Text("Digest".uppercased())
                             .font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(.secondary)
                         if model.phase == .reading || model.phase == .writing {
@@ -400,7 +400,7 @@ struct StockDigestCard: View {
                     }
 
                     if model.phase == .failed {
-                        Text("Couldn't build today's digest.")
+                        Text("Digest unavailable")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else if !model.brief.isEmpty {
@@ -409,7 +409,7 @@ struct StockDigestCard: View {
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text("Summarizing today's move…")
+                        Text("Summarizing…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -453,7 +453,7 @@ struct QuoteNewsSection: View {
                 QuoteSection("News") {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Finding stories…").font(.subheadline).foregroundStyle(.secondary)
+                        Text("Loading…").font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             } else if let stories = model.stories, !stories.isEmpty {

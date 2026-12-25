@@ -404,14 +404,14 @@ struct FeedView: View {
                         // The cache is read off the main thread in a few milliseconds; show nothing rather than flash a placeholder.
                         EmptyView()
                     } else if store.stories.isEmpty && (store.loading || (!store.hasLoaded && store.error == nil)) {
-                        ProgressView("Loading stories…")
+                        ProgressView("Loading…")
                             .frame(maxWidth: .infinity).padding(.vertical, 24)
                             .listRowBackground(Color.clear)
                     } else if store.stories.isEmpty && !store.loading && store.error == nil && store.hasLoaded {
                         if showsHome && store.category.isEmpty {
-                            state("No stories yet", message: "Pull to refresh.", icon: "newspaper")
+                            state("No stories yet", icon: "newspaper")
                         } else {
-                            state("No matching stories", message: "Try a different search or category.", icon: "text.magnifyingglass")
+                            state("No matching stories", icon: "text.magnifyingglass")
                         }
                     }
                     if let error = store.error {
@@ -443,7 +443,7 @@ struct FeedView: View {
                             ForEach(Array(partition.days.enumerated()), id: \.element.id) { dayIndex, day in
                                 WireSectionHeader(
                                     title: dayIndex == 0 ? (day.isToday ? "Wire" : "Wire · \(day.label)") : day.label,
-                                    detail: dayIndex == 0 ? "Newest first" : nil
+                                    detail: nil
                                 )
                                 .listRowInsets(EdgeInsets(top: dayIndex == 0 ? 12 : 10, leading: 16, bottom: 3, trailing: 16))
                                 .listRowBackground(Color.clear)
@@ -778,10 +778,18 @@ struct FeedView: View {
         marketDepth = store.path.count
     }
 
-    private func state(_ title: String, message: String, icon: String) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: icon)
-        } description: { Text(message) }
+    private func state(_ title: String, message: String? = nil, icon: String) -> some View {
+        Group {
+            if let message {
+                ContentUnavailableView {
+                    Label(title, systemImage: icon)
+                } description: { Text(message) }
+            } else {
+                ContentUnavailableView {
+                    Label(title, systemImage: icon)
+                }
+            }
+        }
         .listRowBackground(Color.clear)
     }
 }
@@ -1046,7 +1054,7 @@ struct StoryDetail: View {
                     } else if story.hasDistinctSummary && !story.isBrain {
                         Text(StoryHTML.plainText(story.summary)).fixedSize(horizontal: false, vertical: true)
                     } else if loading || webPage == .standIn {
-                        Label("Loading article", systemImage: "doc.text").font(.subheadline).foregroundStyle(.secondary)
+                        Label("Loading…", systemImage: "doc.text").font(.subheadline).foregroundStyle(.secondary)
                     } else {
                         HStack(spacing: 12) {
                             Button { InAppWeb.open(story.url) } label: { Label("Open in Safari", systemImage: "safari") }
@@ -1299,7 +1307,7 @@ struct StoryDetail: View {
                         if let brief {
                             Text(brief).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                         } else {
-                            Text("Writing a longer summary…").foregroundStyle(.tertiary)
+                            Text("Summarizing…").foregroundStyle(.tertiary)
                         }
                     }
                     .font(.callout).padding(.top, 2).transition(.opacity)
@@ -1374,7 +1382,7 @@ struct StoryDetail: View {
     @ViewBuilder private var topicsNote: some View {
         let topics = story.matchedTopics
         if !topics.isEmpty {
-            Text("Flagged by your headline monitor for \(topics.formatted(.list(type: .and))).")
+            Text("Matched: \(topics.formatted(.list(type: .and)))")
                 .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1396,10 +1404,7 @@ struct StoryDetail: View {
                 attempt += 1
             } label: {
                 HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Load full story in Newswire").font(.subheadline.weight(.semibold)).foregroundStyle(Color.wireAccent)
-                        Text("Extract the article into the reader").font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                    }
+                    Text("Load full story in Newswire").font(.subheadline.weight(.semibold)).foregroundStyle(Color.wireAccent)
                     Spacer(minLength: 0)
                     Image(systemName: "arrow.up.right").font(.subheadline.weight(.semibold)).foregroundStyle(.tertiary)
                 }
@@ -1409,7 +1414,6 @@ struct StoryDetail: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
-            .accessibilityHint("Opens the original article")
         }
     }
 
@@ -1443,7 +1447,6 @@ struct StoryDetail: View {
             .padding(.vertical, 12)
             .contentShape(.rect)
             .padding(.vertical, -12)
-            .accessibilityHint("Shows matching stories")
     }
 
     private func filterLinks(_ filters: [WireFilter], separator: String) -> Text {
@@ -1490,8 +1493,7 @@ private struct SavedStoriesView: View {
             .overlay {
                 if results.isEmpty {
                     if search.isEmpty {
-                        ContentUnavailableView("No Saved Stories", systemImage: "bookmark",
-                                               description: Text("Tap the bookmark on any story to keep it here for offline reading."))
+                        ContentUnavailableView("No Saved Stories", systemImage: "bookmark")
                     } else {
                         ContentUnavailableView.search(text: search)
                     }
@@ -1854,8 +1856,6 @@ struct SettingsView: View {
                                 .lineLimit(1).truncationMode(.middle)
                         } label: { SettingsLabel("Server", "network", .gray) }
                     }
-                } footer: {
-                    Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 60 seconds while foregrounded.")
                 }
             }
             .listStyle(.insetGrouped)
@@ -1927,7 +1927,7 @@ private struct PushSettingsView: View {
             } header: {
                 Text("Alert delivery")
             } footer: {
-                Text("Alerts start only after you enable them. Stock alerts follow your held stocks; alert topics below control news alerts.")
+                Text("Stock alerts track held positions. Topics below control news alerts.")
             }
             Section("News topics") {
                 NavigationLink { AlertTopicsView() } label: { Label("Choose alert topics", systemImage: "slider.horizontal.3") }
@@ -2022,7 +2022,7 @@ private struct ConnectionSettingsView: View {
                     .autocorrectionDisabled()
             }
             Section {
-                Text("This device proves itself to the server with a key held in its Secure Enclave, so there is no password or token to enter. The wire checks for updates every 60 seconds while foregrounded.")
+                Text("Secure Enclave key (no password needed). Refreshes every 60s while open.")
             }.font(.footnote).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red) }
         }

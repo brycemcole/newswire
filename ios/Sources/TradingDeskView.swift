@@ -297,7 +297,7 @@ private func signedUsd(_ value: Double) -> String {
             let open = p.summary.openPositions
             return "\(eq) (\(ret)) · \(open) open \(open == 1 ? "position" : "positions")"
         }
-        return "Multi-stock movement forecasts, walk-forward backtests & paper desk"
+        return "Forecasts, backtests & paper desk"
     }
 
     private func api() throws -> NewswireAPI {
@@ -634,7 +634,7 @@ struct TradingDeskView: View {
             }
 
             HStack {
-                TextField("Forecast ticker (e.g. NVDA)", text: $lookupSymbol)
+                TextField("Ticker", text: $lookupSymbol)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -649,7 +649,7 @@ struct TradingDeskView: View {
                 .disabled(lookupSymbol.trimmingCharacters(in: .whitespaces).isEmpty || store.loadingSignals)
             }
         } header: {
-            Text("Causal Multi-Factor Forecast")
+            Text("Forecast")
         }
 
         if let focused = store.focusedPrediction {
@@ -687,7 +687,7 @@ struct TradingDeskView: View {
                     }
 
                     if let stop = focused.stopLossPrice, let target = focused.takeProfitPrice {
-                        Text("ATR risk levels: Stop \(Money.text(stop)) · Target \(Money.text(target))")
+                        Text("Stop \(Money.text(stop)) · Target \(Money.text(target))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -725,7 +725,7 @@ struct TradingDeskView: View {
                 }
                 .padding(.vertical, 4)
 
-                DisclosureGroup("6-Factor Breakdown (\(Int((focused.coverageRatio * 100).rounded()))% coverage)") {
+                DisclosureGroup("Factors · \(Int((focused.coverageRatio * 100).rounded()))% coverage") {
                     ForEach(focused.factors) { factor in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -759,7 +759,7 @@ struct TradingDeskView: View {
             if store.loadingSignals && store.signals == nil {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Scanning tracked universe…").foregroundStyle(.secondary)
+                    Text("Scanning…").foregroundStyle(.secondary)
                 }
             } else if let list = store.signals?.signals, !list.isEmpty {
                 ForEach(list) { sig in
@@ -795,7 +795,7 @@ struct TradingDeskView: View {
                     .buttonStyle(.plain)
                 }
             } else {
-                Text("Pull to refresh or enter a ticker above.")
+                Text("No signals")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -831,7 +831,7 @@ struct TradingDeskView: View {
                 if store.runningBacktest {
                     HStack {
                         ProgressView()
-                        Text("Running walk-forward simulation…")
+                        Text("Running…")
                     }
                     .frame(maxWidth: .infinity)
                 } else {
@@ -842,7 +842,7 @@ struct TradingDeskView: View {
             .buttonStyle(.borderedProminent)
             .disabled(store.runningBacktest || btSymbol.trimmingCharacters(in: .whitespaces).isEmpty)
         } header: {
-            Text("Causal Simulation (t-close → t+1 open)")
+            Text("Backtest · t-close → t+1 open")
         }
 
         if let bt = store.backtest {
@@ -1003,12 +1003,12 @@ struct TradingDeskView: View {
                     set: { enabled in Task { await store.updateSettings(autoTrade: enabled) } }
                 ))
             } header: {
-                Text("Simulated Account · Max \(Int(p.account.maxPositionPct * 100))% per position")
+                Text("Paper account · max \(Int(p.account.maxPositionPct * 100))% / position")
             }
 
             Section("Open Positions (\(p.positions.count))") {
                 if p.positions.isEmpty {
-                    Text("No open paper positions. Tap + to place a paper order or tap Scan & Trade.")
+                    Text("No open positions")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1054,7 +1054,7 @@ struct TradingDeskView: View {
                 ForEach(TradingDeskStore.horizons, id: \.self) { h in
                     if let sc = p.scorecard[h] {
                         HStack {
-                            Text("\(h.uppercased()) Horizon").font(.subheadline.weight(.medium))
+                            Text(h.uppercased()).font(.subheadline.weight(.medium))
                             Spacer()
                             VStack(alignment: .trailing, spacing: 1) {
                                 Text(sc.hitRatePct.map { String(format: "%.1f%% hit", $0) } ?? "Warming up")
@@ -1098,7 +1098,7 @@ struct TradingDeskView: View {
             Section {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Loading paper trading desk…").foregroundStyle(.secondary)
+                    Text("Loading…").foregroundStyle(.secondary)
                 }
             }
         }
@@ -1202,7 +1202,7 @@ private struct PaperOrderSheet: View {
                     }
                     .disabled(store.submittingAction || symbol.trimmingCharacters(in: .whitespaces).isEmpty || (Double(amountText) ?? 0) <= 0)
                 } footer: {
-                    Text("Simulated paper trade only. Enforces position caps and volatility-scaled slippage.")
+                    Text("Paper trade only · simulated slippage")
                 }
             }
             .navigationTitle("Paper Order")

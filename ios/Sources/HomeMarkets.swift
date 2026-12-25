@@ -169,9 +169,9 @@ nonisolated enum MacroText {
 
     static func expectation(_ row: DataPayload.Row) -> String {
         switch (row.forecast, row.previous) {
-        case let (forecast?, previous?): "Expected \(forecast), last \(previous)"
-        case let (forecast?, nil): "Expected \(forecast)"
-        case let (nil, previous?): "Last time \(previous)"
+        case let (forecast?, previous?): "Est. \(forecast) · prev \(previous)"
+        case let (forecast?, nil): "Est. \(forecast)"
+        case let (nil, previous?): "Prev \(previous)"
         default: row.detail?.replacingOccurrences(of: "High impact", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " ·")) ?? ""
         }
     }
@@ -179,12 +179,12 @@ nonisolated enum MacroText {
     /// "20% of a 25 bp hike" becomes "Traders see a 20% chance of a quarter-point hike."
     static func fedOdds(_ detail: String?) -> String {
         guard let detail else { return "" }
-        if detail.localizedCaseInsensitiveContains("no change") { return "Traders expect rates to stay where they are." }
+        if detail.localizedCaseInsensitiveContains("no change") { return "Hold expected" }
         guard let match = detail.firstMatch(of: /(\d+)% of a 25 bp (cut|hike)/), let odds = Int(match.1) else { return detail }
         let move = match.2 == "cut" ? "cut" : "hike"
-        if detail.contains("more than one") { return "Traders expect a \(move), possibly bigger than a quarter point." }
-        if odds >= 90 { return "Traders expect a quarter-point \(move)." }
-        return "Traders see a \(odds)% chance of a quarter-point \(move) and \(100 - odds)% that rates hold."
+        if detail.contains("more than one") { return ">25 bp \(move) priced in" }
+        if odds >= 90 { return "25 bp \(move) priced in" }
+        return "\(odds)% chance: 25 bp \(move)"
     }
 
     static func targetRange(_ note: String?) -> String? {
@@ -200,9 +200,8 @@ nonisolated enum MacroText {
     static func surprise(_ row: DataPayload.Row) -> String {
         let name = title(row.label).text
         guard let actual = row.actual else { return name }
-        guard let forecast = row.forecast else { return "\(name) came in at \(actual)" }
-        let comparison = row.surprise.map { $0 == 0 ? "in line with" : $0 > 0 ? "above" : "below" } ?? "versus"
-        return "\(name) came in at \(actual), \(comparison) the \(forecast) expected"
+        guard let forecast = row.forecast else { return "\(name): \(actual)" }
+        return "\(name): \(actual) (vs. \(forecast) est.)"
     }
 }
 
@@ -259,7 +258,7 @@ struct AlertTopicsView: View {
                     })) { Label(topic.title, systemImage: topic.symbol) }
                 }
             } footer: {
-                Text("Breaking market-moving stories notify you. Muted topics still appear on the wire. Stock alerts for your holdings are separate.")
+                Text("Muted topics stay on the wire. Stock alerts are separate.")
             }
         }
         .navigationTitle("Notifications")

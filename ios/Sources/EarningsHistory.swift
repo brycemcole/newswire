@@ -137,7 +137,7 @@ struct EarningsHistoryView: View {
                         ForEach(["Quarterly", "Annual", "Estimates"], id: \.self) { Text($0) }
                     }
                     .pickerStyle(.segmented)
-                    if loading { ProgressView("Loading earnings…").frame(maxWidth: .infinity) }
+                    if loading { ProgressView().frame(maxWidth: .infinity) }
                     if tab == "Estimates" {
                         estimates
                     } else {
@@ -159,13 +159,13 @@ struct EarningsHistoryView: View {
         let rows = history.filter { $0.annual == (tab == "Annual") }
         if let historyFailure { failure(historyFailure) }
         if !loading && rows.isEmpty {
-            ContentUnavailableView("No reported history available", systemImage: "calendar.badge.exclamationmark")
+            ContentUnavailableView("No reported history", systemImage: "calendar.badge.exclamationmark")
         }
         ForEach(rows) { row in
             QuoteSection("\(row.annual ? "Year" : "Quarter") ended \(row.end)") {
                 metric("Revenue", row.revenue, currency: row.currency)
                 metric("Net income", row.netIncome, currency: row.currency)
-                metric("Reported diluted EPS", row.dilutedEPS, currency: row.currency, perShare: true)
+                metric("Diluted EPS", row.dilutedEPS, currency: row.currency, perShare: true)
                 if let revenue = row.revenue, revenue != 0, let income = row.netIncome {
                     line("Net margin", (income / revenue).formatted(.percent.precision(.fractionLength(1))))
                 }
@@ -177,11 +177,11 @@ struct EarningsHistoryView: View {
     @ViewBuilder private var estimates: some View {
         if let forecastFailure { failure(forecastFailure) }
         if !loading && forecasts.filter({ $0.isValid() }).isEmpty {
-            ContentUnavailableView("No current estimates available", systemImage: "chart.bar.doc.horizontal")
+            ContentUnavailableView("No estimates", systemImage: "chart.bar.doc.horizontal")
         }
         ForEach(forecasts.filter { $0.isValid() }) { forecast in
             QuoteSection(forecast.title) {
-                Text("Period ending \(forecast.end)").font(.subheadline.weight(.semibold))
+                Text("Ends \(forecast.end)").font(.subheadline.weight(.semibold))
                 estimate("Revenue", forecast.value["revenueEstimate"], perShare: false)
                 Divider()
                 estimate("EPS", forecast.value["earningsEstimate"], perShare: true)
@@ -192,12 +192,12 @@ struct EarningsHistoryView: View {
 
     private func estimate(_ title: String, _ value: YValue?, perShare: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            metric("\(title) estimate", value?["avg"]?.raw, currency: forecastCurrency ?? currency, perShare: perShare)
+            metric(title, value?["avg"]?.raw, currency: forecastCurrency ?? currency, perShare: perShare)
             metric("Low", value?["low"]?.raw, currency: forecastCurrency ?? currency, perShare: perShare)
             metric("High", value?["high"]?.raw, currency: forecastCurrency ?? currency, perShare: perShare)
-            line("Analysts", value?["numberOfAnalysts"]?.raw.map { String(Int($0)) } ?? "Unavailable")
+            line("Analysts", value?["numberOfAnalysts"]?.raw.map { String(Int($0)) } ?? "—")
             if let growth = value?["growth"]?.raw, growth.isFinite {
-                line("Expected y/y growth", growth.formatted(.percent.precision(.fractionLength(1))))
+                line("Est. YoY", growth.formatted(.percent.precision(.fractionLength(1))))
             }
         }
     }
@@ -206,7 +206,7 @@ struct EarningsHistoryView: View {
         line(title, value.map {
             perShare ? $0.formatted(.currency(code: currency).precision(.fractionLength(2)))
                 : $0.formatted(.currency(code: currency).notation(.compactName).precision(.fractionLength(2)))
-        } ?? "Unavailable")
+        } ?? "—")
     }
 
     private func line(_ title: String, _ value: String) -> some View {
@@ -225,7 +225,7 @@ struct EarningsHistoryView: View {
 
     @ViewBuilder private func fetched(_ date: Date?) -> some View {
         if let date {
-            Text("Yahoo Finance · fetched \(date.formatted(date: .abbreviated, time: .shortened))")
+            Text("Yahoo Finance · \(date.formatted(date: .abbreviated, time: .shortened))")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -244,7 +244,7 @@ struct EarningsHistoryView: View {
             historyFetched = .now
             historyFailure = nil
         } catch {
-            historyFailure = history.isEmpty ? "Reported history could not be loaded. Pull to retry." : "Refresh failed. Showing previously retrieved history."
+            historyFailure = history.isEmpty ? "Reported history could not be loaded. Pull to retry." : "Refresh failed · cached"
         }
     }
 
@@ -256,7 +256,7 @@ struct EarningsHistoryView: View {
             forecastsFetched = .now
             forecastFailure = nil
         } catch {
-            forecastFailure = forecasts.isEmpty ? "Estimates could not be loaded. Pull to retry." : "Refresh failed. Showing previously retrieved estimates."
+            forecastFailure = forecasts.isEmpty ? "Estimates could not be loaded. Pull to retry." : "Refresh failed · cached"
         }
     }
 }

@@ -87,16 +87,16 @@ nonisolated struct PortfolioLedger: Sendable {
     init(snapshot: PortfolioSnapshot, start: Date) throws {
         func fail(_ message: String) throws -> Never { throw PortfolioHistoryError.unavailable(message) }
         guard snapshot.failedItemIDs?.isEmpty != false else {
-            try fail("Some brokerages did not refresh. Sync all selected accounts before calculating performance.")
+            try fail("Sync all selected brokerages for trade-based return.")
         }
         guard let updated = snapshot.updated, let balances = snapshot.accountBalances, !balances.isEmpty,
               let value = snapshot.reportedValue, value.isFinite else {
-            try fail("Sync brokerage balances and transaction history to calculate performance.")
+            try fail("Sync balances and transaction history.")
         }
         self.start = Self.calendar.startOfDay(for: start)
         self.end = Self.calendar.startOfDay(for: updated)
         self.value = value
-        guard end > self.start else { try fail("Sync a newer brokerage balance for this range.") }
+        guard end > self.start else { try fail("No balance for this range.") }
         var quantities: [String: Double] = [:]
         var cash = 0.0
         var events: [Event] = []
@@ -109,21 +109,21 @@ nonisolated struct PortfolioLedger: Sendable {
             }
             guard balance.holdingsComplete == true, let balanceValue = balance.value, balanceValue.isFinite,
                   let accountCash = balance.cashValue, accountCash.isFinite else {
-                try fail("Sync complete holdings and cash balances to calculate performance.")
+                try fail("Incomplete holdings or cash balance.")
             }
             let positions = snapshot.positions.filter { $0.itemID == balance.itemID && $0.id.hasPrefix(balance.accountID + "|") }
             guard positions.allSatisfy({ $0.value?.isFinite == true && $0.quantity.isFinite }) else {
-                try fail("Position values are missing for this account. Sync again.")
+                try fail("Missing position values.")
             }
             let holdingValue = positions.compactMap(\.value).reduce(0, +)
             guard abs(balanceValue - holdingValue - accountCash) < max(1, abs(balanceValue) * 0.001) else {
-                try fail("Brokerage holdings and cash do not reconcile with the account balance. Sync again.")
+                try fail("Holdings and cash don't match balance.")
             }
             cash += balanceValue - holdingValue
             guard let history = snapshot.histories?.first(where: { $0.itemID == balance.itemID }), history.version == 1,
                   Self.calendar.startOfDay(for: history.start) <= self.start,
                   Self.calendar.startOfDay(for: history.end) >= end, updated.timeIntervalSince(history.end) < 300 else {
-                try fail("Transaction history does not cover this range. Sync again or choose a shorter range.")
+                try fail("History doesn't cover this range.")
             }
             let securities = Dictionary((history.securities ?? []).map { ($0.securityId, $0) }, uniquingKeysWith: { _, last in last })
             let cashIDs = Set(history.cashSecurityIDs ?? []).union(securities.values.filter { $0.type == "cash" }.map(\.securityId))
@@ -135,7 +135,7 @@ nonisolated struct PortfolioLedger: Sendable {
             var symbolsByID: [String: String] = [:]
             for position in positions {
                 if position.option != nil {
-                    limit("options have no historical price source here, so exact history is unavailable for \(position.symbol) options.")
+                    limit("no option price history for \(position.symbol).")
                     continue
                 }
                 let id = String(position.id.dropFirst(balance.accountID.count + 1))
@@ -151,7 +151,7 @@ nonisolated struct PortfolioLedger: Sendable {
                 let single = InvestmentHistory(itemID: history.itemID, start: history.start, end: history.end,
                                                transactions: [record], cashSecurityIDs: Array(cashIDs))
                 let flows = InvestmentCashFlows(history: single, accountID: balance.accountID, institution: balance.institution)
-                guard flows.unknown == 0 else { try fail("A transfer needs review before performance can be calculated.") }
+                guard flows.unknown == 0 else { try fail("Unresolved transfer.") }
                 let flow = flows.contributed - flows.withdrawn
                 let subtype = record.subtype?.lowercased() ?? ""
                 var symbol: String?
@@ -165,7 +165,7 @@ nonisolated struct PortfolioLedger: Sendable {
                               abs(abs(record.quantity) - abs(record.amount)) < 1e-6,
                               record.type == "buy" ? record.amount >= 0 : record.amount <= 0,
                               securities[id]?.isoCurrencyCode.map({ $0 == "USD" }) ?? true else {
-                            limit("a cash-equivalent trade needs its unit value reconciled before exact history can be calculated.")
+                            limit("unreconciled cash-equivalent trade.")
                             continue
                         }
                         // Sweeps move dollars between cash compartments already included in account cash.
@@ -174,22 +174,22 @@ nonisolated struct PortfolioLedger: Sendable {
                     }
                     if let security = securities[id] {
                         if security.optionContract != nil {
-                            limit("option trades have no historical price source, so exact history is unavailable.")
+                            limit("no option price history.")
                             continue
                         }
                         guard ["equity", "etf", "mutual fund"].contains(security.type ?? ""), security.isoCurrencyCode.map({ $0 == "USD" }) ?? true else {
-                            limit("\(security.name ?? "a traded security") is not an equity, ETF or mutual fund with a USD price, so exact history is unavailable.")
+                            limit("unsupported security (\(security.name ?? "non-USD/non-equity")).")
                             continue
                         }
                         symbol = security.tickerSymbol?.uppercased()
                     }
                     symbol = symbol ?? symbolsByID[id]
                     guard let traded = symbol else {
-                        limit("a traded security has no exchange ticker, so exact history is unavailable for it.")
+                        limit("traded security missing ticker.")
                         continue
                     }
                     guard record.quantity != 0, record.type == "buy" ? record.amount >= 0 : record.amount <= 0 else {
-                        try fail("A trade is missing security details or has an inconsistent amount.")
+                        try fail("Trade missing details or bad amount.")
                     }
                     symbol = traded
                     quantity = (record.type == "buy" ? 1 : -1) * abs(record.quantity)
@@ -198,19 +198,19 @@ nonisolated struct PortfolioLedger: Sendable {
                     }
                 case "cash":
                     let supported = ["deposit", "contribution", "withdrawal", "distribution", "dividend", "interest", "qualified dividend", "non-qualified dividend", "long-term capital gain", "short-term capital gain", "return of principal", "tax", "tax withheld", "margin expense", "account fee", "legal fee", "management fee", "miscellaneous fee", "non-resident tax", "transfer fee", "trust fee", "unqualified gain"]
-                    guard supported.contains(subtype) else { limit("a \(subtype.isEmpty ? "cash" : subtype) activity needs review before exact history can be calculated."); continue }
+                    guard supported.contains(subtype) else { limit("unrecognized \(subtype.isEmpty ? "cash" : subtype) activity."); continue }
                     if movesShares(record) {
-                        limit("a \(subtype) activity moves a security whose type is not known to be cash, so it needs review before exact history can be calculated.")
+                        limit("\(subtype) moves unknown security type.")
                         continue
                     }
                 case "fee":
                     if movesShares(record) {
-                        limit("a fee moves a security whose type is not known to be cash, so it needs review before exact history can be calculated.")
+                        limit("fee moves unknown security type.")
                         continue
                     }
                 case "transfer":
-                    guard flow != 0 else { limit("a security transfer or corporate action needs review."); continue }
-                default: limit("an unsupported or cancelled transaction needs review."); continue
+                    guard flow != 0 else { limit("unresolved transfer or corporate action."); continue }
+                default: limit("unsupported transaction."); continue
                 }
                 events.append(Event(date: date, symbol: symbol, quantity: quantity, cash: cashChange, flow: flow))
             }
@@ -243,7 +243,7 @@ nonisolated struct PortfolioLedger: Sendable {
                 guard let price = tracks[symbol]?.last(where: { Self.calendar.startOfDay(for: $0.date) <= day }),
                       day.timeIntervalSince(Self.calendar.startOfDay(for: price.date)) < 7 * 86400,
                       price.close.isFinite, price.close > 0 else {
-                    throw PortfolioHistoryError.unavailable("Missing historical prices for \(symbol). Performance is unavailable for this range.")
+                    throw PortfolioHistoryError.unavailable("No price history for \(symbol).")
                 }
                 total += quantity * price.close
             }

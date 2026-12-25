@@ -100,7 +100,7 @@ struct SessionAlertsView: View {
                         }
                     }
                 } header: { Text("New alert") } footer: {
-                    Text(draft.kind == "event" ? "One-time reminder. Event times may change; this reminder keeps the time you save." : draft.kind == "reopen" ? "Waits for a fresh S&P 500 futures quote after the scheduled reopening. No alert if trading has not resumed." : draft.kind == "move" ? "Measured against the previous settlement reference. Requires a quote less than 5 minutes old. Repeats only after a new crossing and a 30-minute cooldown." : "Follows the US stock-market calendar, including holidays, early closes and daylight saving time. Times display in your local time zone.")
+                    Text(draft.kind == "event" ? "One-time · keeps saved time even if event moves." : draft.kind == "reopen" ? "Waits for fresh ES quote after reopen; skipped if halted." : draft.kind == "move" ? "vs. prior settle · quote <5m old · 30m cooldown." : "US market calendar (holidays, early closes, DST) · local time.")
                 }
                 Section {
                     Button {

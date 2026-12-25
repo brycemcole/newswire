@@ -45,7 +45,7 @@ nonisolated struct NextDayForecast: Decodable, Sendable {
         guard let date = try? Date.ISO8601FormatStyle().parse(targetSession + "T12:00:00Z") else { return targetSession }
         return date.formatted(Date.FormatStyle(timeZone: TimeZone(identifier: "UTC")!).weekday(.wide).month(.abbreviated).day())
     }
-    var fromPrice: String { baseline?.kind == "current_price" ? "the price now" : "the last close" }
+    var fromPrice: String { baseline?.kind == "current_price" ? "now" : "last close" }
     /// An older answer may point at a session that has already closed.
     func isCurrent(at now: Date = .now) -> Bool {
         let age = now.timeIntervalSince(forecastAt)
@@ -139,14 +139,14 @@ struct NextDaySection: View {
                         chance
                     }
                 }
-                Text("Estimated close \(forecast.targetDay), from \(forecast.fromPrice)").font(.caption).foregroundStyle(.secondary)
+                Text("\(forecast.targetDay) close · vs \(forecast.fromPrice)").font(.caption).foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
             PriceRangeBar(low: range.low, high: range.high, estimate: expected.price, from: baseline.price, fromLabel: baseline.kind == "current_price" ? "Now" : "Last close", format: format)
                 .padding(.top, 4)
             if let learning = forecast.learning, learning.status == "learning", learning.storiesRead > 0 {
                 let effect = NextDayInputs.dollars(learning.storiesPct, of: baseline.price)
-                Text(NextDayInputs.cents(learning.storiesPct, of: baseline.price) == 0 ? "\(learning.storiesRead.formatted()) stories read in the past day. They don't change this estimate right now." : "\(learning.storiesRead.formatted()) stories in the past day moved this \(effect).")
+                Text(NextDayInputs.cents(learning.storiesPct, of: baseline.price) == 0 ? "\(learning.storiesRead.formatted()) stories (24h) · $0.00 impact" : "\(learning.storiesRead.formatted()) stories in the past day moved this \(effect).")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit().contentTransition(.numericText(value: learning.storiesPct))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -156,7 +156,7 @@ struct NextDaySection: View {
             }
             Button { showingInputs = true } label: {
                 HStack {
-                    Text("What went into this").font(.subheadline.weight(.semibold))
+                    Text("Inputs").font(.subheadline.weight(.semibold))
                     Spacer(minLength: 8)
                     if store.failure != nil {
                         Text("Refresh failed · \(forecast.forecastAt.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.orange)
@@ -255,8 +255,8 @@ private struct NextDayInputs: View {
                         }
                     }
                 }
-                section("Range", inputs("range"), note: "Compared with an average day. In tests on \(forecast.tested.days.formatted()) past days\(forecast.tested.closesOnly ? " using closing prices" : ""), \(Int((forecast.tested.coverage * 100).rounded()))% of closes landed inside a range like this one. The goal is 80%.")
-                section("Saved but not counted", inputs("recorded"), note: "These didn't predict the next close on days they weren't fitted to, so they don't change the estimate. They're saved with each forecast to be tested again.")
+                section("Range", inputs("range"), note: "vs avg day · Backtest: \(Int((forecast.tested.coverage * 100).rounded()))% inside range (\(forecast.tested.days.formatted())d\(forecast.tested.closesOnly ? ", closes" : "") · target 80%)")
+                section("Saved but not counted", inputs("recorded"), note: "Weight 0% · failed out-of-sample, logged for retesting")
                 if !forecast.comingUp.isEmpty {
                     Section("Before this close") {
                         ForEach(Array(forecast.comingUp.enumerated()), id: \.offset) { _, event in
@@ -285,10 +285,9 @@ private struct NextDayInputs: View {
 
     private var start: Double { forecast.baseline?.price ?? 0 }
     private var estimateNote: String {
-        let price = "The live price already reflects the news, so it counts the most."
-        guard let learning = forecast.learning, learning.status == "learning" else { return price }
+        guard let learning = forecast.learning, learning.status == "learning" else { return "Live price carries the most weight." }
         let weight = { (value: Double) in value.formatted(.percent.precision(.fractionLength(0))) }
-        return "\(price) Stories and live markets are tested every hour on what prices did next, and count only while they make the estimate more accurate. After \(learning.hours.formatted()) hours, stories count for \(weight(learning.storiesWeight)) of their full effect and live markets for \(weight(learning.marketsWeight))."
+        return "Weights (\(learning.hours.formatted())h): stories \(weight(learning.storiesWeight)) · markets \(weight(learning.marketsWeight)) (hourly accuracy check)"
     }
 
     private var movers: [NextDayForecast.Learning.Story] {

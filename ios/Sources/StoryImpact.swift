@@ -96,7 +96,7 @@ struct StoryImpactCard: View {
     var body: some View {
         if impact.status == "closed" {
             if let moved = impact.movedPct {
-                line("\(symbol) \(moved == 0 ? "was unchanged" : "moved \(QuoteFormat.percent(moved))") from this story to that day's close.", systemImage: "chart.line.uptrend.xyaxis")
+                line("\(symbol) \(moved == 0 ? "unchanged" : QuoteFormat.percent(moved)) to close", systemImage: "chart.line.uptrend.xyaxis")
             }
         } else if isStockPage, impact.sharesForecast {
             QuoteSection("Main story") {
@@ -106,7 +106,7 @@ struct StoryImpactCard: View {
         } else if let range = impact.range80, let price = impact.price, impact.isUnusual || isStockPage {
             QuoteSection("Possible move") { estimate(range: range, price: price.value) }
         } else {
-            line("Stories like this haven't moved \(symbol) more than everyday news.", systemImage: "equal")
+            line("Typical move range for \(symbol)", systemImage: "equal")
         }
     }
 
@@ -145,12 +145,12 @@ struct StoryImpactCard: View {
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    Text("\(impact.similar.higher.formatted()) of \(impact.similar.count.formatted()) ended higher")
+                    Text("\(impact.similar.higher.formatted())/\(impact.similar.count.formatted()) higher")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 8)
             } label: {
-                Text("What similar stories did").font(.subheadline.weight(.semibold)).frame(minHeight: 36)
+                Text("Similar stories").font(.subheadline.weight(.semibold)).frame(minHeight: 36)
             }
             .tint(.secondary)
             .foregroundStyle(.primary)
@@ -159,12 +159,12 @@ struct StoryImpactCard: View {
 
     private var summary: String {
         var parts: [String] = []
-        if let moved = impact.movedPct { parts.append(moved == 0 ? "No move since the story." : "Moved \(QuoteFormat.percent(moved)) since the story.") } else { parts.append("It hasn't traded since the story.") }
+        if let moved = impact.movedPct { parts.append(moved == 0 ? "Unchanged since story" : "\(QuoteFormat.percent(moved)) since story") } else { parts.append("No trade since story") }
         if !impact.sharesForecast, let times = impact.timesEveryday, let label = impact.label {
-            parts.append(impact.isUnusual ? "\(label) news usually leaves \(times.formatted(.number.precision(.fractionLength(0...1)))) times the range of everyday news." : "The range is about the same as for everyday news.")
+            parts.append(impact.isUnusual ? "\(label) · \(times.formatted(.number.precision(.fractionLength(0...1))))× typical range" : "Typical range")
         }
-        if impact.isReport, impact.settling == "before_open" { parts.append("After earnings, the range usually shrinks by about a third in the first 30 minutes of trading.") }
-        return parts.joined(separator: " ")
+        if impact.isReport, impact.settling == "before_open" { parts.append("Post-earnings range narrows ~⅓ in first 30m") }
+        return parts.joined(separator: " · ")
     }
 
     private func line(_ text: String, systemImage: String) -> some View {

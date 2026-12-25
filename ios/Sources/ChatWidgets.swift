@@ -271,7 +271,7 @@ private struct OptionsWidget: View {
                         if option.id != shown.last?.id { Divider() }
                     }
                 }
-                Text("Per share; one contract covers 100 shares. Buying pays the ask. Quotes may be delayed.")
+                Text("Per share · 100 shares/contract · buy at ask · delayed")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
@@ -318,10 +318,10 @@ private struct StrategyWidget: View {
                 legs(analysis)
                 metrics(analysis)
                 PayoffChart(analysis: analysis)
-                Text("Value at expiry from quoted bid and ask, before fees and taxes. Not advice; quotes may be delayed.")
+                Text("At expiry · bid/ask · excl. fees & taxes · delayed")
                     .font(.caption2).foregroundStyle(.secondary)
             } else {
-                Label("Couldn't price this strategy. Its contracts need quotes from this chat, on one underlying and one expiry.", systemImage: "exclamationmark.triangle")
+                Label("Can't price: needs quoted contracts, same underlying & expiry.", systemImage: "exclamationmark.triangle")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

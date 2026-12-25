@@ -221,8 +221,7 @@ struct StorySymbolChips: View {
                         .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(symbol), mentioned in this story")
-                    .accessibilityHint("Shows quote details")
+                    .accessibilityLabel(symbol)
                 }
             }
             .frame(height: 34, alignment: .center)

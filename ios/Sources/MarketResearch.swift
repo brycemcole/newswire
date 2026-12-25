@@ -452,8 +452,8 @@ struct MarketResearchView: View {
                         Section { Label("Sample API response · not live data", systemImage: "testtube.2").font(.caption).foregroundStyle(.secondary) }
                     }
                     #endif
-                    if failed { Section { Label("Refresh failed · showing the last saved research", systemImage: "exclamationmark.arrow.triangle.2.circlepath").font(.subheadline).foregroundStyle(.secondary) } }
-                    if isStale { Section { Label("Latest forecast is over a day old.", systemImage: "clock.arrow.circlepath").font(.subheadline).foregroundStyle(.secondary) } }
+                    if failed { Section { Label("Refresh failed · cached", systemImage: "exclamationmark.arrow.triangle.2.circlepath").font(.subheadline).foregroundStyle(.secondary) } }
+                    if isStale { Section { Label("Stale (>24h)", systemImage: "clock.arrow.circlepath").font(.subheadline).foregroundStyle(.secondary) } }
                     if let current = response.current { liveOverview(current) }
                     if let agent = response.agent {
                         agentForecast(agent)
@@ -479,7 +479,7 @@ struct MarketResearchView: View {
                     Section {
                         HStack(spacing: 12) {
                             ProgressView()
-                            Text(isLoading ? "Loading saved research…" : "Collecting forecasts…").foregroundStyle(.secondary)
+                            Text("Loading…").foregroundStyle(.secondary)
                         }
                         .frame(minHeight: 56)
                     }
@@ -525,7 +525,10 @@ struct MarketResearchView: View {
                 Text("Updated \(pulse.asOf.formatted(date: .omitted, time: .shortened))")
                     .font(.caption).foregroundStyle(.secondary)
                 if let learning = pulse.learning {
-                    Text(learning.note).font(.caption).foregroundStyle(.secondary)
+                    DisclosureGroup("Prediction learning") {
+                        Text(learning.note).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
                 }
             }
             .padding(.vertical, 4)
@@ -535,7 +538,7 @@ struct MarketResearchView: View {
     private func agentForecast(_ agent: MarketResearchResponse.Agent) -> some View {
         Section {
             if agent.board.isEmpty {
-                Label("The first AI forecast is made 8:40–9:25 AM or 3:30–3:55 PM Eastern on a trading day.", systemImage: "clock")
+                Label("Runs 8:40–9:25 AM and 3:30–3:55 PM ET (trading days)", systemImage: "clock")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             ForEach(agent.board) { row in
@@ -598,10 +601,10 @@ struct MarketResearchView: View {
         Section {
             let overall = performance.overall
             if overall.settled == 0 {
-                Text(overall.count == 0 ? "No AI calls yet." : "\(overall.count) call\(overall.count == 1 ? "" : "s") waiting for prices to settle.")
+                Text(overall.count == 0 ? "No AI calls yet." : "\(overall.count) unsettled")
                     .font(.subheadline).foregroundStyle(.secondary)
             } else {
-                Text("\(overall.settled) settled call\(overall.settled == 1 ? "" : "s")").font(.subheadline).foregroundStyle(.secondary)
+                Text("\(overall.settled) settled").font(.subheadline).foregroundStyle(.secondary)
                 scoreRow(overall)
                 ForEach(["to_open", "to_close", "next_close"], id: \.self) { horizon in
                     if let score = performance.horizons[horizon], score.settled > 0 {
@@ -649,7 +652,7 @@ struct MarketResearchView: View {
                         sourceLinks(answer.sources)
                         Text("Answered \(answer.answeredAt.formatted(.relative(presentation: .named)))").font(.caption2).foregroundStyle(.tertiary)
                     } else {
-                        Text(item.event?.source.map { "Reported by \($0)" } ?? item.reason).font(.caption).foregroundStyle(.secondary)
+                        Text(item.event?.source ?? item.reason).font(.caption).foregroundStyle(.secondary)
                         Text("Researching · \(item.createdAt.formatted(.relative(presentation: .named)))").font(.caption2).foregroundStyle(.tertiary)
                     }
                 }
@@ -721,7 +724,6 @@ struct MarketResearchView: View {
                     if let score = latest.score {
                         Text(score.formatted(.number.precision(.fractionLength(1))))
                             .font(.system(size: 30, weight: .semibold, design: .rounded)).monospacedDigit()
-                        Text("index").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Text("\(display(latest.horizon)) · target \(latest.sessionDate)")
@@ -729,14 +731,14 @@ struct MarketResearchView: View {
                 Text("Saved \(latest.forecastAt.formatted(.relative(presentation: .named))) · \(latest.modelVersion)")
                     .font(.caption2).foregroundStyle(.tertiary)
             } else {
-                Label("No frozen forecast saved yet", systemImage: "hourglass")
+                Label("No saved forecast", systemImage: "hourglass")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
-            Label(item.status == .available ? "Forecast available · uncalibrated" : item.status == .limited ? "Limited inputs" : "Collecting evidence", systemImage: item.status == .available ? "waveform.path.ecg" : "hourglass")
+            Label(item.status == .available ? "Uncalibrated" : item.status == .limited ? "Limited inputs" : "Collecting evidence", systemImage: item.status == .available ? "waveform.path.ecg" : "hourglass")
                 .font(.caption).foregroundStyle(.secondary)
             if let latest = item.latest {
-                if !latest.evidence.isEmpty { forecastEvidence("Why", items: latest.evidence) }
-                if !latest.contradictions.isEmpty { forecastEvidence("What points the other way", items: latest.contradictions) }
+                if !latest.evidence.isEmpty { forecastEvidence("Supporting", items: latest.evidence) }
+                if !latest.contradictions.isEmpty { forecastEvidence("Counter", items: latest.contradictions) }
             }
         }
     }
@@ -744,10 +746,10 @@ struct MarketResearchView: View {
     private func performanceSection(_ item: MarketResearchResponse.Performance) -> some View {
         Section {
             HStack {
-                Text("\(item.settled) settled forecast\(item.settled == 1 ? "" : "s") · model \(item.candidateStatus)")
+                Text("\(item.settled) settled · \(item.candidateStatus)")
                 Spacer(minLength: 4)
                 if let sessions = item.candidateForwardSessions {
-                    Text("Candidate: \(sessions) forward sessions").font(.caption).foregroundStyle(.secondary)
+                    Text("\(sessions) forward").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .font(.subheadline).foregroundStyle(.secondary)
@@ -762,7 +764,7 @@ struct MarketResearchView: View {
             if let item, let status = item.status {
                 Text("Last run \(status.recordedAt.formatted(.relative(presentation: .named)))")
                     .font(.subheadline.weight(.medium))
-                Text("\(status.health.capitalized) · \(status.processed) processed · \(status.findings) findings · \(status.questionsAttempted) questions attempted")
+                Text("\(status.health.capitalized) · \(status.processed) processed · \(status.findings) findings · \(status.questionsAttempted) Qs")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(item.findings.prefix(3)) { finding in
                     Link(destination: finding.originalUrl) {
@@ -781,7 +783,7 @@ struct MarketResearchView: View {
                     }
                 }
             } else {
-                Label("Collecting source-discovery runs; none recorded yet.", systemImage: "hourglass")
+                Label("No runs yet", systemImage: "hourglass")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
         }
@@ -800,7 +802,7 @@ struct MarketResearchView: View {
                 if let tilted = result.tiltReturnPct { metric("Tilt return", signedPercent(tilted)) }
             }
             if let baseline = result.baseRateUp, let comparison = result.majorityBaselineHitRate {
-                Text("Observed up base rate \(baseline.formatted(.percent.precision(.fractionLength(0)))) · majority baseline hit rate \(comparison.formatted(.percent.precision(.fractionLength(0))))")
+                Text("Up base \(baseline.formatted(.percent.precision(.fractionLength(0)))) · majority baseline \(comparison.formatted(.percent.precision(.fractionLength(0))))")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
@@ -822,21 +824,9 @@ struct MarketResearchView: View {
         }
     }
 
-    private func outcomeView(_ outcome: MarketResearchResponse.Outcome) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Observed \(direction(outcome.direction)) · \(signedPercent(outcome.returnPct))")
-                .font(.subheadline.weight(.medium))
-            Text("\(outcome.baselinePrice.formatted(.number.precision(.fractionLength(2)))) → \(outcome.endpointPrice.formatted(.number.precision(.fractionLength(2)))) · source \(outcome.source)")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-    }
-
     private func forecastEvidence(_ title: String, items: [MarketResearchResponse.Evidence]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(items) { evidence in
                 Link(destination: evidence.url) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -870,14 +860,6 @@ struct MarketResearchView: View {
         case "down": "Leans lower"
         case "neutral": "No clear direction"
         default: "Not enough fresh data"
-        }
-    }
-
-    private func direction(_ value: Int) -> String {
-        switch value {
-        case 1: "higher"
-        case -1: "lower"
-        default: "flat"
         }
     }
 
@@ -952,9 +934,9 @@ private enum PredictionPeriod: String, CaseIterable, Identifiable {
     }
     var comparison: String {
         switch self {
-        case .opening: "Morning price to the open. Earlier models used the previous close."
-        case .day: "The market open to the same day's close."
-        case .overnight: "Late trading to the next session's open."
+        case .opening: "Morning → open (v1: prev close → open)"
+        case .day: "Open → close"
+        case .overnight: "Late trading → next open"
         }
     }
 }
@@ -997,7 +979,7 @@ struct SavedPredictionRow: View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(period).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                if let headline = forecast.headline { Text("Original outlook: \(headline)").font(.subheadline.weight(.medium)) }
+                if let headline = forecast.headline { Text(headline).font(.subheadline.weight(.medium)) }
                 if let summary = forecast.summary { Text(summary).font(.subheadline) }
                 Text("Saved \(forecast.forecastAt.formatted(date: .abbreviated, time: .shortened))")
                 if let outcome = forecast.outcome {
@@ -1007,7 +989,7 @@ struct SavedPredictionRow: View {
                 }
                 Text("\(forecast.modelVersion) · index \(forecast.score?.formatted(.number.precision(.fractionLength(1))) ?? "—")")
                 if forecast.modelVersion != "forecast-adaptive-v2" {
-                    Text("Earlier model · excluded from current model training and accuracy.")
+                    Text("Excluded from current accuracy")
                 }
             }
             .font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
@@ -1118,9 +1100,9 @@ struct PredictionHistorySection: View {
                 } else if failed {
                     Button("Couldn't load predictions · Retry") { Task { await refresh() } }
                 } else if response?.symbol == symbol {
-                    Text("No saved predictions for this period yet.").font(.subheadline).foregroundStyle(.secondary)
+                    Text("No predictions yet").font(.subheadline).foregroundStyle(.secondary)
                 } else {
-                    ProgressView("Loading saved predictions…")
+                    ProgressView("Loading…")
                 }
             } header: { Text("Prediction history") }
             footer: {
