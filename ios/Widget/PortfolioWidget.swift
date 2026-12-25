@@ -24,7 +24,6 @@ struct PortfolioWidget: Widget {
 
 struct PortfolioIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Portfolio"
-    static let description = IntentDescription("Shows your portfolio value and today's change.")
 }
 
 struct PortfolioEntry: TimelineEntry {

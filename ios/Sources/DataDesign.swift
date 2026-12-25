@@ -4,7 +4,6 @@ import SwiftUI
 struct DataCard<Content: View>: View {
     var title: String?
     var trailing: String?
-    var footer: String?
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -21,11 +20,6 @@ struct DataCard<Content: View>: View {
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .glassEffect(.regular, in: .rect(cornerRadius: 22))
-            if let footer {
-                Text(footer).font(.footnote).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-            }
         }
     }
 }
@@ -120,7 +114,7 @@ nonisolated enum DataText {
     /// so this names the quarter window, and "or earlier" when the position predates every report checked.
     static func holdingTiming(changeLabel: String?, heldSince: String?, bound: Bool, period: String?) -> String? {
         let window = period.map(quarterWindow)
-        let since = heldSince.map { bound ? "owned since \(quarter($0)) or earlier" : "first bought \(quarterWindow($0))" }
+        let since = heldSince.map { bound ? "since \(quarter($0))+" : "first seen \(quarter($0))" }
         func join(_ verb: String) -> String? {
             let parts = [window.map { "\(verb) \($0)" }, since].compactMap(\.self)
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -133,7 +127,7 @@ nonisolated enum DataText {
         default:
             guard let heldSince else { return nil }
             if heldSince == period, !bound { return "Bought \(quarterWindow(heldSince))" }
-            return bound ? "Owned since \(quarter(heldSince)) or earlier" : "First bought \(quarterWindow(heldSince))"
+            return bound ? "Since \(quarter(heldSince))+" : "First seen \(quarter(heldSince))"
         }
     }
 
@@ -152,7 +146,7 @@ nonisolated enum DataText {
         let parts = detail.components(separatedBy: " · ").compactMap { part -> String? in
             if part.hasPrefix("CUSIP") { return nil }
             if let match = part.wholeMatch(of: /([\d,]+) shares( in prior report)?/), let shares = number(match.1) {
-                return match.2 == nil ? "\(compact(shares)) shares" : "Held \(compact(shares)) shares last quarter"
+                return match.2 == nil ? "\(compact(shares)) shares" : "prior \(compact(shares)) sh"
             }
             if let match = part.wholeMatch(of: /([\d.]+%) of portfolio/) { return String(match.1) }
             if let match = part.wholeMatch(of: /prior ([\d,]+)/), let shares = number(match.1) { return "was \(compact(shares))" }

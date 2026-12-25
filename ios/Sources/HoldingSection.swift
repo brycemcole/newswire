@@ -44,7 +44,7 @@ struct HoldingPositions: View {
                                  requestsOptionQuote: requestsOptionQuote, previewQuote: previewQuotes[position.id])
                 }
                 if positions.contains(where: { store.snapshot.isStale($0.itemID) }) {
-                    Text("Brokerage not refreshed · cached")
+                    Text("Not synced · cached")
                         .font(.caption).foregroundStyle(.orange)
                 }
             }
@@ -124,7 +124,7 @@ struct PositionCard: View {
                         scenarioView(option: option, estimate: estimate, spot: spot)
                     }
                     if let breakeven = position.breakeven {
-                        Text("Breaks even at \(estimated)\(Money.text(breakeven))\(breakevenMove(breakeven)) at expiry")
+                        Text("Breaks even at \(estimated)\(Money.text(breakeven))\(breakevenMove(breakeven))")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                     costSection
@@ -150,7 +150,7 @@ struct PositionCard: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(position.option == nil ? "Enter the average cost verified with your brokerage, not the current price. This local override calculates unrealized gain, not daily change. It does not change your brokerage account." : "The price per share, before the ×100 multiplier. This local override does not change your brokerage account.")
+            Text(position.option == nil ? "Verified avg cost (not current price). Local override for unrealized gain only." : "Price per share (before ×100). Local override only.")
         }
         .task(id: phase == .active) {
             guard requestsOptionQuote, let option = position.option, phase == .active else { return }
@@ -243,12 +243,12 @@ struct PositionCard: View {
             }
             .font(.footnote)
             if position.manualCost != nil {
-                Text("Using your verified cost override").font(.caption).foregroundStyle(.secondary)
+                Text("Manual cost override").font(.caption).foregroundStyle(.secondary)
             } else if position.costBasis == nil {
-                Text("Cost basis unavailable from brokerage and reconciled trade history. Unrealized gain is unavailable, not zero.")
+                Text("No cost basis reported; unrealized gain unavailable.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if position.isEstimated {
-                Text("≈ estimated from trade history").font(.caption).foregroundStyle(.secondary)
+                Text("≈ est. from trades").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -343,8 +343,6 @@ struct PositionCard: View {
             Spacer()
             if scenario != nil {
                 Button("Reset") { withAnimation(.snappy) { scenario = nil } }.font(.footnote).buttonStyle(.borderless)
-            } else {
-                Text("Drag to try a price").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

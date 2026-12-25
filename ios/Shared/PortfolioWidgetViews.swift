@@ -172,7 +172,7 @@ private struct HoldingRow: View {
     }
 
     private var weight: String {
-        total == 0 ? "" : (holding.value / total).formatted(.percent.precision(.fractionLength(0))) + " of total"
+        total == 0 ? "" : (holding.value / total).formatted(.percent.precision(.fractionLength(0)))
     }
 }
 
@@ -286,7 +286,7 @@ private struct MediumPortfolio: View {
                     .widgetAccentable()
                 DayChangeBadge(portfolio: portfolio)
                 if let change = portfolio.dayChange {
-                    Text("\(Money.signed(change)) today")
+                    Text("\(Money.signed(change))")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
@@ -471,14 +471,14 @@ private struct EmptyPortfolio: View {
         case .accessoryRectangular:
             VStack(alignment: .leading) {
                 Text("Portfolio").font(.headline)
-                Text("Open Newswire to connect a brokerage").font(.caption).foregroundStyle(.secondary)
+                Text("Connect a brokerage").font(.caption).foregroundStyle(.secondary)
             }
         default:
             VStack(alignment: .leading, spacing: 6) {
                 Image(systemName: "briefcase.fill").font(.title2).foregroundStyle(.secondary)
                 Spacer()
                 Text("Portfolio").font(.headline)
-                Text("Open Newswire and connect a brokerage to see performance.")
+                Text("Connect a brokerage to see performance.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

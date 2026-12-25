@@ -165,30 +165,30 @@ nonisolated struct TerminalFunction: Identifiable, Sendable {
     }
 
     static let all: [TerminalFunction] = [
-        TerminalFunction(code: "WEI", title: "World indices", symbol: "globe", route: DataRoute("board/world"), summary: "Major stock indexes around the world"),
-        TerminalFunction(code: "FXC", title: "Currencies", symbol: "dollarsign.arrow.circlepath", route: DataRoute("board/fx"), summary: "Dollar, euro, yen and other major pairs"),
-        TerminalFunction(code: "CMDTY", title: "Commodities", symbol: "drop.fill", route: DataRoute("board/commodities"), summary: "Oil, gold, gas, metals and crops"),
-        TerminalFunction(code: "ECO", title: "Economic calendar", symbol: "calendar", route: DataRoute("calendar"), summary: "Upcoming reports with forecasts"),
-        TerminalFunction(code: "WIRP", title: "Fed odds", symbol: "building.columns.fill", route: DataRoute("fed/odds"), summary: "Market-implied odds for the next Fed meetings"),
-        TerminalFunction(code: "GC", title: "Yield curve", symbol: "chart.xyaxis.line", route: DataRoute("yields"), summary: "US Treasury yields from 1 month to 30 years"),
-        TerminalFunction(code: "GCEU", title: "Euro yield curve", symbol: "eurosign", route: DataRoute("yields", ["region": "euro"]), summary: "Euro area government bond yields"),
-        TerminalFunction(code: "GCJP", title: "JGB yields", symbol: "yensign", route: DataRoute("yields", ["region": "japan"]), summary: "Japanese government bond yields"),
-        TerminalFunction(code: "ECOS", title: "Surprises", symbol: "exclamationmark.bubble.fill", route: DataRoute("releases", ["impact": "medium"]), summary: "Recent reports against expectations"),
-        TerminalFunction(code: "ECST", title: "Economy", symbol: "chart.bar.fill", route: DataRoute("macro"), summary: "Growth, jobs, prices and sentiment"),
-        TerminalFunction(code: "JOBS", title: "Jobs", symbol: "person.2.fill", route: DataRoute("macro", ["group": "jobs"]), summary: "Payrolls, unemployment and claims"),
-        TerminalFunction(code: "INFL", title: "Inflation", symbol: "cart.fill", route: DataRoute("macro", ["group": "inflation"]), summary: "CPI, PCE and inflation expectations"),
-        TerminalFunction(code: "CRED", title: "Credit spreads", symbol: "creditcard.fill", route: DataRoute("macro", ["group": "credit"]), summary: "Corporate bond risk premiums"),
-        TerminalFunction(code: "WB", title: "World bonds", symbol: "percent", route: DataRoute("macro", ["group": "global"]), summary: "Government bond yields by country"),
-        TerminalFunction(code: "BTMM", title: "US rates", symbol: "banknote.fill", route: DataRoute("board/rates"), summary: "Fed funds, SOFR and Treasury bills"),
-        TerminalFunction(code: "SHIP", title: "Shipping", symbol: "ferry.fill", route: DataRoute("chokepoints"), summary: "Daily ship transits through key straits"),
-        TerminalFunction(code: "MAPS", title: "Ship map", symbol: "map.fill", route: DataRoute("ships", ["area": "hormuz"]), summary: "Vessels near Hormuz, Suez and other chokepoints"),
-        TerminalFunction(code: "WEO", title: "IMF outlook", symbol: "globe.europe.africa.fill", route: DataRoute("world"), summary: "IMF growth and inflation forecasts"),
-        TerminalFunction(code: "INST", title: "13F filers", symbol: "building.2.fill", route: DataRoute("sec/institution-search"), summary: "What BlackRock, Berkshire and other managers hold"),
-        TerminalFunction(code: "FLOW", title: "13F activity", symbol: "arrow.up.arrow.down", route: DataRoute("sec/institutional-activity", ["side": "buying"]), summary: "Stocks active 13F managers bought or sold"),
-        TerminalFunction(code: "PTR", title: "House trades", symbol: "person.text.rectangle.fill", route: DataRoute("congress/ptrs", ["days": "90"]), summary: "Stock trades disclosed by House members"),
-        TerminalFunction(code: "SCRM", title: "Up over 3 months", symbol: "chart.line.uptrend.xyaxis", route: DataRoute("screens", ["preset": "momentum_3m"]), summary: "Large US stocks with the biggest 3-month price gains"),
-        TerminalFunction(code: "SCRE", title: "Earnings ahead", symbol: "calendar.badge.clock", route: DataRoute("screens", ["preset": "earnings_soon", "days": "14"]), summary: "Large US companies reporting in the next two weeks"),
-        TerminalFunction(code: "SCRA", title: "Analyst buys", symbol: "hand.thumbsup.fill", route: DataRoute("screens", ["preset": "analyst_buy"]), summary: "Large US companies analysts rate Buy or Strong Buy"),
+        TerminalFunction(code: "WEI", title: "World indices", symbol: "globe", route: DataRoute("board/world"), summary: ""),
+        TerminalFunction(code: "FXC", title: "Currencies", symbol: "dollarsign.arrow.circlepath", route: DataRoute("board/fx"), summary: "Major FX pairs"),
+        TerminalFunction(code: "CMDTY", title: "Commodities", symbol: "drop.fill", route: DataRoute("board/commodities"), summary: "Energy, metals, ag"),
+        TerminalFunction(code: "ECO", title: "Economic calendar", symbol: "calendar", route: DataRoute("calendar"), summary: "Upcoming reports"),
+        TerminalFunction(code: "WIRP", title: "Fed odds", symbol: "building.columns.fill", route: DataRoute("fed/odds"), summary: "Implied meeting probabilities"),
+        TerminalFunction(code: "GC", title: "Yield curve", symbol: "chart.xyaxis.line", route: DataRoute("yields"), summary: "1M–30Y Treasuries"),
+        TerminalFunction(code: "GCEU", title: "Euro yield curve", symbol: "eurosign", route: DataRoute("yields", ["region": "euro"]), summary: ""),
+        TerminalFunction(code: "GCJP", title: "JGB yields", symbol: "yensign", route: DataRoute("yields", ["region": "japan"]), summary: ""),
+        TerminalFunction(code: "ECOS", title: "Surprises", symbol: "exclamationmark.bubble.fill", route: DataRoute("releases", ["impact": "medium"]), summary: "Actual vs forecast"),
+        TerminalFunction(code: "ECST", title: "Economy", symbol: "chart.bar.fill", route: DataRoute("macro"), summary: "Growth, jobs, prices"),
+        TerminalFunction(code: "JOBS", title: "Jobs", symbol: "person.2.fill", route: DataRoute("macro", ["group": "jobs"]), summary: "Payrolls, unemployment, claims"),
+        TerminalFunction(code: "INFL", title: "Inflation", symbol: "cart.fill", route: DataRoute("macro", ["group": "inflation"]), summary: "CPI, PCE, expectations"),
+        TerminalFunction(code: "CRED", title: "Credit spreads", symbol: "creditcard.fill", route: DataRoute("macro", ["group": "credit"]), summary: ""),
+        TerminalFunction(code: "WB", title: "World bonds", symbol: "percent", route: DataRoute("macro", ["group": "global"]), summary: ""),
+        TerminalFunction(code: "BTMM", title: "US rates", symbol: "banknote.fill", route: DataRoute("board/rates"), summary: "Fed funds, SOFR, T-bills"),
+        TerminalFunction(code: "SHIP", title: "Shipping", symbol: "ferry.fill", route: DataRoute("chokepoints"), summary: "Strait transit counts"),
+        TerminalFunction(code: "MAPS", title: "Ship map", symbol: "map.fill", route: DataRoute("ships", ["area": "hormuz"]), summary: "AIS vessel positions"),
+        TerminalFunction(code: "WEO", title: "IMF outlook", symbol: "globe.europe.africa.fill", route: DataRoute("world"), summary: ""),
+        TerminalFunction(code: "INST", title: "13F filers", symbol: "building.2.fill", route: DataRoute("sec/institution-search"), summary: "Search manager holdings"),
+        TerminalFunction(code: "FLOW", title: "13F activity", symbol: "arrow.up.arrow.down", route: DataRoute("sec/institutional-activity", ["side": "buying"]), summary: "Aggregate quarterly moves"),
+        TerminalFunction(code: "PTR", title: "House trades", symbol: "person.text.rectangle.fill", route: DataRoute("congress/ptrs", ["days": "90"]), summary: "Member PTR filings"),
+        TerminalFunction(code: "SCRM", title: "Up over 3 months", symbol: "chart.line.uptrend.xyaxis", route: DataRoute("screens", ["preset": "momentum_3m"]), summary: ""),
+        TerminalFunction(code: "SCRE", title: "Earnings ahead", symbol: "calendar.badge.clock", route: DataRoute("screens", ["preset": "earnings_soon", "days": "14"]), summary: "Next 14 days · large cap"),
+        TerminalFunction(code: "SCRA", title: "Analyst buys", symbol: "hand.thumbsup.fill", route: DataRoute("screens", ["preset": "analyst_buy"]), summary: ""),
     ]
 }
 
@@ -505,7 +505,7 @@ struct DataScreen: View {
                         NavigationLink {
                             DataScreen(route: DataRoute("economic/history", ["days": "90"]))
                         } label: {
-                            Label("Browse past economic reports", systemImage: "clock.arrow.circlepath").font(.subheadline.weight(.semibold))
+                            Label("Past reports", systemImage: "clock.arrow.circlepath").font(.subheadline.weight(.semibold))
                         }
                     }
                     if !designed, let chart = payload.chart, chart.points.count > 1 {
@@ -543,7 +543,7 @@ struct DataScreen: View {
                                 QuoteSection(section.title) {
                                     VStack(spacing: 0) {
                                         if section.rows.isEmpty {
-                                            Text("Nothing to show.").font(.subheadline).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                                            Text("No data").font(.subheadline).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                                         }
                                         ForEach(Array(section.rows.enumerated()), id: \.offset) { index, row in
                                             link(row)
@@ -721,7 +721,7 @@ struct DataScreen: View {
             historyPoints = points
             historyError = nil
         } catch is CancellationError {} catch {
-            historyError = "Full history could not be fetched. Showing the available server chart; try refreshing."
+            historyError = "History unavailable · showing server chart"
         }
     }
 
@@ -784,7 +784,7 @@ struct DataScreen: View {
             DataCard(title: rows.count == 1 ? "1 filer" : "\(rows.count) filers") {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     let quarter = DataText.quarter(row.value.replacingOccurrences(of: "As of ", with: ""))
-                    let subtitle = [quarter, row.date.map { "filed " + DataText.day($0) }].compactMap(\.self).joined(separator: " · ")
+                    let subtitle = [quarter, row.date.map { "Filed " + DataText.day($0) }].compactMap(\.self).joined(separator: " · ")
                     if let raw = row.destination, let destination = DataRoute(token: raw) {
                         NavigationLink { DataScreen(route: destination) } label: { managerRow(row.label, subtitle: subtitle) }.buttonStyle(.plain)
                     } else {
@@ -817,7 +817,6 @@ struct DataScreen: View {
         let history = payload.sections.first(where: { $0.title == "Historical quarters" })?.rows ?? []
         let managerName = DataText.name(payload.title.replacingOccurrences(of: " institutional positions", with: ""))
         let periodEnd = period?.value
-        let asOf = periodEnd.map(DataText.day) ?? "quarter end"
         let groups: [InstitutionalGroup] = institutionalFilter == "Buying"
             ? [InstitutionalGroup(key: "New positions", title: "New positions", list: "new"),
                InstitutionalGroup(key: "Increased positions", title: "Added to", list: "increased")]
@@ -827,17 +826,16 @@ struct DataScreen: View {
         return VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(managerName).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true)
-                Text([periodEnd.map { DataText.quarter($0) + " · " + DataText.day($0) }, filed.map { "filed " + DataText.day($0) }].compactMap(\.self).joined(separator: ", "))
+                Text([periodEnd.map { DataText.quarter($0) + " · " + DataText.day($0) }, filed.map { "Filed " + DataText.day($0) }].compactMap(\.self).joined(separator: ", "))
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 4)
 
             DataCard {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(asOf).font(.subheadline).foregroundStyle(.secondary)
                     Text(portfolio?.value ?? "—").font(.system(.largeTitle, weight: .bold)).monospacedDigit()
                     if let valueChange {
-                        Text("\(valueChange) vs \(priorPeriod.map(DataText.day) ?? "last report")")
+                        Text("\(valueChange) QoQ")
                             .font(.subheadline.weight(.medium)).monospacedDigit()
                             .foregroundStyle(valueChange.hasPrefix("+") ? Color.green : .orange)
                     }
@@ -861,7 +859,7 @@ struct DataScreen: View {
                 .padding(.vertical, 14)
                 Divider()
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Since \(priorPeriod.map(DataText.day) ?? "last report")").font(.footnote).foregroundStyle(.secondary)
+                    Text("vs \(priorPeriod.map(DataText.quarter) ?? "last report")").font(.footnote).foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 140 : 68), alignment: .leading)], alignment: .leading, spacing: 12) {
                         activityStat("New", metric("New positions"), .green)
                         activityStat("Added", metric("Increased positions"), .green)
@@ -891,7 +889,7 @@ struct DataScreen: View {
                     }
                     if let page = payload.page, holdings.rows.count < page.total {
                         Divider()
-                        loadMoreButton(count: min(page.limit, page.total - holdings.rows.count), of: page.total, loading: institutionalLoadingMore) {
+                        loadMoreButton(count: min(page.limit, page.total - holdings.rows.count), loading: institutionalLoadingMore) {
                             await loadMoreInstitutionalHoldings()
                         }
                         .disabled(institutionalLoadingMore)
@@ -904,7 +902,7 @@ struct DataScreen: View {
                     let total = section?.total ?? rows.count
                     DataCard(title: "\(group.title) · \(total.formatted())") {
                         if rows.isEmpty {
-                            Text("None this quarter").font(.subheadline).foregroundStyle(.secondary).frame(minHeight: 48)
+                            Text("None").font(.subheadline).foregroundStyle(.secondary).frame(minHeight: 48)
                         }
                         ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                             positionRow(row, period: periodEnd)
@@ -912,7 +910,7 @@ struct DataScreen: View {
                         }
                         if rows.count < total {
                             Divider()
-                            loadMoreButton(count: min(50, total - rows.count), of: total, loading: institutionalListLoading == group.key) {
+                            loadMoreButton(count: min(50, total - rows.count), loading: institutionalListLoading == group.key) {
                                 await loadMoreInstitutionalList(group.list, section: group.key)
                             }
                             .disabled(institutionalListLoading != nil)
@@ -943,7 +941,7 @@ struct DataScreen: View {
                     }
                     if history.count > 4 {
                         Divider()
-                        Button(showAllQuarters ? "Show fewer" : "Show all \(history.count) quarters") {
+                        Button(showAllQuarters ? "Show fewer" : "All \(history.count) quarters") {
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showAllQuarters.toggle() }
                         }
                         .font(.body.weight(.medium))
@@ -970,7 +968,7 @@ struct DataScreen: View {
                 if let selected, let change = selected.change {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(selected.value).font(.system(.title, weight: .bold)).monospacedDigit().foregroundStyle(change >= 0 ? Color.green : .orange)
-                        Text("\(selected.label == "Since report" ? reportLabel : selected.label) · from the \(selected.date.map(DataText.day) ?? "") close")
+                        Text("\(selected.label == "Since report" ? reportLabel : selected.label) · from \(selected.date.map(DataText.day) ?? "") close")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
@@ -1024,13 +1022,13 @@ struct DataScreen: View {
         "\(value >= 0 ? "+" : "")\(value.formatted(.number.precision(.fractionLength(0))))%"
     }
 
-    private func loadMoreButton(count: Int, of total: Int, loading: Bool, action: @escaping () async -> Void) -> some View {
+    private func loadMoreButton(count: Int, loading: Bool, action: @escaping () async -> Void) -> some View {
         Button {
             Task { await action() }
         } label: {
             HStack(spacing: 8) {
                 if loading { ProgressView().controlSize(.small) }
-                Text(loading ? "Loading" : "Show \(count.formatted()) more of \(total.formatted())")
+                Text(loading ? "Loading" : "Show \(count.formatted()) more")
             }
             .font(.body.weight(.medium))
             .frame(maxWidth: .infinity, minHeight: 48)
@@ -1117,11 +1115,11 @@ struct DataScreen: View {
     }
 
     private func flowTitle(_ title: String) -> String {
-        if title.hasPrefix("Top holders") { return "Largest holders of these stocks" }
-        if title.hasPrefix("Top performers") { return "How they're trading today" }
+        if title.hasPrefix("Top holders") { return "Top holders" }
+        if title.hasPrefix("Top performers") { return "Today" }
         if title.hasPrefix("Recently listed") { return "Recent listings" }
         if title.hasPrefix("Listing history") { return "Listing date unknown" }
-        return "Established companies"
+        return "Established"
     }
 
     private func finvizInstitutionalReport(_ payload: DataPayload) -> some View {
@@ -1145,7 +1143,7 @@ struct DataScreen: View {
                 }
             }
             if sections.isEmpty {
-                ContentUnavailableView("No matching stocks", systemImage: "chart.bar.xaxis", description: Text("No large-cap stocks moved in this direction."))
+                ContentUnavailableView("No matching stocks", systemImage: "chart.bar.xaxis", description: Text("Large-cap stocks only"))
             }
         }
     }
@@ -1191,7 +1189,7 @@ struct DataScreen: View {
     @ViewBuilder
     private func flowHolderRow(_ row: DataPayload.Row) -> some View {
         let name = DataText.name(row.label)
-        let stocks = row.detail?.firstMatch(of: /in (\d+) of the top (\d+)/).map { "Holds \($0.1) of \($0.2) stocks" }
+        let stocks = row.detail?.firstMatch(of: /in (\d+) of the top (\d+)/).map { "\($0.1)/\($0.2) stocks" }
         let reported = row.detail?.firstMatch(of: /latest report (\d{4}-\d{2}-\d{2})/).map { DataText.quarter(String($0.1)) }
         let content = HStack(spacing: 12) {
             Monogram(text: Monogram.initials(name), tint: .indigo, circle: true)
@@ -1241,7 +1239,7 @@ struct DataScreen: View {
                 }
             }
             if sections.isEmpty {
-                ContentUnavailableView("No matching 13F moves", systemImage: "building.2", description: Text("No qualifying buys or sells were reported in this quarter."))
+                ContentUnavailableView("No matching 13F moves", systemImage: "building.2")
             }
         }
     }
@@ -1344,7 +1342,7 @@ struct DataScreen: View {
             }
             if rows.isEmpty {
                 if query.isEmpty {
-                    ContentUnavailableView("No reports", systemImage: "doc.text.magnifyingglass", description: Text("No reports were filed in this period. Try a longer range."))
+                    ContentUnavailableView("No reports", systemImage: "doc.text.magnifyingglass", description: Text("Try a longer range."))
                 } else {
                     ContentUnavailableView.search(text: query)
                 }
@@ -1419,7 +1417,7 @@ struct DataScreen: View {
                 .frame(height: 340)
                 .clipShape(.rect(cornerRadius: 22, style: .continuous))
                 .overlay(alignment: .topLeading) {
-                    Label(pins.isEmpty ? "No live positions" : "\(pins.count) vessels · last 6 hours",
+                    Label(pins.isEmpty ? "No live positions" : "\(pins.count) vessels · 6h",
                           systemImage: pins.isEmpty ? "antenna.radiowaves.left.and.right.slash" : "dot.radiowaves.left.and.right")
                         .font(.footnote.weight(.semibold))
                         .padding(.horizontal, 12).frame(minHeight: 32)
@@ -1437,11 +1435,6 @@ struct DataScreen: View {
                     }
                 }
                 .padding(.horizontal, 4)
-            } else {
-                Text("No live vessel positions for this strait.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
             }
 
             if let transits {
@@ -1456,13 +1449,13 @@ struct DataScreen: View {
                                     .foregroundStyle(change >= 0 ? Color.green : .orange)
                             }
                         }
-                        Text(["7-day average", transits.detail].compactMap(\.self).joined(separator: " · "))
+                        Text(["7d avg", transits.detail].compactMap(\.self).joined(separator: " · "))
                             .font(.subheadline).foregroundStyle(.secondary)
                         if let chart = payload.chart, chart.points.count > 1 {
                             DataChart(series: chart).frame(height: 150).padding(.top, 10)
                         }
                         if let date = transits.date {
-                            Text("Through \(DataText.day(date))").font(.footnote).foregroundStyle(.tertiary).padding(.top, 4)
+                            Text("As of \(DataText.day(date))").font(.footnote).foregroundStyle(.tertiary).padding(.top, 4)
                         }
                     }
                     .padding(.vertical, 14)
@@ -1495,7 +1488,7 @@ struct DataScreen: View {
         VStack(alignment: .leading, spacing: 6) {
             if let source = URL(string: payload.url) {
                 Link(destination: source) {
-                    Label("View on \(payload.source.components(separatedBy: " (").first ?? payload.source)", systemImage: "arrow.up.right.square")
+                    Label(payload.source.components(separatedBy: " (").first ?? payload.source, systemImage: "arrow.up.right.square")
                         .font(.subheadline.weight(.medium))
                 }
             }
@@ -1507,7 +1500,7 @@ struct DataScreen: View {
     private func footer(_ payload: DataPayload) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let note = payload.note, !note.isEmpty {
-                DisclosureGroup("Source notes") {
+                DisclosureGroup("Notes") {
                     Text(note).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
                 }
                 .font(.subheadline).padding(.horizontal, 4)
@@ -1533,7 +1526,6 @@ struct DataScreen: View {
         QuoteSection(series.period(series.latest.x)) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(series.value(series.latest.value)).font(.title.weight(.semibold)).monospacedDigit()
-                Text(series.headline).font(.headline).fixedSize(horizontal: false, vertical: true)
                 if let comparison = series.comparisonText {
                     Text(comparison).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -1553,7 +1545,7 @@ struct DataScreen: View {
                         }
                         Text(series.period(row.date)).font(.caption).foregroundStyle(.secondary)
                         let difference = series.latest.value - row.value
-                        Text(difference == 0 ? "Unchanged" : "\(series.value(abs(difference), difference: true)) \(difference > 0 ? "higher" : "lower")")
+                        Text(difference == 0 ? "Unchanged" : "\(difference > 0 ? "+" : "−")\(series.value(abs(difference), difference: true))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 12)
@@ -1577,7 +1569,7 @@ struct DataScreen: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if let historyError { Text(historyError).font(.caption).foregroundStyle(.secondary) }
                 if let history {
-                    Text("\(visiblePoints.count.formatted()) readings · since \(series.period(history.observations.first?.date ?? ""))")
+                    Text("\(visiblePoints.count.formatted()) obs · from \(series.period(history.observations.first?.date ?? ""))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(Array(visiblePoints.reversed().prefix(historyLimit)), id: \.x) { point in
@@ -1658,7 +1650,7 @@ private struct DataRowView: View {
             .layoutPriority(1)
             VStack(alignment: .trailing, spacing: 3) {
                 if row.value == "Actual unavailable" {
-                    Text("Released").font(.subheadline).foregroundStyle(.secondary)
+                    Text("—").font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     Text(displayValue).font(.subheadline.weight(.semibold)).monospacedDigit().multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
                 }
@@ -1695,7 +1687,7 @@ private struct DataRowView: View {
         } else {
             amount = abs(change).formatted(.number.precision(.fractionLength(0...2))) + (row.value.contains("%") ? " percentage points" : "")
         }
-        return change == 0 ? "Unchanged" : "\(change > 0 ? "+" : "−")\(amount) vs prior"
+        return change == 0 ? "Unchanged" : "\(change > 0 ? "+" : "−")\(amount)"
     }
     private func reportingPeriod(_ text: String) -> String {
         if let series = row.series, SeriesPresentation.isMonthly(series), let date = DataFormat.date(text) {
@@ -1880,7 +1872,9 @@ struct TerminalExploreView: View {
                         Text(function.title).font(.body).foregroundStyle(.primary)
                         Text(function.code).font(.caption.monospaced()).foregroundStyle(.tertiary)
                     }
-                    Text(function.summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    if !function.summary.isEmpty {
+                        Text(function.summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    }
                 }
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)

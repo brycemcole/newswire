@@ -111,12 +111,12 @@ struct GoalWeightChart: View {
         VStack(alignment: .leading, spacing: 10) {
             if history.days.isEmpty && !history.loading {
                 // Nothing to plot: one quiet line instead of a big dash over an empty box.
-                Text(history.failed ? "Price history isn't available for every holding, so there is no day-by-day chart." : "No history yet.")
+                Text(history.failed ? "Incomplete price history." : "No history yet.")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 header
                 if history.days.isEmpty { ProgressView().frame(maxWidth: .infinity, minHeight: 180) } else { chart }
-                Text("Last 30 days. Estimated from today's holdings at each day's closing price.").font(.caption).foregroundStyle(.secondary)
+                Text("30d · est. from current holdings").font(.caption).foregroundStyle(.secondary)
             }
         }
         .task(id: shown) { await history.load(symbols: shown, snapshot: store.snapshot) }

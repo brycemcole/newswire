@@ -425,7 +425,7 @@ struct PortfolioCard: View {
                     Spacer(minLength: 0)
                     chart
                 } else {
-                    Text(store.credentials.isComplete ? "Connect a brokerage to see performance." : "Add Plaid keys to see performance.")
+                    Text(store.credentials.isComplete ? "Link a brokerage" : "Add Plaid keys")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                 }
@@ -457,7 +457,7 @@ struct PortfolioCard: View {
                     .accessibilityHint(expanded ? "Hides time ranges" : "Shows time ranges")
                 } else {
                     Button(action: open) {
-                        Text(store.credentials.isComplete ? "Connect a brokerage to see performance." : "Add your Plaid keys to see performance.")
+                        Text(store.credentials.isComplete ? "Link a brokerage" : "Add Plaid keys")
                             .font(.subheadline).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                             .padding(.horizontal, 16)
@@ -505,7 +505,7 @@ struct PortfolioCard: View {
             .accessibilityLabel("\(current == nil ? "Recorded brokerage balances, includes funding" : "Portfolio value chart"), \(shown.caption)")
         } else {
             if !points.isEmpty {
-                Text(compact ? "Recording balances" : "Recording account values. A graph will appear after another successful sync.")
+                Text(compact ? "Recording" : "Needs one more sync to chart.")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: compact ? 54 : 86)
             } else if let error = performance.errors[shown] {
@@ -542,7 +542,7 @@ private struct PortfolioCardSummary: View {
         let value = selected?.value ?? today?.last ?? store.snapshot.totalValue
         return VStack(alignment: .leading, spacing: 3) {
             if store.snapshot.itemIDs.contains(where: { store.snapshot.isStale($0) }) {
-                Text("Not fully synced · showing cached values").font(.caption).foregroundStyle(.orange)
+                Text("Not synced · cached").font(.caption).foregroundStyle(.orange)
             }
             HStack(alignment: .firstTextBaseline) {
                 Text(Money.text(value))
@@ -559,10 +559,10 @@ private struct PortfolioCardSummary: View {
             } else {
                 if let today { changeLine(today.change, percent: today.percent, label: today.estimatedFromHoldings ? "Today · est." : "Today") }
                 if shown != .day, let current {
-                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est. from current holdings" : shown.caption)
+                    changeLine(current.change, percent: current.percent, label: current.estimatedFromHoldings ? shown.caption + " · est." : shown.caption)
                 }
                 if today == nil {
-                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded balances · Includes funding" : performance.errors[shown] ?? "Loading performance…")
+                    Text(performance.recorded[shown]?.isEmpty == false ? "Recorded · incl. funding" : performance.errors[shown] ?? "Loading…")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }

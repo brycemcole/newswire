@@ -131,13 +131,15 @@ struct MarketSessionCard: View {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { expanded.toggle() }
                 } label: {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Circle().fill(open ? Color.green : Color.wireAccent).frame(width: 5, height: 5)
-                            Text(open ? "US MARKETS" : "NEXT SESSION").tracking(1.5)
-                            if fixture != nil { Text("· DEMO").tracking(1) }
-                        }.font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: fixture != nil ? 4 : 0) {
+                        if fixture != nil {
+                            Text("DEMO")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .tracking(1)
+                                .foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 8) {
+                            Circle().fill(open ? Color.green : Color.wireAccent).frame(width: 6, height: 6)
                             Text(MarketClock.title(at: now)).font(.system(.title3, design: .rounded, weight: .semibold))
                             Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(.tertiary)
                         }
@@ -189,14 +191,14 @@ struct MarketSessionCard: View {
                     if fixture == nil, let lastVisit = store.lastVisit {
                         let arrivals = FeedStore.shared.stories.filter { $0.receivedAt > lastVisit }.count
                         if arrivals > 0 {
-                            Label("\(arrivals) new headlines since your last visit", systemImage: "newspaper")
+                            Label("\(arrivals) new since last visit", systemImage: "newspaper")
                         }
                         if let quote = store.quotes[symbols[0]], let previous = store.previousQuotes[symbols[0]], previous.price > 0, quote.at > previous.at {
-                            Text("\(open ? "S&P 500" : "S&P futures") \(String(format: "%+.2f%%", (quote.price / previous.price - 1) * 100)) since your last visit.").font(.caption).foregroundStyle(.secondary)
+                            Text("\(open ? "S&P 500" : "S&P fut") \(String(format: "%+.2f%%", (quote.price / previous.price - 1) * 100)) since last visit").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if !open && !scheduled {
-                        Label("Futures scheduled to resume \(MarketClock.futuresReopen(after: now).formatted(.dateTime.weekday(.abbreviated).hour().minute()))", systemImage: "moon.stars")
+                        Label("Futures resume \(MarketClock.futuresReopen(after: now).formatted(.dateTime.weekday(.abbreviated).hour().minute()))", systemImage: "moon.stars")
                     }
                     if let upcoming = PulseStore.shared.current?.comingUp?.first(where: { $0.at > now }) {
                         Label(upcoming.title, systemImage: "calendar")
@@ -205,7 +207,7 @@ struct MarketSessionCard: View {
                         Label("Next up · Economic calendar", systemImage: "calendar")
                     }
                     if !open {
-                        Text("Futures changes are from the previous settlement.").font(.caption).foregroundStyle(.secondary)
+                        Text("vs. prior settlement").font(.caption).foregroundStyle(.secondary)
                     }
                     Button("Set a market alert", systemImage: "bell") { alerts = true }.font(.subheadline.weight(.medium)).tint(.wireAccent)
                 }.font(.subheadline).padding(.top, 2)
@@ -231,7 +233,7 @@ struct MarketSessionCard: View {
 
     private func quoteStatus(symbols: [String], now: Date, open: Bool, scheduled: Bool) -> String {
         let times = symbols.enumerated().compactMap { displayedQuote($0.element, index: $0.offset, now: now)?.at }
-        guard let oldest = times.min() else { return store.failed ? "Quotes unavailable · retrying automatically" : "Fetching quotes…" }
+        guard let oldest = times.min() else { return store.failed ? "Quotes unavailable · retrying" : "Loading…" }
         let status = open ? "Cash indexes" : scheduled ? "Futures" : "Futures paused"
         let stamp = now.timeIntervalSince(oldest) > 86400 ? oldest.formatted(.dateTime.weekday(.abbreviated).hour().minute()) : oldest.formatted(.dateTime.hour().minute())
         return "\(status) · \(times.count < symbols.count ? "Partial · " : "")\(now.timeIntervalSince(oldest) > 300 ? "Stale · " : "")\(stamp)"
@@ -253,9 +255,7 @@ struct MarketSessionPreview: View {
                     }.pickerStyle(.segmented)
                     MarketSessionCard(fixture: session).id(session)
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("YOUR WIRE").font(.system(.caption, design: .monospaced)).tracking(2).foregroundStyle(.secondary)
                         Text("A little more context before the next move.").font(.title2.weight(.semibold))
-                        Text("The market card stays in the same place as the trading day changes. Tap its title for context, or the bell to build an alert.").font(.subheadline).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
                 }.padding(16)
             }.background(Color(uiColor: .systemGroupedBackground))

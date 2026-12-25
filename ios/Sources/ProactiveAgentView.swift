@@ -732,7 +732,7 @@ struct ProactiveAgentView: View {
                     case .ledger: ledgerSection(overview.ledger)
                     }
                 } else if store.loading {
-                    ProgressView("Loading portfolio updates…")
+                    ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
                 }
@@ -809,8 +809,8 @@ struct ProactiveAgentView: View {
                     "No filing alerts yet",
                     systemImage: "building.2",
                     description: Text(followed.isEmpty
-                        ? "Follow 13F managers from the Markets search tab to get notified when they file new quarterly holdings or move on stocks you own."
-                        : "Watching \(followed.count) followed \(followed.count == 1 ? "manager" : "managers") for new SEC Form 13F filings and portfolio overlaps.")
+                        ? "Follow managers in 13F Filers for filing alerts."
+                        : "Watching \(followed.count) \(followed.count == 1 ? "manager" : "managers")")
                 )
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
@@ -839,7 +839,7 @@ struct ProactiveAgentView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.leading)
-                            Text("Positions as of \(alert.period) · SEC Form 13F")
+                            Text("\(alert.period) · 13F")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -869,7 +869,7 @@ struct ProactiveAgentView: View {
                                     Text(inst.name)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text(inst.lastSeenPeriod.map { "Latest: \($0) (filed \(inst.lastSeenFiled ?? "—"))" } ?? "Waiting for next 13F check")
+                                    Text(inst.lastSeenPeriod.map { "\($0) · Filed \(inst.lastSeenFiled ?? "—")" } ?? "Pending first check")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -961,8 +961,7 @@ struct ProactiveAgentView: View {
             }
 
             if visibleItems.isEmpty {
-                ContentUnavailableView(onlyPings ? "No high-priority alerts yet" : "No matching headlines yet", systemImage: "newspaper",
-                                       description: Text("Check back for coverage of your holdings and watchlist."))
+                ContentUnavailableView(onlyPings ? "No high-priority alerts yet" : "No matching headlines yet", systemImage: "newspaper")
             } else {
                 ForEach(visibleItems) { item in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1016,7 +1015,6 @@ struct ProactiveAgentView: View {
     private func thesesSection(_ theses: [ProactiveThesis], heldSymbols: [String]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("One line per holding").font(.subheadline.weight(.semibold))
                 Spacer()
                 Button { addingThesis = true } label: {
                     Label("Add thesis", systemImage: "plus")
@@ -1025,7 +1023,7 @@ struct ProactiveAgentView: View {
             }
             if theses.isEmpty {
                 ContentUnavailableView("No holding theses yet", systemImage: "doc.text.magnifyingglass",
-                                       description: Text("Write why you own each position and what would break it. The agent scans the archive and pings when a thesis is at risk."))
+                                       description: Text("Tracks headlines against your buy case and exit triggers."))
             } else {
                 ForEach(theses) { thesis in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1096,7 +1094,7 @@ struct ProactiveAgentView: View {
         VStack(alignment: .leading, spacing: 12) {
             if rotation.signals.isEmpty {
                 ContentUnavailableView("No active rotation signals", systemImage: "arrow.triangle.2.circlepath",
-                                       description: Text("Macro news across rates, dollar, oil, and crypto rules will map into sector ETF moves and flow data here."))
+                                       description: Text("No macro-to-sector mismatches right now."))
             } else {
                 ForEach(rotation.signals) { sig in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1105,7 +1103,7 @@ struct ProactiveAgentView: View {
                             Text(sig.sectorName).font(.subheadline).foregroundStyle(.secondary)
                             Spacer()
                             if sig.priceUnreacted {
-                                Text("Price Unreacted")
+                                Text("Unreacted")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 8).padding(.vertical, 3)
                                     .background(.orange.opacity(0.18), in: Capsule())
@@ -1149,7 +1147,7 @@ struct ProactiveAgentView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Next $10 deposit: \(picks.nextDepositDate)").font(.subheadline.weight(.semibold))
-                    Text("Drafts one buy or rebalance · place manually in your brokerage").font(.caption).foregroundStyle(.secondary)
+                    Text("Manual brokerage order").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Draft") {
@@ -1162,8 +1160,7 @@ struct ProactiveAgentView: View {
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
             if picks.picks.isEmpty {
-                ContentUnavailableView("No drafted pick yet", systemImage: "calendar.badge.plus",
-                                       description: Text("Tap Draft to generate the next 1st or 15th $10 call from your holdings, theses, and rotation signals."))
+                ContentUnavailableView("No drafted pick yet", systemImage: "calendar.badge.plus")
             } else {
                 ForEach(picks.picks) { pick in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1220,7 +1217,7 @@ struct ProactiveAgentView: View {
             }
             if ledger.entries.isEmpty {
                 ContentUnavailableView("No paper calls logged yet", systemImage: "list.bullet.clipboard",
-                                       description: Text("Every call made by the proactive agent is logged with a timestamp and scored against SPY at 1, 4, and 12 weeks."))
+                                       description: Text("Scored vs SPY at 1W, 4W, and 12W"))
             } else {
                 ForEach(ledger.entries) { entry in
                     VStack(alignment: .leading, spacing: 6) {
@@ -1236,7 +1233,7 @@ struct ProactiveAgentView: View {
                             }
                         }
                         if let stamp = shortStamp(entry.calledAt) {
-                            Text("Called \(stamp)")
+                            Text(stamp)
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
@@ -1331,11 +1328,11 @@ private struct ThesisEditorSheet: View {
                         }
                     }
                 }
-                Section("Why you own it (one line)") {
+                Section("Why you own it") {
                     TextField("Core moat, growth driver, or role in portfolio", text: $whyOwn, axis: .vertical)
                         .lineLimit(2...4)
                 }
-                Section("What would break it (one line)") {
+                Section("What would break it") {
                     TextField("Specific risk, metric, or catalyst that invalidates the thesis", text: $whatBreaks, axis: .vertical)
                         .lineLimit(2...4)
                 }

@@ -88,11 +88,11 @@ struct PortfolioHistoryView: View {
                 LabeledContent("Purchases", value: Money.text(flows.buys))
                 LabeledContent("Sales", value: Money.text(flows.sells))
             } footer: {
-                Text("Plaid history requested from \(history.start.formatted(date: .abbreviated, time: .omitted)) through \(history.end.formatted(date: .abbreviated, time: .omitted)). Purchases and sales reuse money inside the account; they are not added to contributions.")
+                Text("Plaid window: \(history.start.formatted(date: .abbreviated, time: .omitted))–\(history.end.formatted(date: .abbreviated, time: .omitted)). Trades excluded from contributions.")
             }
             Section {
                 if flows.unknown > 0 {
-                    Text("\(flows.unknown) transfers or cash movements need review before these totals can be used as lifetime contributions.")
+                    Text("\(flows.unknown) unresolved transfer\(flows.unknown == 1 ? "" : "s") block lifetime totals.")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     Button("Use as lifetime contribution totals") { confirming = true }
@@ -101,7 +101,7 @@ struct PortfolioHistoryView: View {
                 NavigationLink("Enter or correct lifetime totals") { PortfolioFundingEditor(account: account) }
                 if let error { Text(error).foregroundStyle(.red) }
             } footer: {
-                Text("Plaid supplies up to 24 months of investment history. Use these totals only if every deposit and withdrawal since you opened this account is included. Older funding and in-kind transfers need an opening balance or corrected totals.")
+                Text("Plaid returns up to 24 months. Use only if all deposits/withdrawals since opening are included; otherwise enter corrected totals.")
             }
             Section("Activity · \(flows.records.count)") {
                 ForEach(Array(flows.records.enumerated()), id: \.offset) { _, record in

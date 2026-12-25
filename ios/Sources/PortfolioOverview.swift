@@ -102,7 +102,7 @@ struct PortfolioHoldingRow: View {
                 .padding(.vertical, 6)
             }
             NavigationLink(value: MarketSymbol(id: holding.symbol)) {
-                Label("\(holding.symbol) chart & position details", systemImage: "chart.xyaxis.line")
+                Label("\(holding.symbol) details", systemImage: "chart.xyaxis.line")
                     .font(.subheadline)
             }
         } label: {
@@ -115,17 +115,17 @@ struct PortfolioHoldingRow: View {
                     }
                     Spacer(minLength: 0)
                     VStack(alignment: .trailing, spacing: 4) {
-                        Text(holding.value.map { (holding.partialValue ? "Known " : "") + Money.text($0) } ?? "Unavailable")
+                        Text(holding.value.map { (holding.partialValue ? "Partial · " : "") + Money.text($0) } ?? "—")
                             .font(.body.weight(.semibold)).monospacedDigit()
                             .numericTextTransition(value: holding.value)
                         if let gain = holding.gain {
                             Text((holding.estimated ? "≈" : "") + Money.signed(gain))
                                 .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Money.tint(gain))
-                            Text(holding.partialGain ? "Partial unrealized" : "Unrealized")
-                                .font(.caption2).foregroundStyle(.secondary)
+                            if holding.partialGain {
+                                Text("Partial").font(.caption2).foregroundStyle(.secondary)
+                            }
                         } else {
-                            Text("Unrealized unavailable").font(.caption2).foregroundStyle(.secondary)
-                            Text(holding.positions.contains { $0.costBasis == nil } ? "Cost unavailable" : "Value unavailable")
+                            Text(holding.positions.contains { $0.costBasis == nil } ? "No cost basis" : "No value")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -353,7 +353,7 @@ struct PortfolioOverview: View {
             }
             if let totals = confirmedFunding, let value = snapshot.reportedValue, let gain = totals.gain(value: value) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Account gain · all time").font(.caption).foregroundStyle(.secondary)
+                    Text("All-time gain").font(.caption).foregroundStyle(.secondary)
                     Text((totals.approximate == true ? "≈" : "") + Money.signed(gain))
                         .font(.title3.weight(.semibold)).monospacedDigit().foregroundStyle(Money.tint(gain))
                         .numericTextTransition(value: gain)
@@ -367,13 +367,13 @@ struct PortfolioOverview: View {
                 // Lifetime gain needs confirmed funding, so without it only the recorded flows are shown rather than a prompt.
                 let flows = InvestmentCashFlows(history: history, accountID: account.id.name, institution: account.institution)
                 HStack(alignment: .top, spacing: 16) {
-                    metric("Recorded deposits", Money.text(flows.contributed))
-                    metric("Recorded withdrawals", Money.text(flows.withdrawn))
+                    metric("Deposits", Money.text(flows.contributed))
+                    metric("Withdrawals", Money.text(flows.withdrawn))
                 }
             }
             chart(series: series, recorded: recorded)
             if let series {
-                Text(series.estimatedFromHoldings ? "Estimated from current holdings" : "Recorded balances")
+                Text(series.estimatedFromHoldings ? "Est. from current holdings" : "Trade-based")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
             GlassSegmentedPicker(options: PortfolioPerformance.ranges, selection: $performance.range, title: \.rawValue, accessibilityTitle: \.caption)
@@ -392,11 +392,11 @@ struct PortfolioOverview: View {
             Button("OK", role: .cancel) {}
         } message: {
             if series == nil, !recorded.isEmpty {
-                Text("These are brokerage-reported account values saved during successful syncs, including cash and options. Plaid's underlying values may be delayed. Only recorded observations are shown; missing earlier dates are not reconstructed. Deposits and withdrawals affect these values, so this is not an investment-return chart.\n\n" + (performance.errors[range] ?? "Complete trade-based performance is unavailable."))
+                Text("Brokerage-reported values from successful syncs, including cash and options (Plaid values may be delayed). Only recorded points are shown; earlier dates aren't reconstructed. Includes deposits and withdrawals, so this isn't investment return.\n\n" + (performance.errors[range] ?? "Trade-based performance unavailable."))
             } else if series?.estimatedFromHoldings == true {
-                Text("Exact trade-based history is unavailable, so this values your current non-option holdings at past prices plus current cash and options. It ignores past trades, deposits and withdrawals.")
+                Text("Trade-based history unavailable. Values current non-option holdings at past prices plus current cash and options; ignores past trades, deposits, and withdrawals.")
             } else {
-                Text("Daily values reconstruct holdings and cash from recorded trades, including positions sold in full. Dollar gain excludes external deposits and withdrawals and includes income and fees. Percentage uses Modified Dietz, weighting funding by time invested. Order dates are used when available, otherwise posting dates; flows are treated as end-of-day. Values end at the latest brokerage sync. Missing history, option prices or unresolved corporate actions make performance unavailable.")
+                Text("Reconstructs daily holdings and cash from recorded trades, including closed positions. Dollar gain excludes external flows and includes income and fees; % uses Modified Dietz (order date if present, else posting date; end-of-day flows). Ends at the latest sync. Gaps in history, option prices, or corporate actions disable it.")
             }
         }
         .task(id: range) { await refresh() }
@@ -504,12 +504,12 @@ struct PortfolioOverview: View {
                     points.nearest(to: date)
                 }
             }
-            .accessibilityLabel("\(series == nil ? "Recorded brokerage balances" : "Estimated portfolio value"), \(range.caption)")
+            .accessibilityLabel("\(series == nil ? "Recorded brokerage balances" : series?.estimatedFromHoldings == true ? "Estimated portfolio value" : "Trade-based portfolio value"), \(range.caption)")
         } else {
             VStack(spacing: 8) {
                 if series == nil, !fallback.isEmpty {
                     Image(systemName: "chart.xyaxis.line")
-                    Text("Recording account values. A graph will appear after another successful sync.")
+                    Text("Needs one more sync to chart.")
                 } else if let error = performance.errors[range], !refreshing {
                     Image(systemName: "chart.xyaxis.line"); Text(error)
                 } else { ProgressView() }
@@ -579,11 +579,11 @@ struct PortfolioGainSummary: View {
         let known = positions.filter { $0.gain != nil }
         let gain = known.reduce(0) { $0 + ($1.gain ?? 0) }
         VStack(alignment: .leading, spacing: 5) {
-            LabeledContent(known.count == positions.count ? "Unrealized gain" : "Partial unrealized gain") {
-                Text(known.isEmpty ? "Unavailable" : (known.contains { $0.isEstimated } ? "≈" : "") + Money.signed(gain))
+            LabeledContent(known.count == positions.count ? "Unrealized" : "Partial unrealized") {
+                Text(known.isEmpty ? "—" : (known.contains { $0.isEstimated } ? "≈" : "") + Money.signed(gain))
                     .monospacedDigit().foregroundStyle(known.isEmpty ? .secondary : Money.tint(gain))
             }
-            Text("Cost available for \(known.count) of \(positions.count) positions · \(known.filter { $0.isEstimated }.count) estimated")
+            Text("\(known.count)/\(positions.count) priced · \(known.filter { $0.isEstimated }.count) est.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

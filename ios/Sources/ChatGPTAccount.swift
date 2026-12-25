@@ -58,7 +58,7 @@ nonisolated enum ChatGPTError: LocalizedError, Equatable {
 
     private static func incompleteDescription(_ reason: String) -> String {
         switch reason {
-        case "max_output_tokens": "ChatGPT reached its response token limit before finishing. Reasoning also counts toward this limit."
+        case "max_output_tokens": "Response token limit reached (includes reasoning)."
         case "content_filter": "ChatGPT stopped the response because of its content filter."
         default: "ChatGPT stopped before finishing its response."
         }

@@ -16,7 +16,6 @@ struct NewsWidget: Widget {
 
 struct NewsIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Headlines"
-    static let description = IntentDescription("Shows the latest urgent stories.")
 }
 
 struct NewsEntry: TimelineEntry {

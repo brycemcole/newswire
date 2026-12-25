@@ -269,7 +269,7 @@ extension NewswireAPI {
             fetchedAtBySymbol[sym] = now
             partialWarningBySymbol[sym] = missingParts.isEmpty
                 ? nil
-                : "Partial refresh: couldn't update \(missingParts.joined(separator: ", ")). Retained sections may be older."
+                : "Couldn't update \(missingParts.joined(separator: ", ")) · showing cached"
         }
     }
 
@@ -346,7 +346,7 @@ struct QuantForecastView: View {
                         Section {
                             HStack(spacing: 10) {
                                 ProgressView()
-                                Text("Loading return distributions…").foregroundStyle(.secondary)
+                                Text("Loading…").foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -411,7 +411,7 @@ struct QuantForecastView: View {
                     Spacer()
                     VStack(alignment: .trailing, spacing: 4) {
                         regimeBadge(f.hmm.regime)
-                        let obsText = f.barObservedAt.map { "Bar \($0.formatted(date: .omitted, time: .shortened))" } ?? "Bar time n/a"
+                        let obsText = f.barObservedAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "No timestamp"
                         Text("\(f.barFreshness.capitalized) · \(obsText)")
                             .font(.caption2)
                             .foregroundStyle(f.barFreshness == "stale" || f.barFreshness == "unavailable" ? .orange : .secondary)
@@ -473,7 +473,7 @@ struct QuantForecastView: View {
                 if store.failed {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "wifi.exclamationmark").foregroundStyle(.orange)
-                        Text(store.fetchedAt.map { "Refresh failed · showing cached snapshot from \($0.formatted(date: .omitted, time: .shortened))" } ?? "Refresh failed · showing cached snapshot")
+                        Text(store.fetchedAt.map { "Refresh failed · cached \($0.formatted(date: .omitted, time: .shortened))" } ?? "Refresh failed · cached")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -546,7 +546,7 @@ struct QuantForecastView: View {
                             let pMed = spot * exp(med)
                             let pHi = spot * exp(hi90)
                             let prefix = ["SPX", "NDX", "XSP"].contains(f.symbol) ? "" : "$"
-                            Text("Price 90% range: \(prefix)\(String(format: "%.2f", pLo)) – \(prefix)\(String(format: "%.2f", pHi))  (mid \(prefix)\(String(format: "%.2f", pMed)))")
+                            Text("90% price: \(prefix)\(String(format: "%.2f", pLo)) – \(prefix)\(String(format: "%.2f", pHi)) · mid \(prefix)\(String(format: "%.2f", pMed))")
                                 .font(.caption2)
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
@@ -566,7 +566,7 @@ struct QuantForecastView: View {
             let sel = f.options1Dte.selected
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(sel.structure == "SKIP" ? "Stand aside (no trade)" : sel.structure.replacingOccurrences(of: "_", with: " ").capitalized)
+                    Text(sel.structure == "SKIP" ? "Stand aside" : sel.structure.replacingOccurrences(of: "_", with: " ").capitalized)
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if let acct = status?.paperAccount {
@@ -614,14 +614,14 @@ struct QuantForecastView: View {
                 }
             }
         } header: {
-            Text("Next-Day Options Window (3:30–3:45 PM ET)")
+            Text("1DTE options · 3:30–3:45 PM ET")
         }
     }
 
     @ViewBuilder
     private func diagnosticsSection(_ f: QuantForecastResponse, status s: QuantStatusResponse) -> some View {
         Section {
-            DisclosureGroup("Model & Calibration Diagnostics") {
+            DisclosureGroup("Model & calibration") {
                 Picker("Horizon", selection: $calibrationHorizon) {
                     Text("1D").tag("1d")
                     Text("1W").tag("1w")
@@ -636,7 +636,7 @@ struct QuantForecastView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Interval calibration (\(cov.method))")
                                     .font(.caption.weight(.semibold))
-                                Text("\(cov.updates) settled · \(cov.consecutiveMisses ?? 0) misses in a row · \(sc.adwinDrifts) drift alerts")
+                                Text("\(cov.updates) settled · \(cov.consecutiveMisses ?? 0) streak · \(sc.adwinDrifts) drifts")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -648,7 +648,7 @@ struct QuantForecastView: View {
                     }
 
                     if sc.skipThrottled {
-                        Label("Abstain weight above 50% — live sizing paused.", systemImage: "hand.raised.fill")
+                        Label("Paused: abstain weight >50%", systemImage: "hand.raised.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -686,7 +686,7 @@ struct QuantForecastView: View {
 
                 if !s.recentDriftEvents.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Recent regime / error drift events")
+                        Text("Drift events")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(s.recentDriftEvents.prefix(5)) { ev in
@@ -756,7 +756,7 @@ struct QuantForecastView: View {
     private func settledOutcomesSection(_ s: QuantStatusResponse) -> some View {
         Section {
             if s.recentOutcomes.isEmpty {
-                Text("No settled outcomes yet for \(s.symbol). Forecasts settle automatically after session close.")
+                Text("No settled outcomes yet")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -794,7 +794,7 @@ struct QuantForecastView: View {
                 }
             }
         } header: {
-            Text("Settled Forecasts vs. Actual")
+            Text("Settled outcomes")
         }
     }
 
@@ -811,7 +811,7 @@ struct QuantForecastView: View {
 
     private func regimeBadge(_ regime: String) -> some View {
         let color: Color = regime == "stress" ? .red : regime == "elevated" ? .orange : .green
-        return Text("Regime: \(regime.capitalized)")
+        return Text(regime.capitalized)
             .font(.caption2.weight(.bold))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -927,7 +927,7 @@ struct QuantOutlookStrip: View {
             Button { showingQuant = true } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Label("Quant distribution · \(quantSymbol)", systemImage: "waveform.path.ecg")
+                        Label("Return ranges · \(quantSymbol)", systemImage: "waveform.path.ecg")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.wireAccent)
                         Spacer()

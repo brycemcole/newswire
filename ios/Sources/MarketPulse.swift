@@ -178,7 +178,7 @@ extension MarketPulse {
                 standingText = "Valid until \(time(end))"
             } else {
                 standing = .expired
-                standingText = "Outlook for \(horizon ?? "the session") has passed"
+                standingText = "\(horizon ?? "Session") has passed"
             }
         } else {
             standing = .cached
@@ -186,7 +186,7 @@ extension MarketPulse {
         }
         var parts = [standingText, "Computed \(time(asOf))"]
         if refreshFailed {
-            parts.append(fetchedAt.map { "Refresh failed · last fetched \(time($0))" } ?? "Refresh failed")
+            parts.append(fetchedAt.map { "Refresh failed · cached \(time($0))" } ?? "Refresh failed")
         }
         return PulseOutlookNote(standing: standing, text: parts.joined(separator: " · "), refreshFailed: refreshFailed)
     }
@@ -574,8 +574,8 @@ struct PulseDetail: View {
                         Section("Biggest factor") { featured(lead) }
                     }
                     let lower = drivers.dropFirst().filter { $0.effect == "lower" }, higher = drivers.dropFirst().filter { $0.effect == "higher" }
-                    if !lower.isEmpty { Section("Also pushing prices lower") { ForEach(lower) { driver($0) } } }
-                    if !higher.isEmpty { Section("Pushing prices higher") { ForEach(higher) { driver($0) } } }
+                    if !lower.isEmpty { Section("Headwinds") { ForEach(lower) { driver($0) } } }
+                    if !higher.isEmpty { Section("Tailwinds") { ForEach(higher) { driver($0) } } }
                     if let coming = pulse.comingUp, !coming.isEmpty {
                         Section("Coming up") {
                             ForEach(coming) { event in
@@ -656,7 +656,7 @@ struct PulseDetail: View {
                 let date = MacroText.meetingDate(meeting.label)
                 LabeledContent("Next Fed decision", value: date.map { MacroText.countdown(to: $0) } ?? meeting.label)
                 if let range = MacroText.targetRange(macro.fed?.note) {
-                    Text("Rates are \(range) today.").font(.caption).foregroundStyle(.secondary)
+                    Text("Fed target \(range)").font(.caption).foregroundStyle(.secondary)
                 }
                 let odds = MacroText.fedOdds(meeting.detail)
                 if !odds.isEmpty { Text(odds).font(.caption).foregroundStyle(.secondary) }
@@ -673,7 +673,7 @@ struct PulseDetail: View {
                 LabeledContent("Latest release") { Text(MacroText.surprise(surprise)).multilineTextAlignment(.trailing) }
             }
             if macro.nextMeeting == nil && macro.cpi == nil && macro.unemployment == nil && macro.payrolls == nil && macro.latestSurprise == nil {
-                Text("Loading economic data…").foregroundStyle(.secondary)
+                Text("Loading…").foregroundStyle(.secondary)
             }
         }
     }
@@ -714,7 +714,7 @@ struct PulseDetail: View {
     @ViewBuilder
     private func featured(_ item: MarketPulse.Driver) -> some View {
         let content = VStack(alignment: .leading, spacing: 10) {
-            Label(item.effect == "lower" ? "Pushing prices lower" : "Pushing prices higher", systemImage: item.effect == "lower" ? "arrow.down" : "arrow.up")
+            Label(item.effect == "lower" ? "Headwinds" : "Tailwinds", systemImage: item.effect == "lower" ? "arrow.down" : "arrow.up")
                 .font(.caption.weight(.semibold)).foregroundStyle(color(item.effect))
             Text(item.title).font(.headline).fixedSize(horizontal: false, vertical: true)
             if let stat = item.stat {
@@ -768,7 +768,7 @@ struct PulseDetail: View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(input.label).font(.subheadline)
-                Text(input.status == "live" ? PulseFormat.price(input) : input.status == "stale" ? "Stale · last \(PulseFormat.price(input))" : "No usable signal")
+                Text(input.status == "live" ? PulseFormat.price(input) : input.status == "stale" ? "Stale · last \(PulseFormat.price(input))" : "Unavailable")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             Spacer()

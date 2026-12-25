@@ -20,12 +20,12 @@ struct PortfolioPositionDetail: View {
             Section {
                 PositionCard(symbol: current.symbol, position: current, spot: nil, store: store, requestsOptionQuote: false)
                 if store.snapshot.isStale(current.itemID) {
-                    Text("Brokerage not refreshed · showing cached values").font(.caption).foregroundStyle(.orange)
+                    Text("Not synced · cached").font(.caption).foregroundStyle(.orange)
                 }
             } header: {
-                Text("Brokerage position")
+                Text("Position")
             } footer: {
-                Text("Values are reported by your brokerage. Unrealized gain compares value with cost basis; it is not daily change. Plan-specific fund identifiers may not have public quotes or charts.")
+                Text("Brokerage-reported values. Unrealized gain ≠ daily change; plan funds may lack public quotes.")
             }
         }
         .navigationTitle("Position & cost")

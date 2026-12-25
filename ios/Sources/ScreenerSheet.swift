@@ -21,7 +21,9 @@ struct ScreenerSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     chips
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(preset.blurb).font(.subheadline).foregroundStyle(.secondary)
+                        if !preset.blurb.isEmpty {
+                            Text(preset.blurb).font(.subheadline).foregroundStyle(.secondary)
+                        }
                         Text(preset.criteria).font(.caption).foregroundStyle(.tertiary)
                         status(state: state)
                     }
@@ -87,7 +89,7 @@ struct ScreenerSheet: View {
     @ViewBuilder
     private func status(state: MarketLoadState) -> some View {
         if let progress = store.volatilityProgress, preset.isImpliedVolatility {
-            Text("Checking options \(progress.done) of \(progress.total)").font(.caption).foregroundStyle(.secondary)
+            Text("Options \(progress.done)/\(progress.total)").font(.caption).foregroundStyle(.secondary)
         } else if state == .unavailable {
             HStack(spacing: 6) {
                 Text("Showing cached results")
@@ -105,7 +107,7 @@ struct ScreenerSheet: View {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
         } else {
             VStack(spacing: 10) {
-                Text(state == .loaded ? "Nothing matches right now" : "\(preset.title) unavailable").foregroundStyle(.secondary)
+                Text(state == .loaded ? "No matches" : "\(preset.title) unavailable").foregroundStyle(.secondary)
                 Button("Try again") { Task { await store.refresh(preset, force: true) } }.buttonStyle(.bordered).tint(Color.wireAccent)
             }
             .frame(maxWidth: .infinity).padding(.top, 40)

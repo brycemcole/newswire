@@ -38,7 +38,7 @@ struct SoFiConnectionView: View {
                         .disabled(session.status == .checking || session.clearing)
                 }
             } footer: {
-                Text("Your SoFi session stays in a separate browser profile on this device. Newswire retries it when you return; SoFi may still require sign-in or verification.")
+                Text("Isolated on-device browser profile. SoFi may require re-verification.")
             }
 
             if !session.holdings.isEmpty && !preview {
@@ -58,11 +58,11 @@ struct SoFiConnectionView: View {
                         }
                     }
                 } header: { Text("Read from SoFi · partial") } footer: {
-                    Text("Visible table rows only; this may exclude other accounts or pages. Read \(session.readAt?.formatted(date: .abbreviated, time: .shortened) ?? "at an unknown time"). SoFi quote time is unknown. \(session.status == .available ? "" : "Retained from an earlier page; refresh needed.")")
+                    Text("Visible rows only · read \(session.readAt?.formatted(date: .abbreviated, time: .shortened) ?? "unknown") · quote time unknown\(session.status == .available ? "" : " · refresh needed")")
                 }
             } else {
                 Section("Web holdings") {
-                    Text("Open your Invest holdings after signing in, then tap Read holdings. Unrecognized pages are never shown as an empty portfolio.")
+                    Text("Open Invest holdings, then tap Read holdings.")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
@@ -81,7 +81,7 @@ struct SoFiConnectionView: View {
                         }
                     }
                 } header: { Text("SoFi holdings via Plaid") } footer: {
-                    Text("These are your existing brokerage-sync holdings, separate from the web session. Option alerts require the full contract symbol.")
+                    Text("Via Plaid (separate from web session). Option alerts need full OCC symbol.")
                 }
             }
 
@@ -91,7 +91,7 @@ struct SoFiConnectionView: View {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(OptionSymbol.display(rule.symbol)).font(.headline)
-                                Text("\(rule.percent.formatted())% below observed high")
+                                Text("\(rule.percent.formatted())% trailing")
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -118,7 +118,7 @@ struct SoFiConnectionView: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         if trails.failures.contains(rule.symbol) && !preview {
-                            Text("Quote refresh failed. Retained values were not refreshed.").font(.caption).foregroundStyle(.orange)
+                            Text("Refresh failed · cached").font(.caption).foregroundStyle(.orange)
                         }
                         if rule.triggeredAt != nil {
                             Button("Review in SoFi") { session.connect() }.disabled(preview)
@@ -130,7 +130,7 @@ struct SoFiConnectionView: View {
                     Label("Add trailing alert", systemImage: "plus")
                 }
             } header: { Text("Trailing alerts") } footer: {
-                Text("Checks every 15 seconds while Newswire is active, during regular US market hours. The high starts with the first fresh quote and persists across launches; missed prices are not reconstructed. Quotes come directly from Yahoo, separate from SoFi. Alerts require your review and never submit trades.")
+                Text("Checks every 15s (active, regular US hours) via Yahoo quotes. Saved high persists; never submits trades.")
             }
 
             if let message = trails.message, !preview {
@@ -186,10 +186,10 @@ private struct SoFiTrailEditor: View {
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
                     Stepper("Trail: \(percent.formatted())%", value: $percent, in: 0.25...50, step: 0.25)
                 } footer: {
-                    Text("For options, enter the exact contract symbol, such as AAPL261218C00250000. The alert follows that contract’s last trade, never the stock price. Illiquid options may not have fresh quotes.")
+                    Text("Options: exact OCC symbol (e.g. AAPL261218C00250000). Follows contract last trade, not stock.")
                 }
                 Section {
-                    Text("This is a review alert for a long position. It is not a stop order. Monitoring pauses when Newswire is inactive and resumes from the saved high when you return.")
+                    Text("Review alert only — not a stop order. Pauses in background.")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 if let error { Section { Text(error).foregroundStyle(.red) } }

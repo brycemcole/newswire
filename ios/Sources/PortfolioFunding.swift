@@ -90,7 +90,7 @@ struct PortfolioFundingView: View {
                     }
                 }
             } footer: {
-                Text("Plaid funding history is available below each account. Use all-time external deposits and withdrawals from your brokerage. Buying and selling inside the account does not change contributions. These totals are saved on this device and are not inferred from Plaid’s limited history.")
+                Text("Use all-time external deposits and withdrawals (trades excluded). Saved on this device, not inferred from Plaid history.")
             }
         }
         .navigationTitle("Contributions").navigationBarTitleDisplayMode(.inline)
@@ -127,18 +127,18 @@ struct PortfolioFundingEditor: View {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("All-time contributions").font(.subheadline)
-                        TextField("Total deposited ($)", text: $contributed).keyboardType(.decimalPad)
+                        TextField("0.00", text: $contributed).keyboardType(.decimalPad)
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         Text("All-time withdrawals").font(.subheadline)
-                        TextField("Total withdrawn ($), or 0", text: $withdrawn).keyboardType(.decimalPad)
+                        TextField("0.00", text: $withdrawn).keyboardType(.decimalPad)
                     }
                     Toggle("Totals are approximate", isOn: $approximate)
                 } footer: {
-                    Text("Include money and the starting value of securities transferred into or out of the account. Include payouts taken out. Do not count purchases, sales or reinvested dividends as contributions.")
+                    Text("Include cash and transferred securities' starting value plus payouts. Exclude trades and reinvested dividends.")
                 }
                 Section {
-                    Text("Account gain = current brokerage value + withdrawals − contributions. Lifetime totals alone cannot determine a timing-aware percentage return. The chart calculates an estimated percentage from dated transactions.")
+                    Text("Gain = value + withdrawals − contributions. % return comes from dated transactions on the chart.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error { Text(error).foregroundStyle(.red) }

@@ -95,7 +95,7 @@ nonisolated enum QuoteFreshness: Equatable, Sendable {
         switch self {
         case .delayed(let minutes): Notice(symbol: "clock.badge.exclamationmark", text: "Delayed \(minutes)m", tint: .orange)
         case .unavailable: Notice(symbol: "exclamationmark.triangle.fill", text: "Update failed", tint: .orange)
-        case .unknown: Notice(symbol: "clock.badge.questionmark", text: "Source time unknown", tint: .secondary)
+        case .unknown: Notice(symbol: "clock.badge.questionmark", text: "Time unknown", tint: .secondary)
         case .live, .closed: nil
         }
     }
@@ -838,7 +838,7 @@ struct MarketSearchSheet: View, Equatable {
                         if !searchFailed {
                             Text("No matches for \u{201C}\(trimmed)\u{201D}").font(.subheadline.weight(.semibold))
                         }
-                        Text("Press Search to open \(trimmed.uppercased()) as a symbol.")
+                        Text("Search to open \(trimmed.uppercased())")
                             .font(.subheadline).foregroundStyle(.secondary)
                         if searchFailed {
                             Button("Search again") { searchRetry += 1 }
@@ -1026,7 +1026,7 @@ struct MarketSearchSheet: View, Equatable {
         }) {
             card {
                 if symbols.isEmpty {
-                    Label("Star a quote to follow it here.", systemImage: "star")
+                    Label("No starred quotes", systemImage: "star")
                         .font(.subheadline).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
@@ -1061,7 +1061,7 @@ struct MarketSearchSheet: View, Equatable {
         } else {
             section("Movers", action: "Screeners", perform: { screenerPreset = ScreenerPreset.all[0] }) {
                 card {
-                    Text("Pin a screener to see its leaders here.")
+                    Text("No screeners pinned")
                         .font(.subheadline).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
@@ -1138,7 +1138,7 @@ struct MarketSearchSheet: View, Equatable {
             .frame(minHeight: 44)
         } else {
             HStack(spacing: 8) {
-                Text(state == .loaded ? "Nothing to show right now" : "\(preset.title) unavailable")
+                Text(state == .loaded ? "No results" : "\(preset.title) unavailable")
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Try again") { Task { await screeners.refresh(preset, force: true) } }
@@ -1183,7 +1183,7 @@ struct MarketSearchSheet: View, Equatable {
                     }
                 } else if state != .loading {
                     HStack(spacing: 8) {
-                        Text(state == .loaded ? "Nothing to show" : "Institutional activity unavailable").foregroundStyle(.secondary)
+                        Text(state == .loaded ? "No results" : "Unavailable").foregroundStyle(.secondary)
                         Button("Try again") { Task { await institutional.refresh(side: institutionSide, force: true) } }
                             .foregroundStyle(Color.wireAccent)
                     }
@@ -1191,7 +1191,7 @@ struct MarketSearchSheet: View, Equatable {
                     .padding(.horizontal, 20)
                 }
                 HStack(alignment: .firstTextBaseline) {
-                    Text(followed.isEmpty ? "Notable filers" : "Filers you follow")
+                    Text(followed.isEmpty ? "Notable filers" : "Following")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     Spacer()
                     Button("Search filers") { choose(DataRoute("sec/institution-search").token) }
@@ -1519,7 +1519,7 @@ private struct EarningsRow: View {
         guard let date = quote.earnings else { return quote.name }
         let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: .now), to: Calendar.current.startOfDay(for: date)).day ?? 0
         let when = days == 0 ? "Today" : days == 1 ? "Tomorrow" : "In \(days) days"
-        return [when, quote.earningsTiming ?? (quote.earningsEstimated ? "Estimated" : nil)].compactMap { $0 }.joined(separator: " · ")
+        return [when, quote.earningsTiming ?? (quote.earningsEstimated ? "Est." : nil)].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -1800,7 +1800,7 @@ private struct InstitutionCard: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(followed ? "Followed · 13F" : "Quarterly 13F")
+            Text(followed ? "Followed" : "Quarterly")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

@@ -114,7 +114,7 @@ struct PortfolioHome: View {
                     holdings("Options", optionLines, sortable: false)
                     if lines.isEmpty && !sample {
                         ContentUnavailableView("No open positions", systemImage: "chart.pie",
-                                               description: Text("Cash and sale proceeds remain included in your account value."))
+                                               description: Text("Cash is included in account value."))
                     }
                     tools(sample: sample, accounts: account.flatMap { id in currentAccounts.first { $0.id == id }.map { [$0] } } ?? currentAccounts)
                 }
@@ -250,7 +250,7 @@ struct PortfolioHome: View {
         Button { showingSettings = true } label: {
             HStack(spacing: 10) {
                 Image(systemName: "eye").foregroundStyle(.orange)
-                Text("Sample portfolio. ").foregroundStyle(.primary) + Text("Link a brokerage to see your own.").foregroundStyle(.secondary)
+                Text("Sample data").foregroundStyle(.primary) + Text(" · Link a brokerage").foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
@@ -373,7 +373,7 @@ struct PortfolioHome: View {
                     }
                     .accessibilityElement(children: .combine)
                     if unpriced > 0 {
-                        Text("\(unpriced) holding\(unpriced == 1 ? " has" : "s have") no current value and \(unpriced == 1 ? "isn't" : "aren't") included.")
+                        Text("\(unpriced) unpriced holding\(unpriced == 1 ? "" : "s") excluded")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -480,12 +480,12 @@ struct PortfolioHome: View {
         var parts: [String] = []
         if let oldest = known.map(\.1).min() {
             let names = known.map(\.0).joined(separator: ", ")
-            parts.append("\(names) didn't refresh. Oldest retained values are from \(oldest.formatted(.relative(presentation: .named))).")
+            parts.append("\(names) didn't refresh · cached from \(oldest.formatted(.relative(presentation: .named)))")
         }
         if !unknown.isEmpty {
-            parts.append("\(unknown.joined(separator: ", ")) has no recorded successful sync time.")
+            parts.append("\(unknown.joined(separator: ", ")) · sync time unknown")
         }
-        return parts.joined(separator: " ")
+        return parts.joined(separator: " · ")
     }
 
     private func tools(sample: Bool, accounts: [PortfolioAccount]) -> some View {
@@ -497,7 +497,7 @@ struct PortfolioHome: View {
             }
             Divider().padding(.leading, 52)
             NavigationLink { QuantForecastView(pushed: true).dockClearance() } label: {
-                toolRow("Index Return Forecasts", "1d, 1w & 1m return distributions and volatility regime", icon: "waveform.path.ecg", tint: .wireAccent)
+                toolRow("Index Return Forecasts", "1d, 1w, 1m distributions", icon: "waveform.path.ecg", tint: .wireAccent)
             }
             Divider().padding(.leading, 52)
             NavigationLink { ProactiveAgentView() } label: {
@@ -510,24 +510,26 @@ struct PortfolioHome: View {
                         PortfolioHistoryView(account: account, history: history)
                     } else { PortfolioFundingView(accounts: accounts) }
                 } label: {
-                    toolRow("Funding & trades", "Deposits, withdrawals and past trades", icon: "arrow.left.arrow.right", tint: .wireAccent)
+                    toolRow("Funding & trades", icon: "arrow.left.arrow.right", tint: .wireAccent)
                 }
             }
             Divider().padding(.leading, 52)
             Button { showingSettings = true } label: {
-                toolRow("Brokerages & sync", sample ? "Link an account to replace the sample" : "Linked accounts, funding and refresh", icon: "building.columns", tint: .wireAccent)
+                toolRow("Brokerages & sync", sample ? "Link an account" : nil, icon: "building.columns", tint: .wireAccent)
             }
         }
         .buttonStyle(.plain)
         .homeCard()
     }
 
-    private func toolRow(_ title: String, _ subtitle: String, icon: String, tint: Color) -> some View {
+    private func toolRow(_ title: String, _ subtitle: String? = nil, icon: String, tint: Color) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon).font(.body).foregroundStyle(tint).frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             Spacer(minLength: 8)
             Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)

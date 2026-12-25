@@ -51,8 +51,7 @@ struct OptionChainView: View {
                     } else if let error {
                         ContentUnavailableView(error, systemImage: "list.bullet.rectangle")
                     } else if page != nil {
-                        ContentUnavailableView("No Contracts", systemImage: "list.bullet.rectangle",
-                                               description: Text("Try another expiration."))
+                        ContentUnavailableView("No Contracts", systemImage: "list.bullet.rectangle")
                     } else {
                         ProgressView().frame(maxWidth: .infinity, minHeight: 120)
                     }
