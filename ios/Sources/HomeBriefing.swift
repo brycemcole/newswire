@@ -192,6 +192,8 @@ struct MarketStatusLine: View {
     let now: Date
     var onQuote: (String) -> Void
     @State private var board = MarketBoard.shared
+    @State private var portfolio = PortfolioStore.shared
+    @State private var held = HeldOptionQuotes.shared
     @Environment(\.scenePhase) private var scenePhase
 
     private var phase: HomePhase { HomePhase.at(now) }
@@ -203,8 +205,19 @@ struct MarketStatusLine: View {
 
     private var symbols: [(symbol: String, label: String)] {
         phase.usesFutures
-            ? [("ES=F", "S&P fut"), ("NQ=F", "Nasdaq fut"), ("RTY=F", "Russell fut"), ("^VIX", "VIX"), ("^TNX", "10Y")]
-            : [("SPY", "SPY"), ("QQQ", "QQQ"), ("IWM", "IWM"), ("^VIX", "VIX"), ("^TNX", "10Y")]
+            ? [("ES=F", "S&P fut"), ("NQ=F", "Nasdaq fut"), ("^VIX", "VIX")]
+            : [("SPY", "SPY"), ("QQQ", "QQQ"), ("^VIX", "VIX")]
+    }
+
+    private var portfolioGlance: PortfolioGlance.Glance? {
+        PortfolioGlance.compute(
+            snapshot: portfolio.snapshot,
+            positions: HomeSymbols.positions,
+            quotes: board.quotes,
+            options: held.quotes,
+            freshness: { board.freshness(of: $0, now: now) },
+            now: now
+        )
     }
 
     private static func timing(at now: Date) -> String {
@@ -222,10 +235,26 @@ struct MarketStatusLine: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(symbols, id: \.symbol) { item in
-                Button { onQuote(item.symbol) } label: { chip(item.symbol, label: item.label, now: now) }
-                    .buttonStyle(.plain)
+        let glance = portfolioGlance
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                marketChips(fillsWidth: glance == nil)
+                if let glance {
+                    Spacer(minLength: 0)
+                    Rectangle()
+                        .fill(.separator.opacity(0.6))
+                        .frame(width: 0.5, height: 28)
+                        .accessibilityHidden(true)
+                    portfolioChip(glance)
+                        .layoutPriority(1)
+                }
+            }
+            if let glance {
+                VStack(alignment: .leading, spacing: 10) {
+                    marketChips(fillsWidth: true)
+                    Divider()
+                    portfolioChip(glance)
+                }
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 11)
@@ -237,17 +266,26 @@ struct MarketStatusLine: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        .task(id: scenePhase == .active ? HomeSymbols.positions.filter { $0.option != nil }.map(\.id) : []) {
+            await refreshOptions()
+        }
     }
 
-    private func chip(_ symbol: String, label: String, now: Date) -> some View {
+    private func marketChips(fillsWidth: Bool) -> some View {
+        HStack(spacing: fillsWidth ? 0 : 12) {
+            ForEach(symbols, id: \.symbol) { item in
+                Button { onQuote(item.symbol) } label: { chip(item.symbol, label: item.label, fillsWidth: fillsWidth, now: now) }
+                    .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func chip(_ symbol: String, label: String, fillsWidth: Bool, now: Date) -> some View {
         let quote = board.quotes[symbol]
         let notice = board.freshness(of: symbol, now: now)?.notice
         let value: String
         var tint = HomeFormat.tint(quote?.changePercent)
         switch symbol {
-        case "^TNX":
-            value = quote.map { String(format: "%.2f%%", $0.price) } ?? "—"
-            tint = quote.map { $0.change > 0 ? Color.red : $0.change < 0 ? .green : .secondary } ?? .secondary
         case "^VIX":
             value = quote.map { String(format: "%.1f", $0.price) } ?? "—"
             tint = quote.map { $0.change > 0 ? Color.red : $0.change < 0 ? .green : .secondary } ?? .secondary
@@ -265,9 +303,74 @@ struct MarketStatusLine: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
+    }
+
+    private func portfolioChip(_ glance: PortfolioGlance.Glance) -> some View {
+        let last = glance.lastChange
+        let label = last?.label.map { "Portfolio · \($0)" } ?? "Portfolio"
+        let percentText = last?.percent ?? "—"
+        let tint: Color = last?.percent != nil ? HomeFormat.tint(last?.dollars) : .secondary
+        return Button { AppNavigator.shared.select(.portfolio) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(glance.value.map { Money.whole($0) } ?? "—")
+                        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        .foregroundStyle(glance.value == nil ? Color.secondary : Color.primary)
+                        .numericTextTransition(value: glance.value)
+                        .privacySensitive()
+                    if glance.value != nil || last?.percent != nil {
+                        Text(percentText)
+                            .font(.system(.caption, design: .rounded, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .privacySensitive()
+                    }
+                    if glance.syncNeeded {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Sync needed")
+                    }
+                }
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            }
+            .contentShape(.rect)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(portfolioAccessibilityLabel(glance))
+            .accessibilityHint("Opens Portfolio")
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func portfolioAccessibilityLabel(_ glance: PortfolioGlance.Glance) -> String {
+        var parts = [glance.caption]
+        if let extendedLabel = glance.lastChange?.label { parts.append(extendedLabel) }
+        parts.append(glance.value.map { Money.whole($0) } ?? "value unavailable")
+        if let percent = glance.lastChange?.percent {
+            parts.append(percent)
+        } else if glance.lastChange?.incomplete == true {
+            parts.append("change unavailable, partial quotes")
+        } else {
+            parts.append("change unavailable")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func refreshOptions() async {
+        guard scenePhase == .active, !FinancialFreshnessPreview.active, HomeSymbols.positions.contains(where: { $0.option != nil }) else { return }
+        while !Task.isCancelled {
+            await held.refresh(HomeSymbols.positions)
+            do { try await Task.sleep(for: .seconds(held.quotes.values.contains(where: \.liveMarket) ? 30 : 120)) } catch { return }
+        }
     }
 }
 

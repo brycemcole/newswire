@@ -1,13 +1,7 @@
 import SwiftUI
 
-struct HomePortfolioCard: View {
-    let now: Date
-    @State private var portfolio = PortfolioStore.shared
-    @State private var board = MarketBoard.shared
-    @State private var held = HeldOptionQuotes.shared
-    @Environment(\.scenePhase) private var scenePhase
-
-    private struct Move {
+enum PortfolioGlance {
+    struct Move {
         var dollars = 0.0
         var count = 0
         var expected = 0
@@ -26,9 +20,17 @@ struct HomePortfolioCard: View {
         }
     }
 
-    private struct Glance {
+    struct LastChange {
+        let dollars: Double
+        let percent: String?
+        let label: String?
+        let incomplete: Bool
+    }
+
+    struct Glance {
         let value: Double?
         let caption: String
+        let syncNeeded: Bool
         var regular = Move()
         var extended = Move()
         var extendedLabel: String?
@@ -37,13 +39,22 @@ struct HomePortfolioCard: View {
             guard let value, extended.count == 0 || extended.count == extended.expected else { return nil }
             return value - extended.dollars
         }
+
+        var lastChange: LastChange? {
+            if extended.count > 0 {
+                return LastChange(dollars: extended.dollars, percent: extended.percent(base: close), label: extendedLabel, incomplete: extended.incomplete)
+            }
+            if regular.count > 0 {
+                return LastChange(dollars: regular.dollars, percent: regular.percent(base: value.map { $0 - regular.dollars }), label: nil, incomplete: regular.incomplete)
+            }
+            return nil
+        }
     }
 
-    private var glance: Glance? {
-        let snapshot = portfolio.snapshot
-        let positions = HomeSymbols.positions
+    static func compute(snapshot: PortfolioSnapshot, positions: [Position], quotes: [String: MarketQuote],
+                        options: [String: OptionQuote], freshness: (String) -> QuoteFreshness?, now: Date) -> Glance? {
         guard !positions.isEmpty || snapshot.cash != 0 || snapshot.reportedValue != nil else { return nil }
-        let rows = PositionMoversCard.rows(positions: positions, quotes: board.quotes, options: held.quotes, now: now, snapshot: snapshot)
+        let rows = PositionMoversCard.rows(positions: positions, quotes: quotes, options: options, now: now, snapshot: snapshot)
         let rowValues = Dictionary(rows.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })
         let marginAddBack = -(snapshot.marginLoan ?? 0)
         let value: Double?
@@ -55,15 +66,16 @@ struct HomePortfolioCard: View {
         } else {
             value = snapshot.totalValue + marginAddBack + LiveDayChange.adjustment(rows, positions: positions)
         }
+        let syncNeeded = snapshot.itemIDs.contains(where: snapshot.isStale)
         let caption: String
-        if snapshot.itemIDs.contains(where: snapshot.isStale) {
+        if syncNeeded {
             caption = "Portfolio · Sync needed"
         } else if let sync = snapshot.aggregateSyncedAt, now.timeIntervalSince(sync) > 6 * 3600 {
             caption = "Portfolio · Synced \(HomeFormat.since(sync, now: now))"
         } else {
             caption = "Portfolio"
         }
-        var result = Glance(value: value, caption: caption)
+        var result = Glance(value: value, caption: caption, syncNeeded: syncNeeded)
         guard let session = MarketClock.lastSession(at: now) else { return result }
         for position in positions {
             let basis = IntradayPositionBasis.resolve(for: position, in: snapshot, now: now)
@@ -74,13 +86,13 @@ struct HomePortfolioCard: View {
                     guard let todayCost = basis.todayCost, let optValue = rowValues[position.id] ?? nil, option.contracts != 0 else { continue }
                     if abs(basis.priorQuantity) <= 1e-9 {
                         result.regular.add(optValue - todayCost)
-                    } else if let contract = held.quotes[position.id], let change = contract.change,
+                    } else if let contract = options[position.id], let change = contract.change,
                               let traded = contract.lastTrade, traded >= session.start, traded <= min(session.end, now) {
                         result.regular.add(basis.priorQuantity * 100 * change + optValue * (basis.todayQuantity / option.contracts) - todayCost)
                     }
                     continue
                 }
-                guard let contract = held.quotes[position.id], let change = contract.change,
+                guard let contract = options[position.id], let change = contract.change,
                       let traded = contract.lastTrade, traded >= session.start, traded <= min(session.end, now) else { continue }
                 result.regular.add(change * 100 * option.contracts)
                 continue
@@ -90,7 +102,7 @@ struct HomePortfolioCard: View {
             guard position.proxySymbol == nil else { continue }
             result.extended.expected += 1
             let symbol = HomeSymbols.normalize(position.symbol)
-            guard let quote = board.quotes[symbol], board.freshness(of: symbol, now: now) != .unavailable,
+            guard let quote = quotes[symbol], freshness(symbol) != .unavailable,
                   let regularAt = quote.regularObservedAt, regularAt >= session.start,
                   regularAt <= now.addingTimeInterval(60), regularAt <= session.end.addingTimeInterval(60),
                   min(now, session.end).timeIntervalSince(regularAt) <= QuoteFreshness.liveWindow,
@@ -157,117 +169,5 @@ struct HomePortfolioCard: View {
             recordExtendedLabel()
         }
         return result
-    }
-
-    var body: some View {
-        if let glance {
-            Button { AppNavigator.shared.select(.portfolio) } label: {
-                HStack(spacing: 8) {
-                    Group {
-                        if glance.extendedLabel == nil {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(glance.caption).font(.caption).foregroundStyle(.secondary)
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        balance(glance)
-                                        dayChange(glance)
-                                    }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        balance(glance)
-                                        dayChange(glance)
-                                    }
-                                }
-                            }
-                        } else {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 12) {
-                                    headline(glance)
-                                    Spacer(minLength: 0)
-                                    moves(glance)
-                                }
-                                VStack(alignment: .leading, spacing: 8) {
-                                    headline(glance)
-                                    moves(glance)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .monospacedDigit()
-                .padding(.horizontal, 16).padding(.vertical, 11)
-                .contentShape(.rect)
-                .homeCard()
-                .accessibilityElement(children: .combine)
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Opens Portfolio")
-            .task(id: scenePhase == .active ? HomeSymbols.positions.filter { $0.option != nil }.map(\.id) : []) {
-                await refreshOptions()
-            }
-        }
-    }
-
-    private func headline(_ glance: Glance) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(glance.caption).font(.caption).foregroundStyle(.secondary)
-            balance(glance)
-        }
-    }
-
-    private func balance(_ glance: Glance) -> some View {
-        Text(glance.value.map { Money.whole($0) } ?? "—")
-            .font(.system(.title3, design: .rounded, weight: .semibold))
-            .numericTextTransition(value: glance.value)
-            .privacySensitive()
-    }
-
-    @ViewBuilder private func dayChange(_ glance: Glance) -> some View {
-        let move = glance.regular
-        if move.count > 0 {
-            let percent = move.percent(base: glance.value.map { $0 - move.dollars })
-            Text(HomeFormat.dollars(move.dollars) + (percent.map { " (\($0))" } ?? ""))
-                .font(.system(.subheadline, design: .rounded, weight: .medium))
-                .foregroundStyle(HomeFormat.tint(move.dollars))
-                .numericTextTransition(value: move.dollars)
-                .privacySensitive()
-        }
-    }
-
-    private func moves(_ glance: Glance) -> some View {
-        // Keep both rows in dollars when there isn't a comparable percentage for each session.
-        let base = glance.regular.incomplete || glance.regular.count == 0 ? nil : glance.close
-        return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-            row("Today", glance.regular, base: base.map { $0 - glance.regular.dollars })
-            if let label = glance.extendedLabel {
-                row(label, glance.extended, base: base)
-            }
-        }
-        .font(.caption)
-        .privacySensitive()
-    }
-
-    private func row(_ label: String, _ move: Move, base: Double?) -> some View {
-        GridRow {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Text(move.count > 0 ? HomeFormat.dollars(move.dollars) : "—")
-                .font(.system(.subheadline, design: .rounded, weight: .semibold))
-                .foregroundStyle(HomeFormat.tint(move.dollars))
-                .gridColumnAlignment(.trailing)
-            if let percent = move.percent(base: base) {
-                Text(percent).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
-            }
-        }
-    }
-
-    private func refreshOptions() async {
-        guard scenePhase == .active, !FinancialFreshnessPreview.active, HomeSymbols.positions.contains(where: { $0.option != nil }) else { return }
-        while !Task.isCancelled {
-            await held.refresh(HomeSymbols.positions)
-            do { try await Task.sleep(for: .seconds(held.quotes.values.contains(where: \.liveMarket) ? 30 : 120)) } catch { return }
-        }
     }
 }

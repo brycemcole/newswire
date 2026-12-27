@@ -992,8 +992,7 @@ struct MarketSearchSheet: View, Equatable {
     private var financeCards: some View {
         ScrollView(.horizontal) {
             LazyHStack(spacing: 10) {
-                // The 10-year already leads the market strip above.
-                ForEach([("BTC-USD", "BITCOIN")] + Self.financeSymbols.filter { $0.0 != "^TNX" }, id: \.0) { symbol, label in
+                ForEach([("BTC-USD", "BITCOIN")] + Self.financeSymbols, id: \.0) { symbol, label in
                     Button { choose(symbol) } label: {
                         IndexCard(symbol: symbol, quote: board.quotes[symbol], spark: board.sparks[symbol], label: label)
                     }
