@@ -187,26 +187,30 @@ export function evaluateFamilyArtifact(
   family: ArtifactModelFamily | string,
   artifact: TreeModelArtifact,
   features: Record<string, number>,
-  effectiveVol?: number | null,
+  fallbackVol?: number | null,
 ): QuantileVector | null {
   const raw = evaluateTreeArtifactSafe(artifact, features);
   if (raw === null) return null;
-  if (
-    family === 'gbdt_lgbm_q'
-    && effectiveVol !== null
-    && effectiveVol !== undefined
-    && Number.isFinite(effectiveVol)
-    && effectiveVol > 0
-  ) {
-    // Monotone tail guard: ensure width >= 0.85 * effectiveVol * 1.561 so tree extrapolation cannot collapse tails
-    const minHalfWidth = effectiveVol * 0.85 * 1.561;
-    const median = raw[4];
-    const guarded = raw.map((v, i) => {
-      if (i === 0) return Math.min(v, median - minHalfWidth);
-      if (i === 8) return Math.max(v, median + minHalfWidth);
-      return v;
-    });
-    return monotoneRearrange(guarded);
+  if (family === 'gbdt_lgbm_q') {
+    const harPredVol = features.har_pred_vol;
+    const anchorVol = Number.isFinite(harPredVol) && harPredVol > 0
+      ? harPredVol
+      : (fallbackVol !== null && fallbackVol !== undefined && Number.isFinite(fallbackVol) && fallbackVol > 0
+        ? fallbackVol
+        : null);
+    if (anchorVol !== null) {
+      // Asymmetric anti-collapse floor anchored to pure realized vol (har_pred_vol, not VRP-inflated effectiveVol)
+      // to preserve learned downside skew and avoid widening healthy LightGBM tails.
+      const minLowerHalfWidth = anchorVol * 0.65 * STUDENT_T5_Z[8];
+      const minUpperHalfWidth = anchorVol * 0.55 * STUDENT_T5_Z[8];
+      const median = raw[4];
+      const guarded = raw.map((v, i) => {
+        if (i === 0) return Math.min(v, median - minLowerHalfWidth);
+        if (i === 8) return Math.max(v, median + minUpperHalfWidth);
+        return v;
+      });
+      return monotoneRearrange(guarded);
+    }
   }
   return raw;
 }
