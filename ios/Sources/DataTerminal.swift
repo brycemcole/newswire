@@ -1854,7 +1854,7 @@ struct TerminalExploreView: View {
             if matches.isEmpty { ContentUnavailableView.search(text: query) }
         }
         .animation(.easeOut(duration: 0.2), value: favorites.codes)
-        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search data tools")
         .navigationTitle("Data Tools")
         .navigationBarTitleDisplayMode(.inline)

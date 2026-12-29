@@ -324,7 +324,7 @@ struct QuoteDetail: View {
         // Measured outside the switcher's own bar, so showing that bar can't move the line it's compared against.
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { navigationBottom = $0 }
         .modifier(ScrubScrollLock(scrub: scrub))
-        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .animation(.easeOut(duration: 0.2), value: summary != nil)
         .navigationTitle(name)
         .navigationSubtitle(symbol)

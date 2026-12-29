@@ -135,7 +135,9 @@ enum HomeSymbols {
 
 enum HomeFormat {
     static func percent(_ value: Double) -> String {
-        String(format: "%@%.1f%%", value > 0 ? "+" : value < 0 ? "−" : "", abs(value))
+        let magnitude = String(format: "%.1f", abs(value))
+        let sign = magnitude == "0.0" ? "" : (value > 0 ? "+" : "−")
+        return "\(sign)\(magnitude)%"
     }
 
     static func dollars(_ value: Double, signed: Bool = true) -> String {
@@ -290,7 +292,13 @@ struct MarketStatusLine: View {
             value = quote.map { String(format: "%.1f", $0.price) } ?? "—"
             tint = quote.map { $0.change > 0 ? Color.red : $0.change < 0 ? .green : .secondary } ?? .secondary
         default:
-            value = quote.map { HomeFormat.percent($0.changePercent) } ?? "—"
+            if let pct = quote?.changePercent {
+                let formatted = HomeFormat.percent(pct)
+                value = formatted
+                if formatted == "0.0%" { tint = .secondary }
+            } else {
+                value = "—"
+            }
         }
         return VStack(alignment: .leading, spacing: 2) {
             Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)

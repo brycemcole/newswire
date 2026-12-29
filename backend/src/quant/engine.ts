@@ -12,7 +12,7 @@ import {
   type QuantHorizon,
 } from './calendar';
 import {
-  evaluateTreeArtifact,
+  evaluateFamilyArtifact,
   forecastMultiHorizon,
   higherHorizonVeto,
   pinballLoss,
@@ -718,7 +718,7 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
 
     const artifacts: Partial<Record<'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile', TreeModelArtifact>> = {};
     let championModelId: string | null = null;
-    const shadows: Array<{ id: string; artifact: TreeModelArtifact }> = [];
+    const shadows: Array<{ id: string; family: string; artifact: TreeModelArtifact }> = [];
     for (const m of modelRows.results ?? []) {
       try {
         const parsed = JSON.parse(m.artifact_json) as TreeModelArtifact;
@@ -731,7 +731,7 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
             artifacts[m.family as 'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile'] = parsed;
           }
         } else if (m.status === 'shadow') {
-          shadows.push({ id: m.id, artifact: parsed });
+          shadows.push({ id: m.id, family: m.family, artifact: parsed });
         }
       } catch { /* ignore malformed model */ }
     }
@@ -805,13 +805,16 @@ export async function runQuantCycle(db: DB, options: RunCycleOptions) {
         storedId = forecastId;
         state.stepIndex += 1;
         await saveState(db, symbol, horizon, state, nowIso);
-        // Score prospective shadow challengers on identical live features (never placing orders)
-        for (const sh of shadows) {
-          const shQ = evaluateTreeArtifact(sh.artifact, forecast.features);
-          await db.prepare(
-            `INSERT INTO quant_shadow_predictions (forecast_id,model_id,quantiles_json,predicted_at) VALUES (?,?,?,?)
-             ON CONFLICT(forecast_id,model_id) DO NOTHING`,
-          ).bind(forecastId, sh.id, JSON.stringify(shQ), nowIso).run();
+        // Score prospective shadow challengers on identical live features & family guard (never placing orders)
+        if (forecast.quantiles !== null) {
+          for (const sh of shadows) {
+            const shQ = evaluateFamilyArtifact(sh.family, sh.artifact, forecast.features, forecast.predictedVol);
+            if (shQ === null) continue;
+            await db.prepare(
+              `INSERT INTO quant_shadow_predictions (forecast_id,model_id,quantiles_json,predicted_at) VALUES (?,?,?,?)
+               ON CONFLICT(forecast_id,model_id) DO NOTHING`,
+            ).bind(forecastId, sh.id, JSON.stringify(shQ), nowIso).run();
+          }
         }
       }
     }
@@ -1082,20 +1085,71 @@ export async function settleQuantOutcomes(db: DB, now = Date.now()) {
 
       const canDecide = Number(pendingEarlier?.n ?? 0) === 0;
       if (canDecide && updated.state.status === 'promote') {
-        await db.prepare("UPDATE quant_models SET status='retired', retired_at=? WHERE symbol=? AND horizon=? AND family=? AND status='champion'")
-          .bind(nowIso, symbol, horizon, sp.family).run();
-        await db.prepare("UPDATE quant_models SET status='champion', e_value=?, e_count=?, validation_json=?, promoted_at=? WHERE id=?")
-          .bind(updated.state.wealth, updated.state.count, JSON.stringify(valObj), nowIso, sp.model_id).run();
-        await db.prepare(
-          `INSERT INTO quant_drift_events (id,symbol,horizon,kind,severity,metrics_json,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-        ).bind(makeId('promo', [sp.model_id, nowIso]), symbol, horizon, 'model_promotion', 'info', JSON.stringify({ model_id: sp.model_id, e_value: updated.state.wealth, count: updated.state.count }), nowIso).run();
-        alerts.push({
-          kind: 'model_promotion',
-          severity: 'info',
-          symbol,
-          horizon,
-          message: `Shadow challenger ${sp.model_id} promoted to Champion for ${symbol} ${horizon} (E_T=${updated.state.wealth} >= 20 over ${updated.state.count} settled sessions).`,
-        });
+        const hasValidPbo =
+          typeof valObj.pbo === 'number'
+          && Number.isFinite(valObj.pbo)
+          && valObj.pbo >= 0
+          && valObj.pbo <= 0.35;
+        const autoPromoteBlocked =
+          valObj.shadow_only === true
+          || valObj.auto_promote === false
+          || valObj.pbo_missing === true
+          || !hasValidPbo;
+        if (autoPromoteBlocked) {
+          const wasAlreadyReady = valObj.ready_for_manual_promote === true;
+          const blockReason = valObj.shadow_only === true
+            ? 'shadow_only'
+            : valObj.auto_promote === false
+              ? 'auto_promote_disabled'
+              : valObj.pbo_missing === true
+                ? 'pbo_missing'
+                : 'pbo_missing_or_invalid';
+          valObj.ready_for_manual_promote = true;
+          await db.prepare('UPDATE quant_models SET e_value=?, e_count=?, validation_json=? WHERE id=?')
+            .bind(updated.state.wealth, updated.state.count, JSON.stringify(valObj), sp.model_id).run();
+          if (!wasAlreadyReady) {
+            await db.prepare(
+              `INSERT INTO quant_drift_events (id,symbol,horizon,kind,severity,metrics_json,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+            ).bind(
+              makeId('promo_ready', [sp.model_id]),
+              symbol,
+              horizon,
+              'model_promotion',
+              'info',
+              JSON.stringify({
+                model_id: sp.model_id,
+                e_value: updated.state.wealth,
+                count: updated.state.count,
+                promoted: false,
+                ready_for_manual_promote: true,
+                auto_promote_blocked_reason: blockReason,
+              }),
+              nowIso,
+            ).run();
+            alerts.push({
+              kind: 'model_promotion_ready',
+              severity: 'info',
+              symbol,
+              horizon,
+              message: `Shadow challenger ${sp.model_id} reached promotion threshold for ${symbol} ${horizon} (E_T=${updated.state.wealth} >= 20 over ${updated.state.count} settled sessions), but auto-promote is blocked (${blockReason}). Promote manually after review.`,
+            });
+          }
+        } else {
+          await db.prepare("UPDATE quant_models SET status='retired', retired_at=? WHERE symbol=? AND horizon=? AND family=? AND status='champion'")
+            .bind(nowIso, symbol, horizon, sp.family).run();
+          await db.prepare("UPDATE quant_models SET status='champion', e_value=?, e_count=?, validation_json=?, promoted_at=? WHERE id=?")
+            .bind(updated.state.wealth, updated.state.count, JSON.stringify(valObj), nowIso, sp.model_id).run();
+          await db.prepare(
+            `INSERT INTO quant_drift_events (id,symbol,horizon,kind,severity,metrics_json,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+          ).bind(makeId('promo', [sp.model_id, nowIso]), symbol, horizon, 'model_promotion', 'info', JSON.stringify({ model_id: sp.model_id, e_value: updated.state.wealth, count: updated.state.count }), nowIso).run();
+          alerts.push({
+            kind: 'model_promotion',
+            severity: 'info',
+            symbol,
+            horizon,
+            message: `Shadow challenger ${sp.model_id} promoted to Champion for ${symbol} ${horizon} (E_T=${updated.state.wealth} >= 20 over ${updated.state.count} settled sessions).`,
+          });
+        }
       } else if (canDecide && updated.state.status === 'reject') {
         await db.prepare("UPDATE quant_models SET status='rejected', e_value=?, e_count=?, validation_json=?, retired_at=? WHERE id=?")
           .bind(updated.state.wealth, updated.state.count, JSON.stringify(valObj), nowIso, sp.model_id).run();
@@ -1177,6 +1231,8 @@ export interface RegisterModelInput {
     conformal_coverage_error_pct: number;
     spread_stress_1_5x_positive: boolean;
     trials_logged: number;
+    shadow_only?: boolean;
+    auto_promote?: boolean;
   };
 }
 
@@ -1185,9 +1241,16 @@ export async function registerQuantModel(db: DB, input: RegisterModelInput, now 
   if (!QUANT_HORIZONS.includes(input.horizon)) throw new QuantError('Invalid horizon');
   const v = input.validation;
   const failures: string[] = [];
+  const pboMissing = v?.pbo === undefined;
   if (!(v?.cpcv_splits >= 45 && v?.cpcv_paths >= 9)) failures.push('Must pass CPCV(10, 2) with >= 45 splits and 9 paths');
   if (!(v?.dsr >= 0.95)) failures.push(`Deflated Sharpe Ratio ${v?.dsr} < 0.95 gate`);
-  if (v?.pbo !== undefined && v.pbo > 0.35) failures.push(`Probability of Backtest Overfitting ${v.pbo} > 0.35`);
+  if (!pboMissing) {
+    if (typeof v.pbo !== 'number' || !Number.isFinite(v.pbo) || v.pbo < 0 || v.pbo > 1) {
+      failures.push(`Probability of Backtest Overfitting ${String(v.pbo)} is invalid (expected finite number in [0, 1])`);
+    } else if (v.pbo > 0.35) {
+      failures.push(`Probability of Backtest Overfitting ${v.pbo} > 0.35`);
+    }
+  }
   if (!(v?.oos_pinball_loss < v?.benchmark_pinball_loss)) failures.push('OOS Pinball Loss did not beat HAR-RV-J + Gaussian benchmark');
   if (Math.abs(v?.conformal_coverage_error_pct ?? 99) > 2.0) failures.push('Conformal coverage error exceeds +/-2.0%');
   if (!v?.spread_stress_1_5x_positive) failures.push('Failed 1.5x NBBO spread stress test');
@@ -1201,11 +1264,12 @@ export async function registerQuantModel(db: DB, input: RegisterModelInput, now 
      VALUES (?,?,?,?,?,?,?,?,?,1.0,0,?)`,
   ).bind(
     id, symbol, input.horizon, input.family, input.version, status,
-    JSON.stringify(input.artifact), JSON.stringify({ ...v, gate_failures: failures, e_state: createEValueState() }),
+    JSON.stringify(input.artifact),
+    JSON.stringify({ ...v, pbo_missing: pboMissing, ready_for_manual_promote: false, gate_failures: failures, e_state: createEValueState() }),
     input.r2_uri ?? null, nowIso,
   ).run();
 
-  return { id, symbol, horizon: input.horizon, family: input.family, status, gate_failures: failures };
+  return { id, symbol, horizon: input.horizon, family: input.family, status, gate_failures: failures, pbo_missing: pboMissing };
 }
 
 // ---------------------------------------------------------------------------

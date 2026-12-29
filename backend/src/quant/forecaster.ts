@@ -113,10 +113,19 @@ function evalLeafWiseNode(node: LeafWiseNode, features: Record<string, number>):
   return 0;
 }
 
-export function evaluateTreeArtifact(
+export type ArtifactModelFamily = 'gbdt_catboost_mq' | 'gbdt_lgbm_q' | 'linear_quantile';
+
+export function evaluateTreeArtifactSafe(
   artifact: TreeModelArtifact,
   features: Record<string, number>,
-): QuantileVector {
+): QuantileVector | null {
+  let mult: number | null = null;
+  if (artifact.multiplyByFeature) {
+    const rawMult = features[artifact.multiplyByFeature];
+    if (!Number.isFinite(rawMult) || rawMult <= 0) return null;
+    mult = rawMult;
+  }
+
   const out = new Array<number>(QUANTILE_LEVELS.length).fill(0);
   if (artifact.bias && artifact.bias.length === QUANTILE_LEVELS.length) {
     for (let q = 0; q < QUANTILE_LEVELS.length; q++) out[q] = artifact.bias[q];
@@ -154,14 +163,56 @@ export function evaluateTreeArtifact(
     }
   }
 
-  if (artifact.multiplyByFeature) {
-    const mult = features[artifact.multiplyByFeature];
-    if (Number.isFinite(mult) && mult > 0) {
-      for (let q = 0; q < QUANTILE_LEVELS.length; q++) out[q] *= mult;
-    }
+  if (mult !== null) {
+    for (let q = 0; q < QUANTILE_LEVELS.length; q++) out[q] *= mult;
   }
 
   return monotoneRearrange(out);
+}
+
+export function evaluateTreeArtifact(
+  artifact: TreeModelArtifact,
+  features: Record<string, number>,
+): QuantileVector {
+  const res = evaluateTreeArtifactSafe(artifact, features);
+  if (res === null) {
+    throw new Error(
+      `Missing or invalid multiplyByFeature '${artifact.multiplyByFeature}' for ${artifact.kind} artifact`,
+    );
+  }
+  return res;
+}
+
+export function evaluateFamilyArtifact(
+  family: ArtifactModelFamily | string,
+  artifact: TreeModelArtifact,
+  features: Record<string, number>,
+  fallbackVol?: number | null,
+): QuantileVector | null {
+  const raw = evaluateTreeArtifactSafe(artifact, features);
+  if (raw === null) return null;
+  if (family === 'gbdt_lgbm_q') {
+    const harPredVol = features.har_pred_vol;
+    const anchorVol = Number.isFinite(harPredVol) && harPredVol > 0
+      ? harPredVol
+      : (fallbackVol !== null && fallbackVol !== undefined && Number.isFinite(fallbackVol) && fallbackVol > 0
+        ? fallbackVol
+        : null);
+    if (anchorVol !== null) {
+      // Asymmetric anti-collapse floor anchored to pure realized vol (har_pred_vol, not VRP-inflated effectiveVol)
+      // to preserve learned downside skew and avoid widening healthy LightGBM tails.
+      const minLowerHalfWidth = anchorVol * 0.65 * STUDENT_T5_Z[8];
+      const minUpperHalfWidth = anchorVol * 0.55 * STUDENT_T5_Z[8];
+      const median = raw[4];
+      const guarded = raw.map((v, i) => {
+        if (i === 0) return Math.min(v, median - minLowerHalfWidth);
+        if (i === 8) return Math.max(v, median + minUpperHalfWidth);
+        return v;
+      });
+      return monotoneRearrange(guarded);
+    }
+  }
+  return raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -334,8 +385,8 @@ export function forecastMultiHorizon(
     tsfmPrior: tsfmStatus,
   };
 
-  // Required backbone check: never invent a forecast if HAR-RV-J is unavailable
-  if (input.har.status === 'unavailable' || baseVol === null) {
+  // Required backbone check: never invent a forecast if HAR-RV-J is unavailable or non-positive/non-finite
+  if (input.har.status === 'unavailable' || !(baseVol !== null && Number.isFinite(baseVol) && baseVol > 0)) {
     return {
       horizon: input.horizon,
       dataStatus: 'unavailable',
@@ -394,7 +445,8 @@ export function forecastMultiHorizon(
     : (Number.isFinite(features.mom_5d) ? Math.tanh(features.mom_5d * 12) : 0);
   const macroSignal = input.catalyst.macroSurpriseScore * (input.horizon === '1d' ? 0.0012 : 0.002);
   if (input.artifacts?.linear_quantile) {
-    expertPredictions.har_rv_j_linear = evaluateTreeArtifact(input.artifacts.linear_quantile, features);
+    const q = evaluateFamilyArtifact('linear_quantile', input.artifacts.linear_quantile, features, effectiveVol);
+    if (q !== null) expertPredictions.har_rv_j_linear = q;
   } else {
     expertPredictions.har_rv_j_linear = buildStudentTQuantiles(
       linearDriftScale * (0.25 + 0.5 * momSignal) + macroSignal,
@@ -405,7 +457,8 @@ export function forecastMultiHorizon(
 
   // Expert 2: CatBoost MultiQuantile (Colab artifact if loaded, else monotone-regularized shallow proxy)
   if (input.artifacts?.gbdt_catboost_mq) {
-    expertPredictions.gbdt_catboost_mq = evaluateTreeArtifact(input.artifacts.gbdt_catboost_mq, features);
+    const q = evaluateFamilyArtifact('gbdt_catboost_mq', input.artifacts.gbdt_catboost_mq, features, effectiveVol);
+    if (q !== null) expertPredictions.gbdt_catboost_mq = q;
   } else {
     const hawkesNudge = Number.isFinite(features.hawkes_dir) ? features.hawkes_dir * effectiveVol * 0.14 : 0;
     const volExpand = Number.isFinite(features.hawkes_vol_expand) ? 1 + Math.max(-0.15, Math.min(0.25, features.hawkes_vol_expand * 0.2)) : 1;
@@ -418,16 +471,8 @@ export function forecastMultiHorizon(
 
   // Expert 3: LightGBM Quantile with Monotone Tail-Width Constraint (non-decreasing in HAR-RV & catalyst)
   if (input.artifacts?.gbdt_lgbm_q) {
-    const rawLgbm = evaluateTreeArtifact(input.artifacts.gbdt_lgbm_q, features);
-    // Monotone tail guard: ensure width >= 0.85 * HAR-RV-J width so tree extrapolation cannot collapse tails
-    const minHalfWidth = effectiveVol * 0.85 * 1.561;
-    const median = rawLgbm[4];
-    const guarded = rawLgbm.map((v, i) => {
-      if (i === 0) return Math.min(v, median - minHalfWidth);
-      if (i === 8) return Math.max(v, median + minHalfWidth);
-      return v;
-    });
-    expertPredictions.gbdt_lgbm_q = monotoneRearrange(guarded);
+    const q = evaluateFamilyArtifact('gbdt_lgbm_q', input.artifacts.gbdt_lgbm_q, features, effectiveVol);
+    if (q !== null) expertPredictions.gbdt_lgbm_q = q;
   } else {
     const ivRvMeanRev = Number.isFinite(features.opt_iv_over_rv) && features.opt_iv_over_rv > 1.25 ? 0.94 : 1.04;
     expertPredictions.gbdt_lgbm_q = buildStudentTQuantiles(
@@ -455,6 +500,20 @@ export function forecastMultiHorizon(
 
   // Weighted quantile blend across all active non-SKIP experts
   const activeNames = (Object.keys(expertPredictions) as ExpertName[]).filter(n => n !== 'SKIP' && expertPredictions[n]);
+  if (activeNames.length === 0) {
+    return {
+      horizon: input.horizon,
+      dataStatus: 'unavailable',
+      componentsStatus,
+      features,
+      expertPredictions,
+      rawBlendedQuantiles: null,
+      quantiles: null,
+      crossedBeforeRearrangement: false,
+      predictedVol: null,
+      downsideTailWidth: null,
+    };
+  }
   let weightSum = 0;
   const normalizedWeights = new Map<ExpertName, number>();
   for (const name of activeNames) {
