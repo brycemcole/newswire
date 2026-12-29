@@ -124,7 +124,7 @@ private struct MoverPillLabel: View {
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 1) {
                 if let change = pill.changePercent {
-                    Text(String(format: "%@%.1f%%", change >= 0 ? "+" : "−", abs(change)))
+                    Text(HomeFormat.percent(change))
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(QuoteFormat.color(change))
                 }

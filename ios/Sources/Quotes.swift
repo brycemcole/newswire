@@ -335,7 +335,11 @@ nonisolated enum TickerScanner {
 enum QuoteFormat {
     static func color(_ change: Double) -> Color { change > 0 ? .green : change < 0 ? .red : .secondary }
     static func arrow(_ change: Double) -> String { change > 0 ? "▲" : change < 0 ? "▼" : "" }
-    static func percent(_ value: Double) -> String { String(format: "%@%.2f%%", value > 0 ? "+" : value < 0 ? "−" : "", abs(value)) }
+    static func percent(_ value: Double) -> String {
+        let magnitude = String(format: "%.2f", abs(value))
+        let sign = magnitude == "0.00" ? "" : (value > 0 ? "+" : "−")
+        return "\(sign)\(magnitude)%"
+    }
     static func signed(_ value: Double) -> String { (value > 0 ? "+" : value < 0 ? "−" : "") + price(abs(value)) }
     static func price(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(value >= 1000 ? 0...2 : value < 1 ? 2...4 : 2...2)))

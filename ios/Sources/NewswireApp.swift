@@ -419,9 +419,19 @@ struct FeedView: View {
                     }
                     if let error = store.error {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                            Label(error, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.secondary)
                             Button("Retry") { Task { await store.sync(.replace) } }
-                        }.font(.caption).padding(.vertical, 8)
+                                .fontWeight(.semibold)
+                        }
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .homeCard()
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                     if isWireLayout {
                         if showsHome && store.category.isEmpty {
@@ -1000,6 +1010,7 @@ struct StoryDetail: View {
     @State private var summaryTick = 0
     @State private var cachedAnnotationKey: AnnotationKey?
     @State private var cachedAnnotated: [AttributedString] = []
+    @State private var cachedRelatedKey: String?
     @State private var cachedRelated: RelatedStories?
 
     init(story: Story) {
@@ -1028,6 +1039,9 @@ struct StoryDetail: View {
     }
     private var excerpt: [String] {
         Array(rawArticleText.split(separator: "\n").map(String.init))
+    }
+    private var currentRelatedKey: String {
+        "\(story.id)|\(feedStore?.stories.count ?? 0)|\(feedStore?.stories.first?.id ?? "")"
     }
     private func annotationKey(lead: String?, text: String, quotes: [Quote]) -> AnnotationKey {
         AnnotationKey(
@@ -1183,6 +1197,10 @@ struct StoryDetail: View {
                 cachedAnnotated = annotated
                 cachedAnnotationKey = currentAnnotationKey
             }
+            if cachedRelatedKey != currentRelatedKey {
+                cachedRelated = Self.computeRelated(for: story, in: feedStore?.stories)
+                cachedRelatedKey = currentRelatedKey
+            }
         }
         .onChange(of: currentAnnotationKey) { _, nextKey in
             if cachedAnnotationKey != nextKey {
@@ -1190,8 +1208,11 @@ struct StoryDetail: View {
                 cachedAnnotationKey = nextKey
             }
         }
-        .task(id: "\(story.id)|\(feedStore?.stories.count ?? 0)|\(feedStore?.stories.first?.id ?? "")") {
-            cachedRelated = computeRelated()
+        .onChange(of: currentRelatedKey) { _, nextKey in
+            if cachedRelatedKey != nextKey {
+                cachedRelated = Self.computeRelated(for: story, in: feedStore?.stories)
+                cachedRelatedKey = nextKey
+            }
         }
         .task(id: attempt) {
             let reload = rerender
@@ -1415,8 +1436,8 @@ struct StoryDetail: View {
         .animation(.easeOut(duration: 0.2), value: glance)
     }
 
-    private func computeRelated() -> RelatedStories? {
-        guard let all = feedStore?.stories else { return nil }
+    private static func computeRelated(for story: Story, in all: [Story]?) -> RelatedStories? {
+        guard let all else { return nil }
         let tickers = Set(story.tickers), topics = Set(story.matchedTopics), tags = Set(story.tags).subtracting(["headlines"])
         let others = all.filter { $0.id != story.id && $0.url != story.url && $0.title != story.title }
         let scored = others.map { other -> (Story, Int) in
@@ -1432,7 +1453,10 @@ struct StoryDetail: View {
     }
 
     @ViewBuilder private var relatedSection: some View {
-        if let related = cachedRelated {
+        let related = cachedRelatedKey == currentRelatedKey
+            ? cachedRelated
+            : Self.computeRelated(for: story, in: feedStore?.stories)
+        if let related {
             VStack(alignment: .leading, spacing: 0) {
                 Text(related.title).font(.title3.weight(.semibold)).padding(.bottom, 6)
                 ForEach(Array(related.stories.enumerated()), id: \.element.id) { index, other in

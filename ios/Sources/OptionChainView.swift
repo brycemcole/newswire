@@ -66,7 +66,7 @@ struct OptionChainView: View {
                     .padding(.bottom, 8)
                     .frame(maxWidth: .infinity)
             }
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .dockClearance()
         }
         .navigationTitle("\(symbol) Options")
