@@ -118,7 +118,10 @@ nonisolated enum WireHeadline {
     static func shortDay(_ date: Date, now: Date = .now) -> String {
         let calendar = Calendar.current
         if calendar.isDate(date, inSameDayAs: now) { return "Today" }
-        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
         if calendar.isDate(date, equalTo: now, toGranularity: .year) {
             return date.formatted(.dateTime.month(.abbreviated).day())
         }

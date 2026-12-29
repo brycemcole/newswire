@@ -28,14 +28,16 @@ struct WireRow: View {
     var rank: Int? = nil
     var showDay: Bool = false
     var isYoursOverride: Bool? = nil
+    var now: Date? = nil
     @Environment(\.feedStore) private var feedStore
     @State private var headlineText: String
 
-    init(story: Story, rank: Int? = nil, showDay: Bool = false, isYours: Bool? = nil) {
+    init(story: Story, rank: Int? = nil, showDay: Bool = false, isYours: Bool? = nil, now: Date? = nil) {
         self.story = story
         self.rank = rank
         self.showDay = showDay
         self.isYoursOverride = isYours
+        self.now = now
         _headlineText = State(initialValue: WireHeadlineRewriter.shared.headline(for: story))
     }
 
@@ -95,9 +97,15 @@ struct WireRow: View {
         if next != headlineText { headlineText = next }
     }
 
-    private var age: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            Text(story.publishedAt.wireAge(at: context.date, compactDays: true))
+    @ViewBuilder private var age: some View {
+        Group {
+            if let now {
+                Text(story.publishedAt.wireAge(at: now, compactDays: true))
+            } else {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text(story.publishedAt.wireAge(at: context.date, compactDays: true))
+                }
+            }
         }
         .font(.caption.monospacedDigit().weight(.medium))
         .foregroundStyle(.primary)
@@ -112,8 +120,8 @@ struct WireRow: View {
                     .foregroundStyle(railColor)
             }
             age
-            if rank == nil && showDay && !Calendar.current.isDateInToday(story.publishedAt) {
-                Text(WireHeadline.shortDay(story.publishedAt))
+            if rank == nil && showDay && !Calendar.current.isDate(story.publishedAt, inSameDayAs: now ?? .now) {
+                Text(WireHeadline.shortDay(story.publishedAt, now: now ?? .now))
                     .font(.caption2)
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -368,7 +376,7 @@ struct WireFeedPreview: View {
             .listStyle(.plain)
             .listSectionSpacing(0)
             .listSectionSeparator(.hidden)
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .scrollContentBackground(.hidden)
             .background { TwilightSky(scroll: skyScroll) }
             .navigationTitle(Self.now.formatted(.dateTime.month(.abbreviated).day()))

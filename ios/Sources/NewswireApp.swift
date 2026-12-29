@@ -227,6 +227,11 @@ struct StorySuggestionsReader<Content: View>: View {
 
     func contains(_ story: Story) -> Bool { items.contains { $0.story.id == story.id } }
 
+    func offlineText(for story: Story) -> String? {
+        guard let text = items.first(where: { $0.story.id == story.id })?.articleText, !text.isEmpty else { return nil }
+        return text
+    }
+
     func search(_ query: String) -> [SavedStory] {
         guard !query.isEmpty else { return items }
         return items.filter { $0.matches(query) }
@@ -256,7 +261,9 @@ struct StorySuggestionsReader<Content: View>: View {
 
     func updateOfflineText(_ text: String, for story: Story) {
         guard let index = items.firstIndex(where: { $0.story.id == story.id }) else { return }
-        items[index] = SavedStory(story: items[index].story, articleText: String(text.prefix(articleLimit)))
+        let capped = String(text.prefix(articleLimit))
+        guard items[index].articleText != capped else { return }
+        items[index] = SavedStory(story: items[index].story, articleText: capped)
         persist()
     }
 
@@ -427,7 +434,7 @@ struct FeedView: View {
                                     .listRowSeparator(.hidden)
                                 ForEach(Array(partition.top.enumerated()), id: \.element.id) { index, story in
                                     Button { openStory(story) } label: {
-                                        WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id))
+                                        WireRow(story: story, rank: index + 1, isYours: store.yourStoryIDs.contains(story.id), now: homeClock)
                                     }
                                     .buttonStyle(.plain)
                                     .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
@@ -446,7 +453,7 @@ struct FeedView: View {
                                 .listRowSeparator(.hidden)
                                 ForEach(day.stories) { story in
                                     Button { openStory(story) } label: {
-                                        WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id))
+                                        WireRow(story: story, isYours: store.yourStoryIDs.contains(story.id), now: homeClock)
                                     }
                                     .buttonStyle(.plain)
                                     .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
@@ -462,7 +469,7 @@ struct FeedView: View {
                             let olderTrigger = store.olderTriggerID
                             ForEach(store.stories) { story in
                                 Button { openStory(story) } label: {
-                                    WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id))
+                                    WireRow(story: story, showDay: true, isYours: store.yourStoryIDs.contains(story.id), now: homeClock)
                                 }
                                 .buttonStyle(.plain)
                                 .listRowInsets(EdgeInsets(top: 6.5, leading: 16, bottom: 6.5, trailing: 16))
@@ -497,7 +504,7 @@ struct FeedView: View {
                 .listSectionSeparator(.hidden)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: headlinesOnly)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: feedLayout)
-                .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                .scrollEdgeEffectStyle(.soft, for: .all)
                 .scrollContentBackground(.hidden)
                 .background { TwilightSky(scroll: skyScroll) }
                 .modifier(VisitTracking())
@@ -958,9 +965,28 @@ struct StoryDetail: View {
     /// The publisher's page stands in while the article has no text of its own, or stays because the reader asked for it.
     private enum WebPage { case hidden, standIn, chosen }
 
+    private struct QuoteBadge: Equatable {
+        let symbol: String
+        let changePercent: Double
+    }
+
+    private struct AnnotationKey: Equatable {
+        let leadCount: Int
+        let leadPrefix: String
+        let textCount: Int
+        let textPrefix: String
+        let textSuffix: String
+        let badges: [QuoteBadge]
+    }
+
+    private struct RelatedStories {
+        let title: String
+        let stories: [Story]
+    }
+
     let story: Story
     @Environment(\.feedStore) private var feedStore
-    @State private var loading = true
+    @State private var loading: Bool
     @State private var attempt = 0
     @State private var rerender = false
     @State private var webPage = WebPage.hidden
@@ -972,6 +998,16 @@ struct StoryDetail: View {
     @State private var selectedQuote: Quote?
     @State private var asking = false
     @State private var summaryTick = 0
+    @State private var cachedAnnotationKey: AnnotationKey?
+    @State private var cachedAnnotated: [AttributedString] = []
+    @State private var cachedRelated: RelatedStories?
+
+    init(story: Story) {
+        self.story = story
+        let key = story.url.absoluteString
+        let hasText = !(Summarizer.shared.texts[key] ?? SavedStories.shared.offlineText(for: story) ?? "").isEmpty
+        _loading = State(initialValue: story.opensInReader && !hasText)
+    }
     private var key: String { story.url.absoluteString }
     private var quotes: [Quote] { QuoteStore.shared.quotes(for: story) }
     private var lead: String? {
@@ -983,16 +1019,37 @@ struct StoryDetail: View {
         !story.isBrain && Summarizer.shared.available && (Summarizer.shared.texts[key]?.count ?? 0) >= 400
             && !Summarizer.shared.unsummarizable.contains(key)
     }
+    private var rawArticleText: String {
+        Summarizer.shared.texts[key] ?? savedStories.offlineText(for: story) ?? ""
+    }
+    private var articleSignature: String {
+        let text = rawArticleText
+        return "\(text.count)|\(text.prefix(48))|\(text.suffix(48))"
+    }
     private var excerpt: [String] {
-        Array((Summarizer.shared.texts[key] ?? "").split(separator: "\n").map(String.init))
+        Array(rawArticleText.split(separator: "\n").map(String.init))
+    }
+    private func annotationKey(lead: String?, text: String, quotes: [Quote]) -> AnnotationKey {
+        AnnotationKey(
+            leadCount: lead?.count ?? -1,
+            leadPrefix: lead.map { String($0.prefix(32)) } ?? "",
+            textCount: text.count,
+            textPrefix: String(text.prefix(48)),
+            textSuffix: String(text.suffix(48)),
+            badges: quotes.map { QuoteBadge(symbol: $0.symbol, changePercent: $0.changePercent) }
+        )
     }
     var body: some View {
         // Only re-render when *this* story's summarizer data changes, not when background preloads finish other stories.
         let _ = summaryTick
-        let excerpt = self.excerpt
+        let rawText = self.rawArticleText
+        let excerpt = Array(rawText.split(separator: "\n").map(String.init))
         let lead = self.lead
         let quotes = self.quotes
-        let annotated = QuoteInline.annotate([lead ?? ""] + excerpt, quotes: quotes)
+        let currentAnnotationKey = annotationKey(lead: lead, text: rawText, quotes: quotes)
+        let annotated = (cachedAnnotationKey == currentAnnotationKey && cachedAnnotated.count == excerpt.count + 1)
+            ? cachedAnnotated
+            : QuoteInline.annotate([lead ?? ""] + excerpt, quotes: quotes)
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if story.isTweet {
@@ -1041,7 +1098,7 @@ struct StoryDetail: View {
                 } else if story.opensInReader {
                     if !excerpt.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            ForEach(Array(excerpt.enumerated()), id: \.element) { index, _ in
+                            ForEach(Array(excerpt.enumerated()), id: \.offset) { index, _ in
                                 Text(annotated[index + 1]).fixedSize(horizontal: false, vertical: true)
                             }
                         }
@@ -1121,9 +1178,38 @@ struct StoryDetail: View {
             summaryTick += 1
         }
         .task { await impact.follow(.story(story.id)) }
+        .onAppear {
+            if cachedAnnotationKey != currentAnnotationKey {
+                cachedAnnotated = annotated
+                cachedAnnotationKey = currentAnnotationKey
+            }
+        }
+        .onChange(of: currentAnnotationKey) { _, nextKey in
+            if cachedAnnotationKey != nextKey {
+                cachedAnnotated = QuoteInline.annotate([lead ?? ""] + excerpt, quotes: quotes)
+                cachedAnnotationKey = nextKey
+            }
+        }
+        .task(id: "\(story.id)|\(feedStore?.stories.count ?? 0)|\(feedStore?.stories.first?.id ?? "")") {
+            cachedRelated = computeRelated()
+        }
         .task(id: attempt) {
-            loading = true
+            let reload = rerender
             defer { loading = false; rerender = false }
+            if !reload {
+                if let saved = savedStories.offlineText(for: story),
+                   Summarizer.shared.texts[key] == nil,
+                   ArticleQuality.assess(saved) != .invalid,
+                   !ArticleQuality.needsSignIn(saved) {
+                    Summarizer.shared.restoreOffline(saved, for: story)
+                }
+                if !(Summarizer.shared.texts[key] ?? "").isEmpty {
+                    loading = false
+                    return
+                }
+            }
+            guard story.opensInReader else { loading = false; return }
+            loading = true
             await Summarizer.shared.load()
             if !rerender, let pending = Summarizer.shared.pendingPreload(story) { await pending.value }
             guard story.opensInReader, Summarizer.shared.needsArticle(story) || rerender else { return }
@@ -1155,13 +1241,13 @@ struct StoryDetail: View {
                 if !Summarizer.shared.hasNativeContent(for: story), webPage == .hidden { webPage = .standIn }
             }
         }
-        .task(id: excerpt.count) {
+        .task(id: articleSignature) {
             if savedStories.contains(story), let article = Summarizer.shared.texts[key] {
                 savedStories.updateOfflineText(article, for: story)
             }
-            await QuoteStore.shared.scan(story, article: Summarizer.shared.texts[key] ?? "")
+            await QuoteStore.shared.scan(story, article: rawArticleText)
         }
-        .task(id: excerpt.count) {
+        .task(id: articleSignature) {
             guard !story.isBrain else { return }
             async let d: Void = Summarizer.shared.digest(story)
             async let b: Void = Summarizer.shared.brief(story)
@@ -1173,7 +1259,7 @@ struct StoryDetail: View {
             feedStore?.apply(filter)
             return .handled
         })
-        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .task {
             // Give the reader a moment before dimming/collapsing the row in the feed.
             try? await Task.sleep(for: .seconds(3))
@@ -1184,10 +1270,6 @@ struct StoryDetail: View {
             if interaction == nil { interaction = story.interaction }
         }
         .task {
-            if let saved = savedStories.items.first(where: { $0.story.id == story.id })?.articleText,
-               Summarizer.shared.texts[key] == nil {
-                Summarizer.shared.restoreOffline(saved, for: story)
-            }
             guard story.isBrain else { return }
             _ = await feedStore?.brain(story, action: "view")
         }
@@ -1333,7 +1415,7 @@ struct StoryDetail: View {
         .animation(.easeOut(duration: 0.2), value: glance)
     }
 
-    private var related: (title: String, stories: [Story])? {
+    private func computeRelated() -> RelatedStories? {
         guard let all = feedStore?.stories else { return nil }
         let tickers = Set(story.tickers), topics = Set(story.matchedTopics), tags = Set(story.tags).subtracting(["headlines"])
         let others = all.filter { $0.id != story.id && $0.url != story.url && $0.title != story.title }
@@ -1344,13 +1426,13 @@ struct StoryDetail: View {
         }
         .filter { $0.1 >= 2 }
         .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.publishedAt > $1.0.publishedAt }
-        if !scored.isEmpty { return ("Related", scored.prefix(3).map(\.0)) }
+        if !scored.isEmpty { return RelatedStories(title: "Related", stories: scored.prefix(3).map(\.0)) }
         let sameCategory = others.filter { $0.category == story.category }.sorted { $0.publishedAt > $1.publishedAt }
-        return sameCategory.isEmpty ? nil : ("More in \(story.category.capitalized)", Array(sameCategory.prefix(3)))
+        return sameCategory.isEmpty ? nil : RelatedStories(title: "More in \(story.category.capitalized)", stories: Array(sameCategory.prefix(3)))
     }
 
     @ViewBuilder private var relatedSection: some View {
-        if let related {
+        if let related = cachedRelated {
             VStack(alignment: .leading, spacing: 0) {
                 Text(related.title).font(.title3.weight(.semibold)).padding(.bottom, 6)
                 ForEach(Array(related.stories.enumerated()), id: \.element.id) { index, other in
@@ -1500,7 +1582,7 @@ private struct SavedStoriesView: View {
             .navigationTitle("Saved")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+            .scrollEdgeEffectStyle(.soft, for: .all)
         }
     }
 }
@@ -1605,11 +1687,14 @@ nonisolated struct TweetData: Decodable, Sendable {
     private var requested: Set<String> = []
 
     func load(id: String) async {
-        guard tweets[id] == nil, requested.insert(id).inserted,
-              let url = URL(string: "https://cdn.syndication.twimg.com/tweet-result?id=\(id)&token=a"),
+        guard tweets[id] == nil, requested.insert(id).inserted else { return }
+        guard let url = URL(string: "https://cdn.syndication.twimg.com/tweet-result?id=\(id)&token=a"),
               let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let tweet = try? JSONDecoder().decode(TweetData.self, from: data) else { requested.remove(id); return }
+              let tweet = try? JSONDecoder().decode(TweetData.self, from: data) else {
+            requested.remove(id)
+            return
+        }
         tweets[id] = tweet
     }
 }
@@ -1622,7 +1707,7 @@ struct TweetByline: View {
     var body: some View {
         HStack(spacing: 5) {
             if let raw = live?.user?.profile_image_url_https, let url = URL(string: raw.replacingOccurrences(of: "_normal", with: "_bigger")), url.scheme == "https" {
-                AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { Color.clear }
+                ThumbnailImage(url: url, size: ThumbnailLoader.small)
                     .frame(width: 18, height: 18).background(.fill.tertiary).clipShape(.circle)
             }
             Text(live?.user?.name ?? story.source).font(.footnote.weight(.bold)).foregroundStyle(.secondary).lineLimit(1)
@@ -1675,8 +1760,12 @@ struct TweetCard: View {
         let photo = quoted.photos?.first?.url.flatMap(remote)
         let body = VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                AsyncImage(url: remote(quoted.user?.profile_image_url_https?.replacingOccurrences(of: "_normal", with: "_bigger"))) { image in image.resizable().scaledToFill() } placeholder: { Color.clear }
-                    .frame(width: 24, height: 24).background(.fill.tertiary).clipShape(.circle)
+                if let quotedAvatar = remote(quoted.user?.profile_image_url_https?.replacingOccurrences(of: "_normal", with: "_bigger")) {
+                    ThumbnailImage(url: quotedAvatar, size: ThumbnailLoader.small)
+                        .frame(width: 24, height: 24).background(.fill.tertiary).clipShape(.circle)
+                } else {
+                    Circle().fill(.fill.tertiary).frame(width: 24, height: 24)
+                }
                 Text(quoted.user?.name ?? "").font(.subheadline.weight(.semibold)).lineLimit(1)
                 if quoted.user?.is_blue_verified == true || quoted.user?.verified == true {
                     Image(systemName: "checkmark.seal.fill").font(.caption).foregroundStyle(.blue)
@@ -1701,7 +1790,7 @@ struct TweetCard: View {
             HStack(spacing: 10) {
                 Group {
                     if let avatar {
-                        AsyncImage(url: avatar) { image in image.resizable().scaledToFill() } placeholder: { Color.clear }
+                        ThumbnailImage(url: avatar, size: ThumbnailLoader.small)
                     } else {
                         Text(String(story.source.drop { $0 == "@" }.prefix(1)).uppercased()).font(.headline).foregroundStyle(.secondary)
                     }
